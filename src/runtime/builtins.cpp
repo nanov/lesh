@@ -845,7 +845,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move, const cha
 	report("%s: too many arguments", who);
 	return true;
 }
-constexpr builtin_result kBashDiscards{1, control_flow::exit_shell, 1, failure_kind::discards};
+constexpr builtin_result kBashDiscards{2, control_flow::exit_shell, 1, failure_kind::discards};
 
 builtin_result builtin_cd(shell_state& state, char** argv) {
 	return cd_to(state, argv, false, std::strcmp(argv[0], "chdir") == 0 ? "chdir" : "cd");
@@ -2391,32 +2391,59 @@ static builtin_result builtin_builtin(shell_state& state, char** argv) {
 
 // zsh's `unset 'name[subscript]'`: an Array's element becomes the empty string,
 // a range one empty element, a string loses the characters. Nothing there is no
-// error; a subscript of 0, or no number, is. `$i` reads as `i`, which is what
-// arithmetic makes of the name anyway.
+// error; a subscript of 0, or a side that is no number, is.
 [[gnu::cold]] static bool zsh_unset_element(shell_state& state, std::string_view name,
                                             std::string_view subscript) {
 	std::string_view scalar;
 	if (!state.is_array(name) && !state.lookup(name, scalar))
 		return true;
+	bool failed = false;
 	const auto index = [&](std::string_view text) -> int64_t {
-		tl::string plain;
-		for (const char c : text)
-			if (c != '$' && c != '{' && c != '}')
-				plain += c;
-		const arithmetic_result r = evaluate(plain.view(), state);
-		return !r.ok ? 0 : zsh_opt::subscript_index(r.value, state.opts().on(zsh_opt::opt::ksharrays));
+		if (failed)
+			return 0;
+		arithmetic_result r;
+		evaluate_into(state.subscript_text(text).view(), state, state.arithmetic_mode(), r);
+		if (!r.ok) {
+			failed = true;
+			report_zsh({}, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+			return 0;
+		}
+		return zsh_opt::subscript_index(r.value, state.opts().on(zsh_opt::opt::ksharrays));
 	};
+	const bool whole = subscript == "@" || subscript == "*";
 	const size_t comma = subscript.find(',');
-	const int64_t first = index(subscript.substr(0, comma));
-	const int64_t last = comma == std::string_view::npos ? first : index(subscript.substr(comma + 1));
+	bool range = whole || comma != std::string_view::npos;
+	int64_t first = 1;
+	int64_t last = -1;
+	if (subscript.starts_with('(') || subscript.find(",(") != std::string_view::npos) {
+		failed = !state.find_subscript(name, subscript, first, last, range);  // `a[(r)x]`
+	} else if (!whole) {
+		first = index(subscript.substr(0, comma));
+		last = range ? index(subscript.substr(comma + 1)) : first;
+	}
+	if (failed)
+		return false;
+	if (range && first == 0 && last != 0)
+		first = 1;
 	if (first == 0) {
 		report_zsh({}, "%.*s: assignment to invalid subscript range", static_cast<int>(name.size()),
 		           name.data());
 		return false;
 	}
+	// A range that starts outside the elements names none.
+	if (parameter_value now; range && state.lookup_value(name, now) && now.is_array) {
+		const auto count = static_cast<int64_t>(now.elements.count);
+		if (first > count || first < -count)
+			return true;
+	}
 	const std::string_view blank[] = {std::string_view{}};
-	const bool ok = first == last && state.is_array(name) ? state.clear_element(name, first)
-	                                                      : state.splice(name, first, last, blank);
+	parameter_value now;
+	const bool element = first == last && state.lookup_value(name, now) && now.is_array;
+	// `a[-1]` of an empty Array makes it one empty element, as in zsh.
+	const bool ok = element && first == -1 && now.elements.count == 0 && !now.is_hash()
+	                    ? state.set_array(name, blank)
+	                : element ? state.clear_element(name, first)
+	                          : state.splice(name, first, last, blank);
 	if (!ok)
 		shell_state::report_readonly("unset", name);
 	return ok;
@@ -2558,7 +2585,9 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			    state.opts().on(zsh_opt::opt::basharrays)) {
 				const tl::string sub =
 					state.subscript_text(operand.substr(open + 1, operand.size() - open - 2));
-				const int one = bash_unset_element(state, name, sub.view());
+				// `a[$i]` with no `i` is a[0], as in an expansion.
+				const bool blank = sub.view().empty() && operand.size() - open > 2;
+				const int one = bash_unset_element(state, name, blank ? "0" : sub.view());
 				if (one < 0)  // no number: the rest of the line goes, as bash has it
 					return {1, control_flow::exit_shell, 1, failure_kind::aborts};
 				status = std::max(status, one);
@@ -2826,7 +2855,12 @@ builtin_result set_array_operand(shell_state& state, char** argv) {
 	}
 	tl::vector<std::string_view> values;
 	size_t given = 0;
-	for (char** v = argv + 3; *v != nullptr; ++v, ++given)
+	char** v = argv + 3;
+	// ksh's reading: options go on after the name, and `--` or `-` ends them.
+	if (*v != nullptr && state.opts().on(zsh_opt::opt::ksharrays))
+		if (const std::string_view word{*v}; word == "--" || word == "-" || word == "+")
+			++v;
+	for (; *v != nullptr; ++v, ++given)
 		values.emplace_back(*v);
 	for (size_t i = given; i < kept.size(); ++i)
 		values.emplace_back(kept[i]);
@@ -8247,7 +8281,12 @@ bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
 		// `typeset`, `unset`, `read`, `printf -v`. Every refusal reports through
 		// report_readonly, so asking it here is one rule for all of them. Taken
 		// on every failure, so a refusal POSIX mode reported is not left over.
-		// In bash the builtin fails and the line goes on.
+		// In bash the builtin fails and the line goes on, except after arithmetic
+		// that cannot be read for an integer: that takes the line, as `i=1+` does.
+		if (out.status != 0 && shell_state::take_integer_report()) [[unlikely]] {
+			out = {1, control_flow::exit_shell, 1, failure_kind::discards};
+			return true;
+		}
 		if (out.status != 0 && shell_state::take_readonly_report() &&
 		    state.opts().on(zsh_opt::opt::errorabort)) {
 			if (state.current_emulation().shell != emulation::bash) {

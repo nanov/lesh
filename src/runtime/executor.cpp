@@ -3193,6 +3193,18 @@ bool tree_walking_executor::expand_subscript(std::string_view text, lesh::tl::st
 	return true;
 }
 
+bool tree_walking_executor::find_subscript(std::string_view name, std::string_view text,
+                                           int64_t& first, int64_t& last, bool& range) {
+	expander ex = make_expander(false);
+	return ex.flagged_write_subscript(name, text, first, last, range) == expansion_status::ok;
+}
+
+bool tree_walking_executor::read_searched(std::string_view name, std::string_view subscript,
+                                          tl::string& found) {
+	expander ex = make_expander(false);
+	return ex.selected_text(name, subscript, found) == expansion_status::ok;
+}
+
 // Parsed as the assignment it stands for; `(a); (b)` is a syntax error, as in bash.
 shell_state::list_text tree_walking_executor::assign_list_text(std::string_view name,
                                                                std::string_view text, bool append) {
@@ -5588,7 +5600,8 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		} else if (!_state.set(var, item)) {
 			shell_state::report_readonly({}, var);
 			if (_state.current_emulation().shell == emulation::bash)
-				return posix_error(1);  // and the line goes on
+				return shell_state::take_integer_report() ? discard_to_top(1)
+				                                          : posix_error(1);  // the line goes on
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, word_count));
@@ -5765,7 +5778,8 @@ byte_read read_select_line(shell_state& state, tl::string& line) {
 		if (!_state.set(var, item)) {
 			shell_state::report_readonly({}, var);
 			if (_state.current_emulation().shell == emulation::bash)
-				return posix_error(1);  // and the line goes on
+				return shell_state::take_integer_report() ? discard_to_top(1)
+				                                          : posix_error(1);  // the line goes on
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, self.children_count - 1));
@@ -10016,11 +10030,15 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	const uint32_t close = syntax::subscript_end(head, static_cast<uint32_t>(name.size()), false);
 	const std::string_view subscript = head.substr(name.size() + 1, close - name.size() - 2);
 	const size_t eq = close + (append ? 1 : 0);
-	// `(I)` and `(R)` name every match, which zsh calls a slice too.
-	const bool every_match =
-		subscript.starts_with('(') &&
-		subscript.substr(0, subscript.find(')')).find_first_of("IR") != std::string_view::npos;
-	if (list || subscript == "@" || subscript == "*" || every_match) {
+	// A search - `(i)`, `(R)`, `(ne:2:)` - names no key to write; zsh calls it a
+	// slice too. Letters that are no flags are the key's own text.
+	bool search = false;
+	if (subscript.starts_with('(') && !_state.opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
+		const std::string_view flags = subscript.substr(1, subscript.find(')') - 1);
+		search = flags.find_first_of("iIrRkK") != std::string_view::npos &&
+		         flags.find_first_not_of("iIrRkKewfpnb:0123456789-") == std::string_view::npos;
+	}
+	if (list || subscript == "@" || subscript == "*" || search) {
 		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
 			report_zsh({}, "%.*s: attempt to set slice of associative array",
 			           static_cast<int>(name.size()), name.data());
@@ -10052,9 +10070,10 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	return true;
 }
 
-// What zsh refuses of `f[...]+=`: a list onto a scalar or a number, and any
-// append into a number's characters. False, having said so.
-[[gnu::cold]] bool tree_walking_executor::refuse_element_append(std::string_view name, bool list) {
+// What zsh refuses of a subscript's write: a list, assigned or appended, into a
+// scalar or a number, and an append into a number's characters. False, having
+// said so.
+[[gnu::cold]] bool tree_walking_executor::refuse_element_list(std::string_view name, bool list) {
 	parameter_value now;
 	if (!_state.lookup_value(name, now) || now.is_array)
 		return true;
@@ -10099,6 +10118,8 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	const node& self = t[n];
 	const bool append = (self.aux & syntax::extended_append) != 0;
 	const bool list = (self.aux & syntax::extended_list) != 0;
+	if (list && !refuse_element_list(name, true))
+		return false;
 	tl::arena_array<std::string_view> values{_pool, 8};
 	if (list) {
 		for (uint32_t i = 0; i < self.children_count; ++i)
@@ -10114,6 +10135,8 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	bool ok = false;
 	if (scalar && !list)
 		ok = append ? _state.append_scalar(name, values[0]) : _state.set(name, values[0]);
+	else if (append && !list && now.is_array && _state.opts().on(zsh_opt::opt::ksharrays))
+		ok = _state.append_element(name, 1, values[0]);  // as `f+=v` is there
 	else
 		ok = append ? _state.append_array(name, with) : _state.set_array(name, with);
 	if (!ok) {
@@ -10162,7 +10185,7 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 		       static_cast<int>(name.size() + subscript.size() + 2), head.data());
 		return false;
 	}
-	if (append && !refuse_element_append(name, list)) [[unlikely]]
+	if (append && !refuse_element_list(name, list)) [[unlikely]]
 		return false;
 	tl::arena_array<std::string_view> values{_pool, 8};
 	if (list) {
@@ -10195,10 +10218,13 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 		// zsh's `f[a,b]+=v` appends to the element the range ends at.
 		ok = _state.append_element(name, range ? last : first, values[0]);
 	else if (list || range)
-		ok = _state.splice(name, first, range ? last : first, with);
+		ok = _state.splice(name, first, range ? last : first, with, list);
 	else
 		ok = _state.set_element(name, first, values[0]);
 	if (!ok) {
+		// Asked after the write, which knew it: an Array's costs no lookup.
+		if (list && !append && !refuse_element_list(name, true))
+			return false;
 		// bash words a bad subscript with the element: `a[-9]: bad array subscript`.
 		shell_state::report_readonly(
 			{}, _state.opts().on(zsh_opt::opt::basharrays) && !_state.is_readonly(name)
@@ -10412,6 +10438,8 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 	// zsh's error abort takes every refused write, not only a readonly one:
 	// `eval 'a[0]=x'` is status 1 and the script goes on.
 	(void)shell_state::take_readonly_report();
+	if (shell_state::take_integer_report())
+		return discard_to_top(1);
 	if (_state.opts().on(zsh_opt::opt::errorabort)) {
 		_arithmetic_abort = false;
 		return abort_to_eval();
@@ -10469,13 +10497,13 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 		abandon_line(kExpansionError);
 }
 
-[[gnu::cold]] int tree_walking_executor::discard_to_top() {
+[[gnu::cold]] int tree_walking_executor::discard_to_top(int status) {
 	if (_state.in_subshell() || _state.is_command_string()) {
 		_exit_requested = true;
-		return _state.is_command_string() ? 1 : 2;
+		return _state.is_command_string() ? 1 : status;
 	}
-	abandon_line(2);
-	return 2;
+	abandon_line(status);
+	return status;
 }
 
 // One `set -x` trace line.
@@ -12433,7 +12461,7 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 			if (result.failure == failure_kind::aborts) {
 				result.status = abort_to_eval();
 			} else if (result.failure == failure_kind::discards) {
-				result.status = discard_to_top();
+				result.status = discard_to_top(result.status);
 			} else {
 				_exit_requested = true;
 				_exit_called = true;

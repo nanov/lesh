@@ -200,8 +200,18 @@ public:
 	                                          arith_undo& undo) override;
 	void restore_integer(const arith_undo& undo) override;
 	[[nodiscard]] bool read_text(std::string_view name, std::string_view& text) const override {
-		return lookup(name, text);
+		if (lookup(name, text))
+			return true;
+		// The start of an Array's elements, joined.
+		parameter_value v;
+		if (!lookup_value(name, v) || !v.is_array || v.elements.count == 0)
+			return false;
+		text = v.elements[0];
+		if (text.empty() && v.elements.count > 1 && !_options.on(zsh_opt::opt::ksharrays))
+			text = " ";
+		return true;
 	}
+
 	[[nodiscard]] bool is_keyed(std::string_view name) const noexcept override {
 		return is_hash(name);
 	}
@@ -350,8 +360,9 @@ public:
 	                              std::string_view value, bool append, uint64_t& next);
 	// `f[a,b]=(...)`, `f[i]=(...)` and `f[a,b]=v`: elements a..b replaced by
 	// `with`. `a > b` inserts before `a`, so `f[2]=()` deletes the second.
+	// A scalar's characters take one value, and no `list`.
 	[[nodiscard]] bool splice(std::string_view name, int64_t first, int64_t last,
-	                          std::span<const std::string_view> with);
+	                          std::span<const std::string_view> with, bool list = false);
 	// The gaps of an Array filled with empty elements, for a writer that knows
 	// none. False when that would be too large, and nothing has changed.
 	[[nodiscard]] bool close_gaps(std::string_view name) {
@@ -401,6 +412,16 @@ public:
 	void mark_reference(std::string_view name, bool readonly, bool exported);
 	// A subscript that came as text, its quotes and expansions done.
 	[[nodiscard]] lesh::tl::string subscript_text(std::string_view subscript) const;
+	[[nodiscard]] bool find_subscript(std::string_view name, std::string_view text, int64_t& first,
+	                                  int64_t& last, bool& range) {
+		return _hook_runner != nullptr && _hook_runner->find_subscript(name, text, first, last, range);
+	}
+	[[nodiscard]] bool read_searched(std::string_view name, std::string_view subscript,
+	                                 tl::string& found) override {
+		return _hook_runner != nullptr && _hook_runner->read_searched(name, subscript, found);
+	}
+	[[nodiscard]] element_write set_searched(std::string_view name, std::string_view subscript,
+	                                         arith_value& value) override;
 	[[nodiscard]] bool attribute_letters(std::string_view name, tl::string& out) const override;
 	void declaration_of(std::string_view name, tl::string& out) const override;
 	void names_starting(std::string_view prefix, tl::string& names) const override;
@@ -1140,6 +1161,9 @@ public:
 	// zsh` a readonly refusal is zsh's error abort, any other refusal keeps
 	// POSIX's fate.
 	[[nodiscard]] static bool take_readonly_report() noexcept;
+	// Whether it was for text bash cannot read as arithmetic, given to an
+	// integer: bash drops the line for one. Cleared by asking too.
+	[[nodiscard]] static bool take_integer_report() noexcept;
 
 	// Every variable, sorted by name, for the listing forms of `export` and
 	// `readonly`. Sorted because the map is unordered and POSIX leaves the order
@@ -2950,6 +2974,19 @@ public:
 		// held until end_wait.
 		virtual trap_in_wait run_traps_in_wait() { return trap_in_wait::goes_on; }
 		virtual void end_wait() {}
+		// The elements a subscript with search flags names, as an assignment to it
+		// would find them. False when it was refused, and reported.
+		virtual bool find_subscript(std::string_view name, std::string_view text, int64_t& first,
+		                            int64_t& last, bool& range) {
+			(void)name, (void)text, (void)first, (void)last, (void)range;
+			return false;
+		}
+		// The text a subscript with flags selects, for arithmetic.
+		virtual bool read_searched(std::string_view name, std::string_view subscript,
+		                           lesh::tl::string& found) {
+			(void)name, (void)subscript, (void)found;
+			return false;
+		}
 		// A subscript a builtin or a nameref holds as text, expanded as the word
 		// of an assignment. False when the expansion failed.
 		virtual bool expand_subscript(std::string_view text, lesh::tl::string& out) {

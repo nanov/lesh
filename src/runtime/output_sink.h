@@ -121,4 +121,8 @@ private:
 	lesh::tl::string* _into;
 };
 
+// As bash's `declare -p` quotes a value and a hash's key (builtin_typeset.cpp).
+void put_bash_quoted(output_sink& out, std::string_view text);
+void put_bash_key(output_sink& out, std::string_view key);
+
 } // namespace lesh::runtime

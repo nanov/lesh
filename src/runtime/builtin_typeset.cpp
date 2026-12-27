@@ -553,6 +553,8 @@ void put_value(output_sink& out, const described& d, int style) {
 	out.put(" )");
 }
 
+} // namespace
+
 // bash's double quotes for a `declare -p` value: `"`, `$`, a backquote and a
 // backslash escaped; or `$'...'` when a byte does not print.
 void put_bash_quoted(output_sink& out, std::string_view text) {
@@ -583,6 +585,8 @@ void put_bash_key(output_sink& out, std::string_view key) {
 	else
 		put_bash_quoted(out, key);
 }
+
+namespace {
 
 // The letters of a declaration in bash's order; false for none.
 bool put_bash_letters(output_sink& out, const described& d) {
@@ -1537,8 +1541,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			if (bracket != std::string_view::npos && is_name(base) && !state.is_hash(base) &&
 			    state.opts().on(zsh_opt::opt::basharrays)) {
 				// bash: arithmetic, and without a value the array alone.
-				const arithmetic_result r = has_value ? evaluate(sub, state) : arithmetic_result{};
-				if (has_value && !r.ok) {
+				const tl::string text = has_value ? state.subscript_text(sub) : tl::string{};
+				const bool blank = text.view().empty() && !sub.empty();  // `a[$i]` with no `i` is 0
+				const arithmetic_result r = blank ? arithmetic_result{} : evaluate(text.view(), state);
+				if (has_value && !blank && !r.ok) {
 					report("%.*s: %s", static_cast<int>(sub.size()), sub.data(),
 					       r.error != nullptr ? r.error : "bad array subscript");
 					return kAborts;
@@ -1552,8 +1558,15 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			if (bracket != std::string_view::npos && is_name(base)) {
 				int64_t index = 0;
 				const auto parsed = std::from_chars(sub.data(), sub.data() + sub.size(), index);
-				const bool numeric =
-					parsed.ec == std::errc{} && parsed.ptr == sub.data() + sub.size();
+				bool numeric = parsed.ec == std::errc{} && parsed.ptr == sub.data() + sub.size();
+				if (!numeric && !in_bash && !state.is_hash(base) &&
+				    sub.find_first_of(",@*") == std::string_view::npos && !sub.starts_with('(')) {
+					// `typeset 'a[i+1]=v'`, quoted: arithmetic.
+					const tl::string text = state.subscript_text(sub);
+					const arithmetic_result r = evaluate(text.view(), state);
+					numeric = !text.view().empty() && r.ok;
+					index = r.value;
+				}
 				if (o.is_private && make_local) {
 					complain(state, who, "%.*s: can't create local array elements",
 					         static_cast<int>(name.size()), name.data());
@@ -1562,6 +1575,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				if (make_local && !state.is_local(base)) {
 					complain(state, who, "%.*s: can't create local array elements",
 					         static_cast<int>(name.size()), name.data());
+					if (!in_bash)
+						return kAborts;
 					status = 1;
 					continue;
 				}
@@ -1584,6 +1599,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			}
 		}
 		if (!is_name(name)) {
+			if (state.like_zsh() && arg == "-")
+				continue;  // zsh ends the options at it, as at `--`
 			if (state.like_zsh() && !(name.size() > 2 && name.front() == '{' &&
 			                          name.back() == '}' &&
 			                          is_name(name.substr(1, name.size() - 2))))
@@ -1676,6 +1693,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				tl::string element{name};
 				put_subscript(element, *op);
 				complain(state, who, "%s: can't create local array elements", element.c_str());
+				if (!in_bash)
+					return kAborts;
 				status = 1;
 				continue;
 			}
@@ -1799,10 +1818,11 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				continue;
 			}
 		}
+		// -a on a scalar: bash keeps the value as element 0, and zsh drops it.
 		if (o.array && !state.is_array(name)) {
 			std::string_view previous;
 			const bool there = !created && state.lookup(name, previous);
-			const bool had = there && !previous.empty();
+			const bool had = bash && there;
 			const tl::string kept{previous};
 			const std::string_view one[] = {kept};
 			unassigned = bash && !there && !has_value;

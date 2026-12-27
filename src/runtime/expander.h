@@ -601,6 +601,9 @@ public:
 	[[nodiscard, gnu::noinline]] expansion_status flagged_write_subscript(
 		std::string_view name, std::string_view interior, int64_t& first, int64_t& last,
 		bool& range) noexcept;
+	// What `$name[...]` is, as one text appended to `out`.
+	[[nodiscard, gnu::noinline, gnu::cold]] expansion_status selected_text(
+		std::string_view name, std::string_view subscripts, tl::string& out) noexcept;
 
 	// True when an expansion reported an error POSIX makes FATAL to a
 	// non-interactive shell: `${x?message}` fired, or `set -u` met an unset
@@ -761,8 +764,10 @@ private:
 		// case that forced this out of the double_quoted flag: it has double-quote
 		// rules minus `"`, so `\"` stays `\"` there and becomes `"` inside quotes.
 		[[nodiscard]] constexpr bool escapes(char c) const noexcept {
-			if (!double_quoted)
-				return true;  // outside quotes a backslash escapes anything
+			// Outside quotes a backslash escapes anything, except in what an
+			// unquoted `${(e)x}` reads: that is a here-document's body.
+			if (!double_quoted && mode != syntax::lex_mode::here_doc_body)
+				return true;
 			if (c == '$' || c == '`' || c == '\\' || c == '\n')
 				return true;
 			if (c == '}' && in_braces)
@@ -916,6 +921,7 @@ private:
 	// fatal error. Worded exactly as the parser words it, because which layer
 	// caught it is lesh's business and not the user's.
 	void report_malformed(syntax::token_error error) noexcept;
+	[[gnu::cold]] void refuse_assignment() noexcept;
 
 	// zsh's `=cmd` (#342). See expander.cpp.
 	[[gnu::cold]] bool expand_equals(std::string_view rest,
@@ -952,8 +958,12 @@ private:
 	};
 	[[nodiscard]] expansion_status evaluate_substring(std::string_view offset,
 	                                                  std::string_view length,
-	                                                  bool has_length,
+	                                                  bool has_length, std::string_view name,
+	                                                  std::string_view subscripts,
 	                                                  substring_bounds& out) noexcept;
+	[[nodiscard, gnu::cold, gnu::noinline]] expansion_status bash_substring(
+		std::string_view offset, std::string_view length, std::string_view name,
+		std::string_view subscripts, substring_bounds& out) noexcept;
 	// The characters of `value` the bounds select. False, reported, when a negative
 	// length ends before the offset.
 	[[nodiscard]] bool slice_characters(std::string_view value, const substring_bounds& b,
@@ -1100,6 +1110,10 @@ private:
 		bool as_fields = false;
 		bool from_array = false;
 		bool gapped = false;  // `elements` have indices of their own (#349)
+		// `a[0,0]`, unset in zsh and still a range: of no element, or of the one
+		// empty element where the Array has none (`one_empty`).
+		bool no_range = false;
+		bool one_empty = false;
 		// What a HASH's subscript selected (#365), for the `(k)` and `(v)`
 		// flags; null for anything else.
 		hash_pick* picked = nullptr;
@@ -1323,9 +1337,10 @@ private:
 	                                       int64_t n, std::string_view value) noexcept;
 	[[nodiscard]] int64_t word_search(const subscript_flags& f,
 	                                  const tl::arena_array<std::string_view>& words) noexcept;
+	[[nodiscard, gnu::cold, gnu::noinline]] bool starts_no_range(const subscript_flags& f) noexcept;
 	[[gnu::noinline]] void apply_flagged_group(const subscript_flags* fa,
 	                                           const subscript_flags* fb, bool range, int64_t a,
-	                                           int64_t b, array_view elements,
+	                                           int64_t b, array_view& elements,
 	                                           subscript_state& now, std::string_view& value,
 	                                           uint32_t& first, uint32_t& last,
 	                                           const array_indices& gapped) noexcept;
@@ -1579,7 +1594,21 @@ private:
 	// prints one empty field, because the empty VARIABLE is content and the `$@` is
 	// not. Two flags rather than one, because `""` must still start a field.
 	bool _saw_empty_at = false;
-	bool _saw_other_content = false;
+	// Whether `(i)` and `(I)` on an Array give the element, as under `(v)`.
+	bool _index_is_value = false;
+	// kContent, with kContentLast's second bit while no empty `"$@"` came after it.
+	uint8_t _saw_other_content = 0;
+	static constexpr uint8_t kContent = 1;
+	static constexpr uint8_t kContentLast = 3;
+	static constexpr uint8_t kElement = 4;  // an element of `"${a[@]}"`, a field in bash if empty too
+	void saw_empty_at() noexcept {
+		_saw_empty_at = true;
+		_saw_other_content &= kContent | kElement;
+	}
+	// Whether quotes that hold an empty `"$@"` and expansions that gave no text are
+	// no field: in bash always, in zsh when the `"$@"` comes last - after a command
+	// substitution they are one - and in sh never, as in dash. `body` is the quotes'.
+	[[nodiscard, gnu::cold, gnu::noinline]] bool at_drops_empty_text(std::string_view body) const noexcept;
 	// A pattern here was given the group, which a message leaves out.
 	bool _grouped = false;
 	bool _refused = false;  // refuse_pattern spoke

@@ -2,6 +2,7 @@
 
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
+#include "leshtl/string.h"
 #include "runtime/zsh_tables.h"
 #include <atomic>
 #include <cstddef>
@@ -203,6 +204,20 @@ public:
 		(void)name;
 		(void)key;
 		(void)value;
+		return element_write::bad_subscript;
+	}
+	// `a[(I)x]`: the text zsh's subscript flags find, `subscript` with its
+	// brackets, and a write to the element they name. False when refused, and
+	// reported.
+	[[nodiscard]] virtual bool read_searched(std::string_view name, std::string_view subscript,
+	                                         tl::string& found) {
+		(void)name, (void)subscript, (void)found;
+		return false;
+	}
+	[[nodiscard]] virtual element_write set_searched(std::string_view name,
+	                                                 std::string_view subscript,
+	                                                 arith_value& value) {
+		(void)name, (void)subscript, (void)value;
 		return element_write::bad_subscript;
 	}
 	// THE INTEGER PASS'S READ AND WRITE. read_integer is read_value for a

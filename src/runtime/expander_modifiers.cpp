@@ -507,7 +507,8 @@ size_t expander::modifiers_end(std::string_view text, size_t at) const noexcept 
 // `@[2]` is `argv[2]`, and `1[2]`, whose value is a scalar, `${1}[2]`.
 std::string_view expander::subscripted_special(std::string_view body, bool& fields) noexcept {
 	fields = false;
-	if (_options.on(zsh_opt::opt::ksharrays))
+	// Not in sh and bash, where it is a bad substitution.
+	if (_options.on(zsh_opt::opt::ksharrays) && !_options.on(zsh_opt::opt::zshdiagnostics))
 		return body;
 	size_t n = 0;
 	while (n < body.size() && body[n] >= '0' && body[n] <= '9')
@@ -554,6 +555,8 @@ size_t expander::expand_unbraced_special(std::string_view text, size_t end,
                                          std::string_view name, expand_context ctx,
                                          tl::arena_array<std::string_view>& out,
                                          expansion_status& status) noexcept {
+	if (_options.on(zsh_opt::opt::ksharrays))
+		return 0;  // only braces bind a subscript there
 	if (text[end] == ':')
 		return expand_unbraced_modified(text, end, name, ctx, out, status);
 	const uint32_t close =

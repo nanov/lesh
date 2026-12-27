@@ -498,8 +498,10 @@ TEST_F(ExecutorTypeset, ElementOperandsWriteTheLocalMadeBeforeThem) {
 }
 
 TEST_F(ExecutorTypeset, AnElementOperandCannotMakeALocal) {
-	EXPECT_EQ(capture("a=(x); f() { local a[1]=y; echo $?; }; f 2>/dev/null; echo $a"),
-	          "1\nx\n");
+	// It ends the script, as in zsh, unless `eval` contains it.
+	EXPECT_EQ(capture("a=(x); f() { local a[1]=y; echo in; }; eval f 2>/dev/null; echo $? $a"),
+	          "1 x\n");
+	EXPECT_EQ(capture("a=(x); f() { local a[1]=y; }; f 2>/dev/null; echo not reached"), "");
 }
 
 TEST_F(ExecutorTypeset, AnOperandValueIsNotSplit) {

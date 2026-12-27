@@ -34,7 +34,7 @@ namespace {
 constexpr char kUsage[] =
 	"history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg "
 	"[arg...]\n";
-constexpr builtin_result kDiscards{1, control_flow::exit_shell, 1, failure_kind::discards};
+constexpr builtin_result kDiscards{2, control_flow::exit_shell, 1, failure_kind::discards};
 
 builtin_result failed() { return {1, control_flow::normal, 1, failure_kind::operational}; }
 

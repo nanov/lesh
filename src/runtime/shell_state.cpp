@@ -151,6 +151,9 @@ thread_local tl::string t_refusal_text;
 // Whether the last report_readonly was for a readonly variable, for the
 // executor's assignment error to ask (take_readonly_report).
 thread_local bool t_readonly_reported = false;
+// The same for a number bash cannot read, and what the refusal leaves for it.
+thread_local bool t_integer_reported = false;
+thread_local bool t_integer_refused = false;
 
 // A count: decimal digits and nothing else. False for empty, a sign, or more
 // than fits.
@@ -2074,14 +2077,16 @@ arith_value shell_state::read_array_value(std::string_view name, bool& is_set,
 	is_set = false;
 	{
 		// Under ksharrays an Array reads as its first element here too (#345),
-		// an associative one as its key 0. In zsh's reading it is its elements,
+		// an associative one as its first value, in bash its key 0. In zsh's reading it is its elements,
 		// joined: a number when there is one of them.
 		parameter_value v;
 		if (!lookup_value(name, v) || !v.is_array)
 			return {};  // unset is zero, not an error
 		is_set = true;
 		if (_options.on(zsh_opt::opt::ksharrays)) {
-			if (is_hash(name)) {
+			if (v.is_hash() && _options.on(zsh_opt::opt::zshdiagnostics)) {
+				text = v.elements.count != 0 ? v.elements[0] : std::string_view{};
+			} else if (v.is_hash()) {
 				if (!lookup_key(name, "0", text))
 					return {};
 			} else if (v.elements.count == 0 ||
@@ -2542,6 +2547,17 @@ bool shell_state::special_parameter(std::string_view name) const {
 size_t shell_state::describe_parameter(std::string_view name, char* out,
                                        size_t capacity) const {
 	parameter_value v;
+	if (!name.empty() && name[0] < 'A' && name[0] != '.') [[unlikely]] {
+		// The parameters whose name is a sign or a number.
+		const std::string_view type = name == "@" || name == "*" ? "array-readonly-special"
+		                              : name == "0"              ? "scalar-special"
+		                              : name == "-"              ? "scalar-readonly-special"
+		                              : name[0] >= '0' && name[0] <= '9' ? "array-special"
+		                                                                 : "integer-readonly-special";
+		const size_t length = std::min(type.size(), capacity);
+		std::memcpy(out, type.data(), length);
+		return length;
+	}
 	if (!peek_value(name, v)) {
 		// Declared without a value under typesettounset, it has a type.
 		static constexpr auto unset_row = static_cast<size_t>(zsh_opt::row("typesettounset"));
@@ -2878,6 +2894,8 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	// each have to learn a second reason.
 	const char* why = t_refusal != nullptr ? t_refusal : "is read only";
 	t_readonly_reported = t_refusal == nullptr;
+	t_integer_reported = t_integer_refused && t_refusal != nullptr;
+	t_integer_refused = false;
 	t_refusal = nullptr;
 	if (*why == '\0')
 		return;
@@ -2908,6 +2926,10 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	       static_cast<int>(name.size()), name.data(), why);
 }
 
+bool shell_state::take_integer_report() noexcept {
+	return std::exchange(t_integer_reported, false);
+}
+
 bool shell_state::takes_large(const tl::small_string* now, size_t size) {
 	return (now != nullptr ? now->can_hold(size) : tl::memory_limit::has_room(size)) ||
 	       refuse_large();
@@ -2920,6 +2942,26 @@ bool shell_state::refuse_large() {
 	t_refusal_text.append(" MiB of memory");
 	t_refusal = t_refusal_text.c_str();
 	return false;
+}
+
+element_write shell_state::set_searched(std::string_view name, std::string_view subscript,
+                                        arith_value& value) {
+	if (is_keyed(name)) {
+		// `h[(e)k]` is the key; what a search finds in a hash is not written.
+		const size_t close = subscript.find(')');
+		if (subscript.substr(0, close).find_first_of("rRiIkK") != std::string_view::npos)
+			return element_write::ok;
+		return set_keyed(name, subscript.substr(close + 1, subscript.size() - close - 2), value);
+	}
+	int64_t first = 0;
+	int64_t last = 0;
+	bool range = false;
+	if (!find_subscript(name, subscript.substr(1, subscript.size() - 2), first, last, range))
+		return element_write::refused;
+	if (range)
+		return element_write::bad_subscript;
+	// find_subscript counts from 1, and the option may not.
+	return set_element_value(name, first - (_options.on(zsh_opt::opt::ksharrays) ? 1 : 0), value);
 }
 
 bool shell_state::take_readonly_report() noexcept {
@@ -3967,7 +4009,7 @@ bool shell_state::fill_gaps(array_storage& a) {
 }
 
 bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
-                         std::span<const std::string_view> with) {
+                         std::span<const std::string_view> with, bool list) {
 	if (first != last) {
 		first = zsh_opt::range_side(first);
 		last = zsh_opt::range_side(last);
@@ -3976,12 +4018,23 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 	element_home made = element_home::was_there;
 	variable* v = element_target(name, created, made);
 	if (v == nullptr) {
-		if (t_refusal == kDeriveFirst)
+		if (t_refusal == kDeriveFirst) {
+			// bash looks at the subscript before the value: `declare -i a; a[-9]=1+`.
+			// A name with no value counts back from one element.
+			if (first == last && first < 0 && _options.on(zsh_opt::opt::basharrays) &&
+			    element_index(name, first) < 0) {
+				parameter_value now;
+				if (first != -1 || (lookup_value(name, now) && now.is_array)) {
+					t_refusal = "bad array subscript";
+					return false;
+				}
+			}
 			return write_derived(name, with,
-			                     [&](auto list) { return splice(name, first, last, list); });
+			                     [&](auto values) { return splice(name, first, last, values); });
+		}
 		if (t_refusal == kScalarRefusal && with.size() == 1 && _options.on(zsh_opt::opt::basharrays))
 			return splice_by_index(name, nullptr, first, with[0]);
-		return write_scalar_characters(name, first, last, with, false);
+		return !list && write_scalar_characters(name, first, last, with, false);
 	}
 	const auto undo = [&] {
 		if (made == element_home::was_there)
@@ -5351,6 +5404,7 @@ bool shell_state::evaluate_number(std::string_view text, arith_value& out) {
 		const char* const why = (arithmetic_mode() & arith_zsh) != 0 ? r.zsh_error : r.error;
 		t_refusal_text.assign(why != nullptr ? why : "bad math expression");
 		t_refusal = t_refusal_text.c_str();
+		t_integer_refused = _options.on(zsh_opt::opt::basharrays);
 		return false;
 	}
 	out = r.formatted && format.is_float ? arith_value::real(format.real) : arith_value{r.value};

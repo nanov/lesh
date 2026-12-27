@@ -822,6 +822,10 @@ private:
 	// PROMPT_SUBST and %j (#370), for `runtime/prompt_escapes.cpp`.
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) override;
 	bool expand_subscript(std::string_view text, lesh::tl::string& out) override;
+	bool find_subscript(std::string_view name, std::string_view text, int64_t& first, int64_t& last,
+	                    bool& range) override;
+	bool read_searched(std::string_view name, std::string_view subscript,
+	                   lesh::tl::string& found) override;
 	bool run_in_builtin(std::string_view code, int* status) override;
 	bool call_function(std::string_view name, std::span<const std::string_view> args,
 	                   int& status) override;
@@ -1061,8 +1065,9 @@ private:
 	// `_exit_requested`, the unwind every construct already stops for, and
 	// `_aborting` says that this one is to be contained. Returns 1.
 	int abort_to_eval();
-	// bash's too many operands (failure_kind::discards).
-	int discard_to_top();
+	// bash's too many operands (failure_kind::discards), and arithmetic an
+	// integer is given and cannot be read.
+	int discard_to_top(int status);
 	void memory_limit_passed(const char* what = "");
 	// zsh's nomatch (#338), already reported: zsh's error abort under
 	// errorabort, as for a refused readonly write, and otherwise the fatal
@@ -1071,6 +1076,11 @@ private:
 	// zsh's error abort for an expansion, or for `${x?}` (`exit_script`) the
 	// exit zsh makes of it in a script, status 1, which no `eval` contains.
 	[[gnu::cold]] void zsh_expansion_failed(bool exit_script) noexcept {
+		if (shell_state::take_integer_report()) {  // `${i:=1+}`
+			_no_match = true;  // the status is 1
+			(void)discard_to_top(1);
+			return;
+		}
 		if (exit_script && !_state.interactive()) {
 			_no_match = true;
 			_exit_requested = true;
@@ -1478,7 +1488,7 @@ private:
 	// One extended assignment (#283) - `f=(...)`, `f+=(...)`, `f+=x` - expanded
 	// and applied, its trace text pushed to `traced`. False when it was refused,
 	// having reported why; an expansion error sets _expansion_error instead.
-	[[nodiscard]] bool refuse_element_append(std::string_view name, bool list);
+	[[nodiscard]] bool refuse_element_list(std::string_view name, bool list);
 	[[nodiscard]] int glob_assignment(std::string_view text, tl::arena_blocks& blocks,
 	                                  tl::arena_array<std::string_view>& traced);
 	[[nodiscard]] bool apply_indexed_list(const syntax::tree& t, const syntax::node& list,
