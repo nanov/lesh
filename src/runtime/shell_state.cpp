@@ -2074,14 +2074,16 @@ arith_value shell_state::read_array_value(std::string_view name, bool& is_set,
 	is_set = false;
 	{
 		// Under ksharrays an Array reads as its first element here too (#345),
-		// an associative one as its key 0. In zsh's reading it is its elements,
+		// an associative one as its first value, in bash its key 0. In zsh's reading it is its elements,
 		// joined: a number when there is one of them.
 		parameter_value v;
 		if (!lookup_value(name, v) || !v.is_array)
 			return {};  // unset is zero, not an error
 		is_set = true;
 		if (_options.on(zsh_opt::opt::ksharrays)) {
-			if (is_hash(name)) {
+			if (v.is_hash() && _options.on(zsh_opt::opt::zshdiagnostics)) {
+				text = v.elements.count != 0 ? v.elements[0] : std::string_view{};
+			} else if (v.is_hash()) {
 				if (!lookup_key(name, "0", text))
 					return {};
 			} else if (v.elements.count == 0 ||

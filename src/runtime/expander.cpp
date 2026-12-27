@@ -2818,7 +2818,14 @@ expander::array_step expander::expand_array_parameter(
 		step.value = {};
 		// Under ksharrays (#345) an Array without a subscript is its first
 		// element, for every operator: `$a` and `${#a}` read `${a[0]}`.
-		if (_options.on(zsh_opt::opt::ksharrays))
+		// zsh has a hash's first value there, bash its key 0.
+		if (_options.on(zsh_opt::opt::ksharrays)) {
+			if (parameter_value v; _options.on(zsh_opt::opt::zshdiagnostics) &&
+			                       _params.lookup_value(name, v) && v.is_hash()) [[unlikely]] {
+				step.found = true;
+				step.value = v.elements.count != 0 ? v.elements[0] : std::string_view{};
+				return step;
+			}
 			subscripts = "[0]";
 	}
 	if (_options.on(zsh_opt::opt::basharrays) &&
@@ -4976,10 +4983,12 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 		if (!_params.lookup_value(name, v))
 			return true;
 		found = true;
-		if (v.is_hash() && half != hash_half::natural && half != hash_half::values) [[unlikely]] {
+		if (v.is_hash() && _options.on(zsh_opt::opt::ksharrays)) [[unlikely]] {
+			words.push(v.elements.count != 0 ? pin(v.elements[0]) : std::string_view{});
+		} else if (v.is_hash() && half != hash_half::natural && half != hash_half::values) [[unlikely]] {
 			is_array = true;
 			entries(keys_of(name, v), v.elements, 0, v.elements.count);
-		} else if (v.is_array && !v.is_hash() && _options.on(zsh_opt::opt::ksharrays)) [[unlikely]] {
+		} else if (v.is_array && _options.on(zsh_opt::opt::ksharrays)) [[unlikely]] {
 			// Its first element, as it is without flags.
 			found = v.elements.count != 0 &&
 			        (v.shape != array_shape::gapped || _params.lookup_indices(name).at[0] == 0);

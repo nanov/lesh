@@ -93,3 +93,7 @@ eval 'print ${u::-1}'; print $?; eval 'print "${u:0:-1}"'; print $?; set --; eva
 
 --- ksharrays: ${@:#pattern} is a word each
 setopt ksharrays; p() { print -r -- $# "$@"; }; p "${@:#x}"; set -- x y z; p "${@:#x}"; p ${@:#x}; p "${*:#x}"; p "${(M)@:#x}"
+
+--- ksharrays: a hash without a subscript is its first value
+setopt ksharrays; typeset -A h; h=(a 1); p() { print -r -- $# "$@"; }; p $h; p "x${h}y" ${h:-n} ${#h} ${+h}; x=$h; p $x ${(k)h} "${(kv)h}" ${h/1/z} ${(k)h[@]} $((h + 1))
+h=(); p $h; p "$h" ${h-n} ${h:-n}
