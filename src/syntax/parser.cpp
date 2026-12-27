@@ -24,14 +24,12 @@ namespace {
 
 // Where the NAME a word begins with ends, 0 when it begins with none.
 size_t assigned_name_end(std::string_view text) noexcept {
-	if (!shell_name::starts(text))
-		return 0;
-	size_t i = shell_name::end(text);
+	size_t i = shell_name::take(text);
 	// A line continuation inside the NAME is removed before the input is
 	// tokenised, so `fo\<newline>o=bar` is an assignment to `foo`. Read as a
 	// backslash it was not an assignment at all and `foo=bar` ran as a command
 	// (quote-p.tst's 'line continuation in assignment').
-	while (i + 1 < text.size() && text[i] == '\\' && text[i + 1] == '\n')
+	while (i != 0 && i + 1 < text.size() && text[i] == '\\' && text[i + 1] == '\n')
 		i = shell_name::end(text, i + 2);
 	return i;
 }
@@ -925,13 +923,9 @@ private:
 
 	// What zsh takes as a `for` loop's name: an identifier, or digits.
 	[[nodiscard]] static bool loop_name(std::string_view text) noexcept {
-		const bool digits = !text.empty() && text[0] >= '0' && text[0] <= '9';
-		for (const char c : text)
-			if (!((c >= '0' && c <= '9') ||
-			      (!digits && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
-			                   static_cast<unsigned char>(c) >= 0x80 || c == '\\' || c == '\n'))))
-				return false;
-		return true;
+		if (!text.empty() && text[0] >= '0' && text[0] <= '9')
+			return text.find_first_not_of("0123456789") == std::string_view::npos;
+		return assigned_name_end(text) == text.size();
 	}
 
 	node_index parse_for() noexcept {

@@ -325,6 +325,14 @@ TEST(UiCompleteToken, ADollarInsideAWordStillCompletesTheVariable) {
 	EXPECT_EQ(found.from, 9u);
 }
 
+TEST(UiCompleteToken, ANameWithLettersBeyondAsciiIsAVariable) {
+	// #499
+	const token_under_cursor found = token_at("echo $grö", 10);
+	EXPECT_EQ(found.source, completion_source::variable);
+	EXPECT_EQ(found.from, 6u);
+	EXPECT_NE(token_at("echo $a€", 10).source, completion_source::variable);
+}
+
 // The no-expander rule, made visible: a prefix whose `$` is not a plain
 // parameter cannot be completed, because completing it would mean knowing what
 // it expands to.

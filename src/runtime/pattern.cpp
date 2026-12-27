@@ -8,6 +8,7 @@
 #include "substrate/numeric.h"
 
 #include "substrate/grapheme.h"
+#include "substrate/shell_name.h"
 #include "substrate/unicode_ctype.h"
 
 #include "leshtl/string.h"
@@ -112,13 +113,11 @@ namespace {
 // in no class.
 [[gnu::noinline]] bool in_wide_class(std::string_view name, char32_t c) {
 	unicode::posix_class k{};
-	if (name == "IDENT") {
-		if (zsh_opt::shell_flags != nullptr &&
-		    (*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::posixidentifiers)) != 0)
-			return false;
-		name = "alnum";
-	}
-	if (c > 0x10FFFF || !unicode::posix_class_named(name, k))
+	if (c > 0x10FFFF)
+		return false;
+	if (name == "IDENT")
+		return shell_name::holds_beyond(c);
+	if (!unicode::posix_class_named(name, k))
 		return false;
 	return unicode::in_class(k, c);
 }

@@ -267,7 +267,7 @@ size_t parameter_name_length(std::string_view body) noexcept {
 		default:
 			break;
 	}
-	return shell_name::starts(body) ? shell_name::end(body, 0) : 0;
+	return shell_name::take(body);
 }
 
 constexpr bool is_ascii_letter(char c) noexcept {
@@ -9391,9 +9391,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 // POSIX 2.9.1's declaration utility. The header argues why this is a scan the
 // caller drives rather than a role the parser marks.
 
-bool declaration_scan::operand_is_assignment(std::string_view word) const noexcept {
-	if (_state != state::declaring)
-		return false;
+bool declaration_scan::assigns(std::string_view word) noexcept {
 	// The word AS WRITTEN, so an `=` that only appears after an expansion does not
 	// count: `a='A=1'; export $a` sets A through field splitting, not through this.
 	const size_t eq = word.find('=');
@@ -10144,9 +10142,9 @@ std::string_view expander::own_field(std::string_view bytes) noexcept {
 namespace {
 
 // The NAME of a word that is `$name`, `${name}`, `"$name"` or `"${name}"` and
-// nothing else, or empty. A name in the shell's portable sense - a letter or
-// `_`, then letters, digits and `_` - so a special parameter, a positional
-// one, an operator and a subscript all answer empty and take the general path.
+// nothing else, or empty. An ASCII name - a letter or `_`, then letters, digits
+// and `_` - so `$größe`, a special parameter, a positional one, an operator and
+// a subscript all answer empty and take the general path.
 std::string_view bare_variable_name(std::string_view text, bool& quoted) noexcept {
 	quoted = text[0] == '"';
 	if (quoted) {
@@ -10162,7 +10160,7 @@ std::string_view bare_variable_name(std::string_view text, bool& quoted) noexcep
 			return {};
 		name = name.substr(1, name.size() - 2);
 	}
-	return shell_name::is(name) ? name : std::string_view{};
+	return shell_name::is_ascii(name) ? name : std::string_view{};
 }
 
 } // namespace
@@ -10418,7 +10416,8 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 	}
 	// zsh ends a `$name` where the group began or the alternative ended: it is
 	// `${a}_x` for `{$a,b}_x` and `$a{_x,b}`, where bash reads `$a_x`.
-	const auto open_name = [this](std::string_view before, std::string_view after) -> size_t {
+	const auto open_name = [this](std::string_view before, std::string_view after)
+	                           __attribute__((always_inline)) -> size_t {
 		if (after.empty() || !(shell_name::goes_on(after) ||
 		                       after[0] == '[' || after[0] == ':') ||
 		    _options.on(zsh_opt::opt::basharrays))

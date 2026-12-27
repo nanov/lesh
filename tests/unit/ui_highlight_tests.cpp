@@ -256,6 +256,13 @@ TEST(UiHighlight, ExpansionsAndSubstitutionsArePaintedByKind) {
 	EXPECT_TRUE(fixture.has(line, "~", "expansion.tilde"));
 }
 
+TEST(UiHighlight, ANameWithLettersBeyondAsciiIsPaintedWhole) {
+	// #499
+	highlight_fixture fixture;
+	EXPECT_TRUE(fixture.has("echo $größe€", "$größe", "expansion.parameter"));
+	EXPECT_TRUE(fixture.has("größe=~/a", "~", "expansion.tilde"));
+}
+
 TEST(UiHighlight, AProcessSubstitutionIsACommandExpansionAndNoError) {
 	// #400: without the grammar the highlight parse read `<` and then a `(` it
 	// called a syntax error.

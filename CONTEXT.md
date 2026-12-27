@@ -28,7 +28,10 @@ A token of shell punctuation. **Control operators** (`|`, `;`, `&`, `&&`, `||`,
 _Avoid_: separator, special char.
 
 **Name** _[floor]_:
-An identifier: `[A-Za-z_][A-Za-z0-9_]*`. What a variable is denoted by.
+An identifier: `[A-Za-z_][A-Za-z0-9_]*`. What a variable is denoted by. In the
+lesh and zsh presets a letter or digit beyond ASCII counts too, first as well
+(`größe`, `名`), unless `posixidentifiers` is on (#499). `substrate/shell_name.h`
+is the one place that decides it.
 _Avoid_: var name, key.
 
 **Blank** _[floor]_:

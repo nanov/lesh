@@ -285,6 +285,7 @@ add_library(lesh_substrate STATIC
 	src/substrate/log.cpp
 	src/substrate/log.h
 	src/substrate/measure.h
+	src/substrate/shell_name.cpp
 	src/substrate/shell_name.h
 	src/substrate/stack_room.cpp
 	src/substrate/stack_room.h
@@ -1202,6 +1203,7 @@ add_executable(lesh_tests
 	tests/unit/getopts_tests.cpp
 	tests/unit/grapheme_tests.cpp
 	tests/unit/unicode_ctype_tests.cpp
+	tests/unit/shell_name_tests.cpp
 	tests/unit/history_store_tests.cpp
 	tests/unit/ui_history_blob_tests.cpp
 	tests/unit/ui_history_log_tests.cpp

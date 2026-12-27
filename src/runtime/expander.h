@@ -479,7 +479,9 @@ public:
 	// splitting and `export $a` with a='A B' exporting two names. dash reads the
 	// same text and answers the same way, which is why `export "A"=~` leaves the
 	// tilde alone - the word does not OPEN with a name.
-	[[nodiscard]] bool operand_is_assignment(std::string_view word) const noexcept;
+	[[nodiscard]] bool operand_is_assignment(std::string_view word) const noexcept {
+		return _state == state::declaring && assigns(word);
+	}
 
 	// Offers the first field a word expanded to, for a word that was not taken as
 	// an assignment operand. Only the words BEFORE the utility's name can change
@@ -515,6 +517,9 @@ public:
 	}
 
 private:
+	// Whether `word` is `name=...` or `name+=...`.
+	[[nodiscard]] static bool assigns(std::string_view word) noexcept;
+
 	enum class state : uint8_t {
 		// Before the command name. `command` and its options may still precede it.
 		searching,

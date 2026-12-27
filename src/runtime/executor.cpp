@@ -3721,13 +3721,13 @@ static bool only_comments_left(std::string_view source, size_t at) noexcept {
 
 namespace {
 
-// Whether `source` may read `$_`: a `_` that no name continues, after what can
-// stand before a parameter's name.
+// Whether `source` may read `$_`: a `_` that no ASCII name continues, after what
+// can stand before a parameter's name.
 bool names_last_argument(std::string_view source) noexcept {
 	for (size_t at = source.find('_'); at != std::string_view::npos; at = source.find('_', at + 1)) {
 		if (at == 0 || std::string_view{"${)#=~^+"}.find(source[at - 1]) == std::string_view::npos)
 			continue;
-		if (!shell_name::goes_on(source, at + 1))
+		if (at + 1 == source.size() || !shell_name::is_ascii_rest(source[at + 1]))
 			return true;
 	}
 	return false;

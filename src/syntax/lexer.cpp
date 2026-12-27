@@ -1732,14 +1732,14 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 			}
 			return finish(token_kind::seg_parameter);
 		}
-		if (shell_name::starts(_source, at_next)) {
-			_position = static_cast<uint32_t>(shell_name::end(_source, at_next));
-			for (;;) {
+		if (const auto end = static_cast<uint32_t>(shell_name::take(_source, at_next)); end != at_next) {
+			_position = end;
+			while (char_at(_position) == '\\') [[unlikely]] {
 				const uint32_t at = past_continuations(_position);
-				const auto end = static_cast<uint32_t>(shell_name::end(_source, at));
-				if (end == at)
+				const auto further = static_cast<uint32_t>(shell_name::end(_source, at));
+				if (further == at)
 					break;
-				_position = end;
+				_position = further;
 			}
 			return finish(token_kind::seg_parameter);
 		}

@@ -15,6 +15,7 @@
 #include "substrate/environ.h"
 #include "substrate/lazy_symbol.h"
 #include "substrate/numeric.h"
+#include "substrate/shell_name.h"
 #include "substrate/unicode_ctype.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
@@ -350,6 +351,7 @@ int64_t nanoseconds(clockid_t clock) noexcept {
 
 shell_state::shell_state() {
 	zsh_opt::shell_flags = &_options.flags;
+	shell_name::ascii_only = {&_options.flags, zsh_opt::flag(zsh_opt::opt::posixidentifiers)};
 	_pid = static_cast<int>(getpid());
 	_computed.started = monotonic_nanoseconds();
 	_own_path = resolve_own_path();
@@ -500,6 +502,8 @@ shell_state::shell_state() {
 shell_state::~shell_state() {
 	if (zsh_opt::shell_flags == &_options.flags)
 		zsh_opt::shell_flags = nullptr;
+	if (shell_name::ascii_only.options == &_options.flags)
+		shell_name::ascii_only = {};
 	for (layer_frame& f : _layers)
 		drop_zsh_tables(f.zsh);
 	drop_zsh_tables(_zsh_tables);
@@ -2547,7 +2551,7 @@ bool shell_state::special_parameter(std::string_view name) const {
 size_t shell_state::describe_parameter(std::string_view name, char* out,
                                        size_t capacity) const {
 	parameter_value v;
-	if (!name.empty() && name[0] < 'A' && name[0] != '.') [[unlikely]] {
+	if (!name.empty() && static_cast<unsigned char>(name[0]) < 'A' && name[0] != '.') [[unlikely]] {
 		// The parameters whose name is a sign or a number.
 		const std::string_view type = name == "@" || name == "*" ? "array-readonly-special"
 		                              : name == "0"              ? "scalar-special"

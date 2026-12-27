@@ -963,8 +963,9 @@ private:
 		return true;
 	}
 
+	// Past the name that begins at `at`, or `at` when none does.
 	[[nodiscard, gnu::always_inline]] const char* name_end(const char* at) const noexcept {
-		return shell_name::end(at, _end);
+		return shell_name::take(at, _end);
 	}
 
 	[[nodiscard]] std::string_view rest() const noexcept {
@@ -1065,14 +1066,14 @@ private:
 		if (level.too_deep)
 			return {};
 		skip_blanks();
-		if (!shell_name::starts(_p, _end))
+		const char* const start = _p;
+		const char* const stop = name_end(start);
+		if (stop == start)
 			return parse_conditional();
 
 		// An assignment needs a NAME on the left, so the name is read first and the
 		// operator after it decides. A name that is not assigned to is the operand
 		// it would have been anyway, read once rather than re-lexed.
-		const char* const start = _p;
-		const char* const stop = name_end(start);
 		const std::string_view name{start, static_cast<size_t>(stop - start)};
 		if constexpr (Wide) {
 			if (stop != _end && *stop == '(' && zsh()) [[unlikely]] {
@@ -1393,8 +1394,7 @@ private:
 		// The two operands nearly every expression is made of, before the switch.
 		if (is_digit(c))
 			return parse_number();
-		if (shell_name::starts(_p, _end)) {
-			const char* const stop = name_end(_p);
+		if (const char* const stop = name_end(_p); stop != _p) {
 			const std::string_view name{_p, static_cast<size_t>(stop - _p)};
 			_p = stop;
 			if constexpr (Wide) {
@@ -1419,8 +1419,7 @@ private:
 					const char* at = _p + 2;
 					while (at != _end && is_blank_byte(*at))
 						++at;
-					if (shell_name::starts(at, _end)) {
-						const char* const stop = name_end(at);
+					if (const char* const stop = name_end(at); stop != at) {
 						lvalue lv{std::string_view{at, static_cast<size_t>(stop - at)}};
 						_p = stop;
 						if (_p != _end && *_p == '[' && (++_p, !subscript(lv)))
@@ -1817,9 +1816,9 @@ private:
 			}
 			return V{read_key()};
 		}
-		if (!shell_name::starts(_p, _end))
-			return {};
 		const char* const stop = name_end(_p);
+		if (stop == _p)
+			return {};
 		const std::string_view name{_p, static_cast<size_t>(stop - _p)};
 		_p = stop;
 		// `#name[sub]` is 0 in zsh: it looks for a parameter of that whole name.
