@@ -101,3 +101,6 @@ h=(); p $h; p "$h" ${h-n} ${h:-n}
 --- a range with equal ends past the elements has none, and [0,0] is unset
 for w in "" x "x y"; do a=(${=w}); for x y in 0 0 0 1 1 1 2 2 3 3 5 5 -5 -5 2 -1 5 6; do set -- "${(@)a[$x,$y]}"; print -r -- "$x,$y $# ${#a[$x,$y]} ${a[$x,$y]:-D} ${a[$x,$y]-D} ${+a[$x,$y]} ${a[$x,$y]:+s}"; done; done
 setopt ksharrays; a=(a); for x y in 0 0 1 1 2 2 -1 -1 -3 -3; do set -- "${(@)a[$x,$y]}"; print -r -- "$x,$y $# ${#a[$x,$y]} ${a[$x,$y]:-D}"; done
+
+--- a quoted typeset operand has arithmetic in its subscript
+i=2; typeset 'a[i]=x' 'a[$i+1]=y' 'a[$((i+2))]=z'; typeset -p a; typeset 'a[$i]'; print $?; typeset -p a

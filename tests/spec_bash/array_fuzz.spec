@@ -24,3 +24,6 @@ s=abc; printf '<%s>' "${s: -6}" "${s: -3}" "${s: -4}" "${s: -4:2}" "${s: -4:-1}"
 
 --- a subscript whose expansion is empty is 0
 a=(p q); i=; echo "${a[$i]}" "${a[ ]}" ${#a[$j]}; a[$i]=z; echo "${a[@]}"; a[$j]+=y; echo "${a[@]}"; unset 'a[$i]'; declare -p a; declare 'a[$i]=x'; declare -p a
+
+--- a quoted declare operand has its subscript expanded
+i=1; declare 'a[$i]=x' 'a[$((i+2))]=z' 'a[i+1]=y'; declare -p a; f() { local i=2; local 'c[$i]=v'; declare -p c; }; f

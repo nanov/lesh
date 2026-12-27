@@ -1541,8 +1541,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			if (bracket != std::string_view::npos && is_name(base) && !state.is_hash(base) &&
 			    state.opts().on(zsh_opt::opt::basharrays)) {
 				// bash: arithmetic, and without a value the array alone.
-				const arithmetic_result r = has_value ? evaluate(sub, state) : arithmetic_result{};
-				if (has_value && !r.ok) {
+				const tl::string text = has_value ? state.subscript_text(sub) : tl::string{};
+				const bool blank = text.view().empty() && !sub.empty();  // `a[$i]` with no `i` is 0
+				const arithmetic_result r = blank ? arithmetic_result{} : evaluate(text.view(), state);
+				if (has_value && !blank && !r.ok) {
 					report("%.*s: %s", static_cast<int>(sub.size()), sub.data(),
 					       r.error != nullptr ? r.error : "bad array subscript");
 					return kAborts;
@@ -1556,8 +1558,15 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			if (bracket != std::string_view::npos && is_name(base)) {
 				int64_t index = 0;
 				const auto parsed = std::from_chars(sub.data(), sub.data() + sub.size(), index);
-				const bool numeric =
-					parsed.ec == std::errc{} && parsed.ptr == sub.data() + sub.size();
+				bool numeric = parsed.ec == std::errc{} && parsed.ptr == sub.data() + sub.size();
+				if (!numeric && !in_bash && !state.is_hash(base) &&
+				    sub.find_first_of(",@*") == std::string_view::npos && !sub.starts_with('(')) {
+					// `typeset 'a[i+1]=v'`, quoted: arithmetic.
+					const tl::string text = state.subscript_text(sub);
+					const arithmetic_result r = evaluate(text.view(), state);
+					numeric = !text.view().empty() && r.ok;
+					index = r.value;
+				}
 				if (o.is_private && make_local) {
 					complain(state, who, "%.*s: can't create local array elements",
 					         static_cast<int>(name.size()), name.data());
