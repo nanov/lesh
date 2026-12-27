@@ -1903,14 +1903,15 @@ int64_t expander::word_search(const subscript_flags& f,
 // zsh's range of an Array, `a` and `b` 1-based and negative from the end,
 // narrowing `first` and `last`. One that starts outside the elements is a single
 // empty element (getarrvalue's nular), so `${#a[-5,-1]}` of three is 1; one that
-// ends before it starts has none, wherever it is.
+// ends before it starts has none, wherever it is, nor has one past the last
+// element whose ends are equal: `a[5,5]` is `a[5]`.
 void select_range(int64_t a, int64_t b, array_view& elements, uint32_t& first,
                   uint32_t& last) noexcept {
 	static constexpr uint32_t kEmptyEnds[1] = {0};
 	const int64_t n = last - first;
 	a = a == 0 ? 1 : a < 0 ? n + 1 + a : a;
 	b = b < 0 ? n + 1 + b : b;
-	if (a > b) {
+	if (a > b || (a == b && a > n)) {
 		last = first;
 	} else if (a < 1 || a > n) [[unlikely]] {
 		elements = {"", kEmptyEnds, 1};
@@ -2428,6 +2429,12 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 				}
 				continue;
 			}
+			if (g.a == 0 && g.b == 0 && !zero_is_first()) [[unlikely]] {
+				now = state::unset;
+				out.no_range = true;
+				out.one_empty = n == 0;
+				continue;
+			}
 			select_range(g.a, g.b, elements, first, last);
 			continue;
 		}
@@ -2827,6 +2834,7 @@ expander::array_step expander::expand_array_parameter(
 				return step;
 			}
 			subscripts = "[0]";
+		}
 	}
 	if (_options.on(zsh_opt::opt::basharrays) &&
 	    syntax::subscript_end(subscripts, 0, subscripts_quoted) != subscripts.size()) [[unlikely]] {
@@ -2857,6 +2865,11 @@ expander::array_step expander::expand_array_parameter(
 			// bash's `"${a[@]}"` with no `a` is no field, as with an empty one.
 			saw_empty_at();
 			step.handled = step.no_content = true;
+			return step;
+		}
+		if (op == param_op::length && sel.one_empty) [[unlikely]] {
+			append("1");
+			step.handled = true;
 			return step;
 		}
 		if (op == param_op::length && _options.on(zsh_opt::opt::basharrays) &&
@@ -4950,8 +4963,12 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 			return false;
 		}
 		found = sel.found;
-		if (!sel.found)
+		if (!sel.found) {
+			is_array = sel.no_range;
+			if (sel.one_empty)
+				words.push(std::string_view{});
 			return true;
+		}
 		if (sel.picked != nullptr && half != hash_half::natural) [[unlikely]] {
 			as_fields = sel.as_fields;
 			if (sel.is_array) {
@@ -6474,7 +6491,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 		status = expansion_status::parameter_unset;
 		return true;
 	}
-	if (!found && words.size() == 0)
+	if (!found && !is_array && words.size() == 0)
 		words.push(std::string_view{});
 
 	// Read only where a word is joined or split by it.

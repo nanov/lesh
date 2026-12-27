@@ -97,3 +97,7 @@ setopt ksharrays; p() { print -r -- $# "$@"; }; p "${@:#x}"; set -- x y z; p "${
 --- ksharrays: a hash without a subscript is its first value
 setopt ksharrays; typeset -A h; h=(a 1); p() { print -r -- $# "$@"; }; p $h; p "x${h}y" ${h:-n} ${#h} ${+h}; x=$h; p $x ${(k)h} "${(kv)h}" ${h/1/z} ${(k)h[@]} $((h + 1))
 h=(); p $h; p "$h" ${h-n} ${h:-n}
+
+--- a range with equal ends past the elements has none, and [0,0] is unset
+for w in "" x "x y"; do a=(${=w}); for x y in 0 0 0 1 1 1 2 2 3 3 5 5 -5 -5 2 -1 5 6; do set -- "${(@)a[$x,$y]}"; print -r -- "$x,$y $# ${#a[$x,$y]} ${a[$x,$y]:-D} ${a[$x,$y]-D} ${+a[$x,$y]} ${a[$x,$y]:+s}"; done; done
+setopt ksharrays; a=(a); for x y in 0 0 1 1 2 2 -1 -1 -3 -3; do set -- "${(@)a[$x,$y]}"; print -r -- "$x,$y $# ${#a[$x,$y]} ${a[$x,$y]:-D}"; done

@@ -1101,6 +1101,10 @@ private:
 		bool as_fields = false;
 		bool from_array = false;
 		bool gapped = false;  // `elements` have indices of their own (#349)
+		// `a[0,0]`, unset in zsh and still a range: of no element, or of the one
+		// empty element where the Array has none (`one_empty`).
+		bool no_range = false;
+		bool one_empty = false;
 		// What a HASH's subscript selected (#365), for the `(k)` and `(v)`
 		// flags; null for anything else.
 		hash_pick* picked = nullptr;
