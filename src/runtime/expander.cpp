@@ -6902,6 +6902,12 @@ operated:
 		}
 	}
 
+	// An Array with nothing in it is one empty word to what can make something of
+	// one: `${(q)a}` is `''` and `${(l:2:)a}` two blanks. Not with `[@]` or `(@)`.
+	if ((f.quote != 0 || f.left.on || f.right.on) && words.size() == 0 && is_array && !f.at &&
+	    !as_fields && !rc_elements)
+		words.push(std::string_view{});
+
 	// The transformations that rewrite each word.
 	const auto rewrite = [&](auto&& each) {
 		for (size_t i = 0; i < words.size(); ++i) {
@@ -7210,9 +7216,6 @@ operated:
 	}
 	const bool glob = glob_switch == 1 || (glob_switch != 0 && _options.on(zsh_opt::opt::globsubst));
 	const bool separate = at_flag || split_done || (f.eval && words.size() != 1 && !ctx.double_quoted);
-	if (f.quote != 0 && !ctx.double_quoted) {
-		// A quoted empty word is `''`, which is content.
-	}
 	_rc_elements = rc_elements;
 	emit_flag_words(words, is_array, separate, glob, ctx, out, no_content);
 	_rc_elements = false;

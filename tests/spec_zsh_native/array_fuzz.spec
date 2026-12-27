@@ -25,3 +25,9 @@ p() { print -r -- $#; print -rl -- "$@"; }
 setopt ksharrays; a=(x/y z q); b=a
 p ${(U)a}; p "${(U)a}"; p ${(@)a}; p ${(j:-:)a}; p ${(o)a}; p ${(P)b}; p ${a:h}; p "${a:u}"; p ${(q)a}; p ${^a}1
 p ${(U)a[@]}; p "${(@U)a[@]}"; p ${${a}}; p ${(M)a:#x*}; p ${(c)#a}; e=(); p "${(U)e}"; b=(z); p ${a[@]:|b}
+
+--- quoting or padding an Array with no element gives one word, not with [@] or (@)
+p() { print -r -- $#; print -rl -- "$@"; }
+a=(); p ${(q)a}; p x${(qq)a}y; p ${(q-)a[1,2]}; p ${(q)${a}}; p ${(l:3:)a}; p ${(r:2::-:)a}; p ${(qj:,:)a}
+p ${(q)a[@]}; p ${(@q)a}; p ${(l:3:)a[@]}; p ${(q)^a}x; p ${(U)a}; p ${(q)@}; p ${(q)*}; p ${(q)argv}
+b=(x); p ${(q)b:#x}; p ${(q)b:1}; p ${(@q)b:#x}; typeset -A h; p ${(kq)h}; p ${(@kvq)h}; p ${(q)a+d} ${(q)a:-d}
