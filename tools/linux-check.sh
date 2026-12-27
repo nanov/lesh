@@ -5,6 +5,9 @@
 #   tools/linux-check.sh                 # build and run the whole gate, spec_dash included
 #   tools/linux-check.sh -R lesh_tests   # extra arguments go to ctest
 #   LLVM_VERSION=22 tools/linux-check.sh # another apt.llvm.org major
+#   LESH_PRESET=release tools/linux-check.sh # the release build and its tests (#496)
+#
+# A clean checkout needs `git submodule update --init` first, for googletest.
 #
 # The presets pin Homebrew's compiler path, so the image puts its LLVM at that
 # path and the presets run verbatim. The build directory is a named Docker
@@ -13,12 +16,16 @@
 # them chmod a directory away from themselves, which root ignores.
 set -euo pipefail
 
+# zsh is there for the two zsh corpora, libpcre for the zsh/pcre module, and the
+# German and French locales for $langinfo.
+#
 # spec_dash compares lesh with `dash`, and Ubuntu's own dash is not the one the
 # corpus was written against: Debian builds it without LINENO, and its matcher
 # has no collating symbols or equivalence classes in brackets. The image builds
 # upstream dash 0.5.12 with --enable-fnmatch (glibc's matcher has both), pinned
 # by checksum, and the configure step names it as the oracle (#246).
 llvm_version="${LLVM_VERSION:-23}"
+preset="${LESH_PRESET:-debug}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 image="lesh-linux-check:llvm${llvm_version}"
 # One build volume per checkout: worktrees running the check side by side would
@@ -37,12 +44,12 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates wget gnupg lsb-release software-properties-common \
-      cmake make python3 dash git locales \
+      cmake make python3 dash zsh git locales libpcre3 \
  && wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh \
  && bash /tmp/llvm.sh "${LLVM_VERSION}" \
  && apt-get install -y --no-install-recommends \
       "libc++-${LLVM_VERSION}-dev" "libc++abi-${LLVM_VERSION}-dev" \
- && locale-gen en_US.UTF-8 \
+ && locale-gen en_US.UTF-8 de_DE.UTF-8 fr_FR.UTF-8 \
  && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh
 ARG DASH_VERSION=0.5.12
 ARG DASH_SHA256=6a474ac46e8b0b32916c4c60df694c82058d3297d8b385b74508030ca4a8f28a
@@ -72,10 +79,15 @@ if ! build_image; then
 fi
 
 # No -t: the pty cases open their own pty pairs and pass without a terminal,
-# so the script runs the same from CI as from a developer's shell.
-exec docker run --rm \
+# so the script runs the same from CI as from a developer's shell. The memory and
+# the processes have limits, so that a runaway shell ends the container and not
+# the machine (#493).
+exec docker run --rm --init --network none --memory 6g --pids-limit 512 \
 	--volume "${root}:/src" \
 	--volume "${volume}:/src/build" \
+	--env "LESH_PRESET=${preset}" \
 	"$image" \
-	bash -c 'cmake --preset debug -DDASH_EXECUTABLE=/opt/dash/bin/dash >/dev/null && cmake --build --preset debug -j"$(nproc)" >/dev/null \
-	         && ctest --preset debug "$@"' ctest "$@"
+	bash -c 'cmake --preset "$LESH_PRESET" -DDASH_EXECUTABLE=/opt/dash/bin/dash >/dev/null \
+	         && cmake --build --preset "$LESH_PRESET" -j"$(nproc)" >/dev/null \
+	         && if [ "$LESH_PRESET" = debug ]; then ctest --preset debug "$@"
+	            else ctest --test-dir "build/$LESH_PRESET" --output-on-failure "$@"; fi' ctest "$@"
