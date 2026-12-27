@@ -21,3 +21,6 @@ p "${u/#/x}" "${u/%/x}" "${u/*/x}" "${u//*/x}" "${u/*/[&]}"; p ${u/#/x}; a=(); d
 
 --- ${s: -n} from before the start is empty
 s=abc; printf '<%s>' "${s: -6}" "${s: -3}" "${s: -4}" "${s: -4:2}" "${s: -4:-1}" "${s: -2:1}"; set -- a; a=(abc d); printf '<%s>' "${1: -6}" "${a[0]: -6}" "${a: -3}"; echo ${s: -6}.
+
+--- a subscript whose expansion is empty is 0
+a=(p q); i=; echo "${a[$i]}" "${a[ ]}" ${#a[$j]}; a[$i]=z; echo "${a[@]}"; a[$j]+=y; echo "${a[@]}"; unset 'a[$i]'; declare -p a; declare 'a[$i]=x'; declare -p a

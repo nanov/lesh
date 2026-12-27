@@ -2081,7 +2081,9 @@ expansion_status expander::read_subscript_side(std::string_view text, subscript_
 	// bash's comma is arithmetic's: `${a[1,3]}` is `${a[3]}` (#349).
 	if (end == std::string_view::npos || _options.on(zsh_opt::opt::basharrays))
 		end = text.size();
-	const expansion_status s = evaluate_arithmetic(text.substr(0, end), value);
+	// bash: `${a[$i]}` with no `i` is element 0, and `${a[]}` is refused.
+	const bool blank_is_zero = end != 0 && _options.on(zsh_opt::opt::basharrays);
+	const expansion_status s = evaluate_arithmetic(text.substr(0, end), value, blank_is_zero);
 	// Without ksharrays a side is what was written, INT64_MIN included.
 	if (ksh) [[unlikely]]
 		value = zsh_opt::subscript_index(value, true);
@@ -2712,7 +2714,9 @@ expansion_status expander::evaluate_subscript(std::string_view interior, int64_t
 	const size_t comma = _options.on(zsh_opt::opt::basharrays) ? std::string_view::npos
 	                                                          : unnested(interior, ',', true);
 	range = comma != std::string_view::npos;
-	expansion_status s = evaluate_arithmetic(interior.substr(0, comma), first);
+	expansion_status s =
+		evaluate_arithmetic(interior.substr(0, comma), first,
+	                        _options.on(zsh_opt::opt::basharrays) && !interior.empty());
 	if (s == expansion_status::ok && range)
 		s = evaluate_arithmetic(interior.substr(comma + 1), last);
 	if (s != expansion_status::ok)

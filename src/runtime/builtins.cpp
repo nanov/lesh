@@ -2553,7 +2553,9 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			    state.opts().on(zsh_opt::opt::basharrays)) {
 				const tl::string sub =
 					state.subscript_text(operand.substr(open + 1, operand.size() - open - 2));
-				const int one = bash_unset_element(state, name, sub.view());
+				// `a[$i]` with no `i` is a[0], as in an expansion.
+				const bool blank = sub.view().empty() && operand.size() - open > 2;
+				const int one = bash_unset_element(state, name, blank ? "0" : sub.view());
 				if (one < 0)  // no number: the rest of the line goes, as bash has it
 					return {1, control_flow::exit_shell, 1, failure_kind::aborts};
 				status = std::max(status, one);
