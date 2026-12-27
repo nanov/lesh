@@ -1562,6 +1562,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				if (make_local && !state.is_local(base)) {
 					complain(state, who, "%.*s: can't create local array elements",
 					         static_cast<int>(name.size()), name.data());
+					if (!in_bash)
+						return kAborts;
 					status = 1;
 					continue;
 				}
@@ -1676,6 +1678,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				tl::string element{name};
 				put_subscript(element, *op);
 				complain(state, who, "%s: can't create local array elements", element.c_str());
+				if (!in_bash)
+					return kAborts;
 				status = 1;
 				continue;
 			}
