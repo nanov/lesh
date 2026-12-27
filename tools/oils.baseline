@@ -1512,7 +1512,7 @@ pass	common	builtin-trap:470	exit codes for traps are isolated
 pass	common	builtin-trap:487	traps are cleared in subshell (started with &)
 pass	common	builtin-trap:520	trap USR1, sleep, SIGINT: non-interactively
 pass	sh-specific	builtin-trap:529	trap INT, sleep, SIGINT: non-interactively
-FAIL	zsh-specific	builtin-trap:529	trap INT, sleep, SIGINT: non-interactively
+pass	zsh-specific	builtin-trap:529	trap INT, sleep, SIGINT: non-interactively
 pass	common	builtin-trap:553	trap EXIT, sleep, SIGINT: non-interactively
 pass	sh-specific	builtin-trap:562	Remove trap with an unsigned integer
 pass	bash-specific	builtin-trap:606	trap '' sets handler to empty string (SIG_IGN)
