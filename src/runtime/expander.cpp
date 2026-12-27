@@ -2594,12 +2594,24 @@ expansion_status expander::select_hash(std::string_view name, std::string_view s
 			if (!matches(i))
 				continue;
 			const std::string_view chosen = by_key ? all_keys[i] : v.elements[i];
+			// The value `(r)` or `(k)` found is an Array of one: `$#h[(r)a*]` is 1.
+			const array_view one = by_key ? array_view{} : pack_views(&chosen, 1);
 			if (!rest.empty()) {
 				parameter_value given;
+				given.is_array = !by_key;
+				given.elements = one;
 				given.scalar = chosen;
 				return then(given);
 			}
 			out.found = true;
+			if (!by_key) {
+				const std::string_view key = all_keys[i];
+				picked.keys = pack_views(&key, 1);
+				picked.values = out.elements = one;
+				out.is_array = true;
+				out.last = 1;
+				return expansion_status::ok;
+			}
 			out.scalar = chosen;
 			picked.key = all_keys[i];
 			picked.value = v.elements[i];

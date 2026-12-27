@@ -134,3 +134,9 @@ setopt extendedglob; a=AéB; p "${a#(#i)(a|b)}" "${a%(#i)(a|b)}"; unsetopt casem
 
 --- a parameter named by a sign has no test
 for w in '$+@' '"$+*"' '${+@}' '${+#}' '"$+?"' '${+1}' '${+0}' '${(U)+@}'; do eval 'print -r -- '$w; print $?; done
+
+--- the value that (r) or (k) finds in a hash is an Array of one
+p() { print -r -- $#; print -rl -- "$@"; }
+typeset -A h; h=(k abc); p $#h[(k)k] ${#h[(r)a*]} "${#h[(re)abc]}" ${(c)#h[(k)k]} ${#h[(k)x]} ${#h[(i)k]} ${#h[k]}
+p ${h[(k)k][1]} "${h[(r)a*][2]}" "${h[(k)k]:1}" "${h[(k)k]:0:1}" "${h[(k)k]#a}" "${${h[(k)k]}[1]}" a$h[(k)k]b; x=$h[(r)a*]; p $x ${(kv)h[(r)a*]}
+h=(k ''); p $#h[(k)k] "${h[(k)k]}"; p ${h[(k)k]} ${h[(k)k]:-n} "${h[(k)k]:-n}"
