@@ -10818,14 +10818,20 @@ TEST(UiPty, APromptThatChangesUnderTheLineIsRepaintedWithItsMarks) {
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kMarkB)) << "saw: " << shell.seen();
+	// Taken before the keys: the tick may come with their echo, in one read.
+	const std::size_t typed = shell.seen().size();
 	shell.type("kept");
 	ASSERT_TRUE(shell.wait_for_uncoloured("kept")) << "saw: " << shell.seen();
-	const std::size_t typed = shell.seen().size();
 	ASSERT_TRUE(shell.wait_for(kMarkA, 2, std::chrono::seconds{3}))
 		<< "the tick did not repaint with marks; saw: " << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kMarkB, 2)) << "saw: " << shell.seen();
-	EXPECT_NE(in_order(shell.seen(), {kMarkA, ">", kMarkB, "kept"}, typed), std::string::npos)
-		<< "saw: " << shell.seen();
+	const auto repainted = [&] {
+		return in_order(shell.seen(), {kMarkA, ">", kMarkB, "kept"}, typed) != std::string::npos;
+	};
+	// The line follows its B, maybe a read later.
+	for (int i = 0; i < 100 && !repainted(); ++i)
+		shell.drain_for(std::chrono::milliseconds{20});
+	EXPECT_TRUE(repainted()) << "saw: " << shell.seen();
 }
 
 // ---------------------------------------------------------------------------
