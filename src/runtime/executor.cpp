@@ -6362,6 +6362,18 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 		tl::buffer_pool pool{BUFFER_POOL_SIZE};
 		const shell_state::alias_hold hold{_state};
 		const tree t = syntax::parse(pool, text, aliases);
+		// A file that does not parse fails the call that loads it, and no more.
+		if (t.has_errors() && !t.out_of_stack() && _state.like_zsh()) [[unlikely]] {
+			const origin_guard origin{_state};
+			const shell_state::call_frame& caller = _state.call_frame_now();
+			shell_state::call_frame of_file = caller;
+			of_file.name = name;  // and the lines are the file's own
+			of_file.line_base = 0;
+			_state.set_call_frame(&of_file);
+			report_syntax_error(_state, t);
+			_state.set_call_frame(&caller);
+			return 1;
+		}
 		if (ksh_style || defines_only(t, name)) {
 			_next_aliases = aliases;
 			return run_source(text, false, file);
@@ -6473,7 +6485,27 @@ std::string_view tree_walking_executor::stub_directory(std::string_view name) co
 // diagnostics are on.
 [[gnu::cold]] void tree_walking_executor::report_not_found(std::string_view name,
                                                            std::string_view from) const {
-	if (!from.empty() && _state.opts().on(zsh_opt::opt::zshdiagnostics))
+	const shell_state::call_frame& frame = _state.call_frame_now();
+	if (from == frame.name && !from.empty() && frame.caller != nullptr && frame.outer != nullptr &&
+	    _state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+		// The function never began: the complaint is the caller's, at its line.
+		const origin_guard origin{_state};
+		_state.set_call_frame(frame.outer);
+		_state.restore_command_origin(*frame.caller);
+		const shell_state::lineno_pin pin = _state.lineno_pin_now();
+		shell_state::call_frame named = _state.naming_frame();
+		if (named.name.empty() && !_state.is_command_string()) {
+			if (_state.reads_commands_from_stdin())
+				_state.set_lineno_pin({1, _state.scope_level()});  // no line at a prompt
+			else if (_state.opts().on(zsh_opt::opt::functionargzero))
+				named.name = from;  // a script's own `$0`, which the call has changed
+			_state.set_call_frame(&named);
+		}
+		report_zsh({}, "%.*s: function definition file not found", static_cast<int>(name.size()),
+		           name.data());
+		_state.set_lineno_pin(pin);
+		_state.set_call_frame(&frame);
+	} else if (!from.empty() && _state.opts().on(zsh_opt::opt::zshdiagnostics))
 		std::fprintf(stderr, "%.*s:1: %.*s: function definition file not found\n",
 		             static_cast<int>(from.size()), from.data(), static_cast<int>(name.size()),
 		             name.data());

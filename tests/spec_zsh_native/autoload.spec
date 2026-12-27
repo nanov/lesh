@@ -33,3 +33,23 @@ rm -r $d
 
 --- $LINENO in a loaded function counts the file's lines
 mkdir d.$$; print -l 'echo a $LINENO' '' 'echo b $LINENO' > d.$$/lf; fpath=($PWD/d.$$); autoload lf; lf; rm -r d.$$
+
+--- a file that does not parse fails its call, and the shell goes on
+d=$(mktemp -d); print 'echo a\nif fi' >$d/bad; fpath=($d); autoload bad
+{ bad; echo $?
+f() { bad || echo or; }; f; autoload +X bad; echo $?; } 2>&1; rm -r $d
+
+--- a missing file is the caller's complaint, at its line
+fpath=(/nonexistent); autoload nope
+g() { echo a
+nope; echo $?
+functions -c nope x; echo $?; }; g 2>&1
+
+--- a script's own complaint about a missing file has the function's name
+cat > s.sh <<'X'
+:
+autoload nope
+nope; x=$(nope); f() { nope; }
+f; unsetopt functionargzero; nope
+X
+setopt posixargzero; exec 2>&1; a=$0; [[ $a == */* ]] || a=$commands[$a]; FPATH=/nonexistent $a -f ./s.sh
