@@ -14,3 +14,7 @@ p() { echo $#; printf '<%s>\n' "$@"; }
 a=("a b" $'x\ty' '' "it's" $'\a' 'a"$b'); p "${a[@]@K}" "${a[*]@K}"
 declare -A h=(["k 1"]="v 1"); p "${h[@]@K}"; declare -A h=(['$']=$'\n'); p "${h[@]@K}"; declare -A h=(); p "${h[@]@a}" "${h@a}" "${h[@]@K}"
 a=(); p "${a[@]@a}"; p "${a[*]@a}"; p ${a[@]@a}; declare -a b; p "${b[@]@a}"
+
+--- nothing is replaced in an unset name
+p() { echo $#; printf '<%s>\n' "$@"; }
+p "${u/#/x}" "${u/%/x}" "${u/*/x}" "${u//*/x}" "${u/*/[&]}"; p ${u/#/x}; a=(); declare -A h; p "${a/*/x}" "${h/*/x}" "${a[0]/*/x}" "${1/#/x}"; s=; p "${s/#/x}" "${s/*/[&]}"

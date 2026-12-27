@@ -4187,6 +4187,8 @@ std::string_view expander::substitute_captured(std::string_view value,
 		if (!found) {
 			if (report_unset(name))
 				return expansion_status::parameter_unset;
+			if (_options.on(zsh_opt::opt::basharrays))
+				return expansion_status::ok;
 			value = {};
 		}
 		const std::string_view built =
@@ -4210,6 +4212,8 @@ std::string_view expander::substitute_captured(std::string_view value,
 	if (!found) {
 		if (report_unset(name))
 			return expansion_status::parameter_unset;
+		if (_options.on(zsh_opt::opt::basharrays))
+			return expansion_status::ok;
 		value = {};
 	}
 	// A value like any other from here: split and glob-eligible unquoted, one
