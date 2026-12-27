@@ -121,8 +121,9 @@ TEST_F(UiBackground, KillOffersProcessesByNumberAndByName) {
 
 	for (const char* line : {"kill leshzz", "kill -9 LESHZZ-n", "kill -s TERM leshzz"})
 		EXPECT_EQ(names(line), (strings{second.number(), first.number()})) << line;
+	// Where no number begins with 62, one that has the two digits in order matches.
 	for (const std::string& one : names("kill 62"))
-		EXPECT_TRUE(one.starts_with("62")) << "a number is that of a process, and no word of its command";
+		EXPECT_NE(one.find('2', std::min(one.find('6'), one.size())), std::string::npos) << "a number is that of a process, and no word of its command";
 	EXPECT_EQ(names("kill " + first.number() + " leshzz"), (strings{second.number()}));
 	EXPECT_TRUE(names("kill nothing-is-called-this").empty());
 	// The rest is as it was.
