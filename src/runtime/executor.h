@@ -1465,7 +1465,7 @@ private:
 	// One extended assignment (#283) - `f=(...)`, `f+=(...)`, `f+=x` - expanded
 	// and applied, its trace text pushed to `traced`. False when it was refused,
 	// having reported why; an expansion error sets _expansion_error instead.
-	[[nodiscard]] bool refuse_element_append(std::string_view name, bool list);
+	[[nodiscard]] bool refuse_element_list(std::string_view name, bool list);
 	[[nodiscard]] int glob_assignment(std::string_view text, tl::arena_blocks& blocks,
 	                                  tl::arena_array<std::string_view>& traced);
 	[[nodiscard]] bool apply_indexed_list(const syntax::tree& t, const syntax::node& list,

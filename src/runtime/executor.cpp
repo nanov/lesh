@@ -9997,9 +9997,10 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	return true;
 }
 
-// What zsh refuses of `f[...]+=`: a list onto a scalar or a number, and any
-// append into a number's characters. False, having said so.
-[[gnu::cold]] bool tree_walking_executor::refuse_element_append(std::string_view name, bool list) {
+// What zsh refuses of a subscript's write: a list, assigned or appended, into a
+// scalar or a number, and an append into a number's characters. False, having
+// said so.
+[[gnu::cold]] bool tree_walking_executor::refuse_element_list(std::string_view name, bool list) {
 	parameter_value now;
 	if (!_state.lookup_value(name, now) || now.is_array)
 		return true;
@@ -10107,7 +10108,7 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 		       static_cast<int>(name.size() + subscript.size() + 2), head.data());
 		return false;
 	}
-	if (append && !refuse_element_append(name, list)) [[unlikely]]
+	if ((append || list) && !refuse_element_list(name, list)) [[unlikely]]
 		return false;
 	tl::arena_array<std::string_view> values{_pool, 8};
 	if (list) {
