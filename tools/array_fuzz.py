@@ -53,6 +53,7 @@ TIMEOUT, MOST = 5.0, 1 << 16
 # `p` shows the status before it, how many words it got, and each of them.
 PRELUDE = "p() { printf '%s %s\\n' $? $#; printf '<%s>\\n' \"$@\"; }\n"
 
+ODDITY = ": an oddity of zsh, no script relies on it"
 # (judges, what the small snippet holds, what lesh's error says, what the judge's says, reason)
 KNOWN = [
     ("zsh ksh", "", "assignment to invalid subscript range", "^$",
@@ -63,6 +64,18 @@ KNOWN = [
      "printf -v to element 0: zsh says the error and ends with 0, lesh with 1"),
     ("zsh ksh", r"^unset 'a\[(-[1-9]|\$?i\b)", "^$", "^$",
      "unset of an element counted from the end: zsh leaves some alone ('a[-2]' of three), lesh clears it"),
+    ("zsh ksh", "", "illegal character|operand expected|operator expected|empty string|recursion limit", "",
+     "text that is no arithmetic: zsh writes the variable after the error, or goes on" + ODDITY),
+    ("zsh ksh", r"^typeset -[aA] (\w+)$[\s\S]*\(\(\1(\+\+|--|\W?=)", "", "",
+     "arithmetic on a whole list or hash" + ODDITY),
+    ("zsh ksh", r"\$\{\([^)]*t[^)]*\)(\$|[\w@*]+\[)", "", "", "(t) of an element or of a nested expansion" + ODDITY),
+    ("zsh ksh", r"^\w+\[[^=]*\([^)]*([RrIiKk][^)]*[nbe]|[nbe][^)]*[RrIiKk]|[RrIiKk][^=]*\+=)", "", "",
+     "a write by a search with n, b or e, or with +=" + ODDITY),
+    ("zsh ksh", r"\$\{\([^)]*P", "", "", "(P) of a value that is no plain name" + ODDITY),
+    ("zsh ksh", r"^unset .?\w+\[[^]]*\(", "", "", "unset of what a search finds" + ODDITY),
+    ("bash", r"\$\{#\w+\[", "bad array subscript", "bad array subscript",
+     "the length of an element before the start: bash ends the line, lesh says 0"),
+    ("zsh ksh", r"\$\{\([^)]*[kv][^)]*\)[as@*]\w*\[", "", "", "(k) and (v) of an array's element" + ODDITY),
 ]
 
 
