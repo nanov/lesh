@@ -5997,23 +5997,32 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 				continue;
 			}
 		}
+		// The descriptor stays with its operator, one digit as in zsh: apart, a
+		// `kill $$ 2>f` put together again would name process 2 (#496).
+		const std::string_view after = text.substr(at + 1);
+		const size_t digit = c >= '0' && c <= '9' && (after.starts_with('<') || after.starts_with('>') ||
+		                                              after.starts_with("&>")) ? 1 : 0;
+		const std::string_view from = text.substr(at + digit);
+		const bool process_sub = from.starts_with("<(") || from.starts_with(">(");
 		std::string_view op;
 		for (const std::string_view o : operators) {
-			if (text.substr(at).starts_with(o)) {
+			if (!process_sub && from.starts_with(o)) {
 				op = o;
 				break;
 			}
 		}
 		if (!op.empty()) {
-			push(op);
+			push(text.substr(at, digit + op.size()));
 			last = op;
 			command_start = op != ")" && op != "<" && op != ">" && op != ">>" && op != "<<" &&
 			                op != "<<<" && op != "<&" && op != ">&" && op != ">|" && op != "<>";
-			at += op.size();
+			at += digit + op.size();
 			continue;
 		}
 		// A word.
 		const size_t start = at;
+		if (process_sub)
+			at = lex_construct_end(text, at + digit + 1);
 		bool array_open = false;
 		while (at < text.size()) {
 			const char k = text[at];
