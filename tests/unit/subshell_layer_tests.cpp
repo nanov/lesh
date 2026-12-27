@@ -837,7 +837,7 @@ TEST_F(SubshellLayerEquivalence, ItsOwnFunctionsLoadInABodyAndOutside) {
 	          "is-at-least is a shell function from lesh\nold\n"
 	          "in a\nin b\nsub a\nsub b\nps a\nps b\nx lazy a lazy b\n"
 	          "trap a-b\nr\n1\ncolors is a shell function from lesh\n1\n"
-	          "nosuch:1: nosuch: function definition file not found\n1\nlate\n");
+	          "nosuch:7: nosuch: function definition file not found\n1\nlate\n");
 }
 
 // #347: zsh/terminfo, zsh/langinfo and zsh/zselect in the lanes, and an

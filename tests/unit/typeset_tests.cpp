@@ -712,16 +712,15 @@ TEST_F(ExecutorTypeset, SetoptRecordsTheZshOptionsLeshDoesNotImplement) {
 	EXPECT_EQ(run("setopt cbases TYPESET_SILENT posix_builtins nonomatch"), 0);
 	EXPECT_EQ(capture("setopt"),
 	          "autosuggest\ncbases\nhighlight\nnonomatch\nposixbuiltins\nsound\ntypesetsilent\n");
-	// Not shown by `set -o`, which lists the options lesh implements.
-	EXPECT_EQ(capture("set -o").find("cbases"), std::string::npos);
+	// `set -o` names every option, as zsh's does.
+	EXPECT_NE(capture("set -o").find("\ncbases                on\n"), std::string::npos);
 	EXPECT_EQ(run("unsetopt cbases; setopt nomatch notypesetsilent"), 0);
 	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\nposixbuiltins\nsound\n");
 	// An option lesh implements keeps its real behaviour.
 	EXPECT_EQ(run("setopt noglob"), 0);
 	EXPECT_TRUE(state.opts().no_glob);
 	EXPECT_EQ(capture("setopt"), "autosuggest\nnoglob\nhighlight\nposixbuiltins\nsound\n");
-	// A name zsh does not have is still refused. `set -o` takes zsh's names
-	// as zsh's does, but lists none of the recorded ones.
+	// A name zsh does not have is still refused, and `set -o` takes zsh's.
 	EXPECT_EQ(run("setopt nosuchoption 2>/dev/null"), 1);
 	EXPECT_NE(run("set -o nosuchoption 2>/dev/null"), 0);
 	EXPECT_EQ(run("set -o cbases; unsetopt cbases"), 0);

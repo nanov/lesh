@@ -72,7 +72,7 @@ void complain(const shell_state& state, std::string_view who, const char* fmt, .
 	va_start(args, fmt);
 	if (state.opts().on(zsh_opt::opt::zshdiagnostics)) {
 		write_zsh_prefix(stderr, who);
-		std::vfprintf(stderr, fmt, args);
+		write_visible(stderr, fmt, args);
 	} else {
 		write_diagnostic_prefix(stderr);
 		std::fprintf(stderr, "%.*s: ", static_cast<int>(who.size()), who.data());
@@ -2330,7 +2330,8 @@ void list_set_options(const shell_state& state, output_sink& out) {
 // The listing under kshoptionprint, for `setopt` and `unsetopt` alike: every
 // option, sorted by name, `noNAME` where the emulation in force has it on,
 // then `on` where it differs from that default - `noaliases             off`.
-void list_options_ksh(const shell_state& state, output_sink& out) {
+// `commands` is `set +o`'s form, `set +o noaliases`.
+void list_options_ksh(const shell_state& state, output_sink& out, bool commands = false) {
 	struct line {
 		std::string_view key;
 		bool negated;
@@ -2356,6 +2357,13 @@ void list_options_ksh(const shell_state& state, output_sink& out) {
 	}
 	std::sort(lines.begin(), lines.end());
 	for (const line& one : lines) {
+		if (commands) {
+			out.put(one.set ? "set -o " : "set +o ");
+			out.put(one.negated ? "no" : "");
+			out.put(one.key);
+			out.put('\n');
+			continue;
+		}
 		const size_t width = one.key.size() + (one.negated ? 2 : 0);
 		if (one.negated)
 			out.put("no");
@@ -2431,6 +2439,15 @@ builtin_result run_setopt(shell_state& state, char** argv, bool enable) {
 	}
 	return {status};
 }
+
+} // namespace
+
+void list_every_option(const shell_state& state, bool commands) {
+	output_sink out{state.captured_output()};
+	list_options_ksh(state, out, commands);
+}
+
+namespace {
 
 // --- emulate (#286) -----------------------------------------------------------
 

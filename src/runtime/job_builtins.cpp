@@ -186,6 +186,15 @@ void tree_walking_executor::go_on_with_rest(job& one) noexcept {
 	one.processes[0].text = std::move(one.whole);
 }
 
+// Outside a prompt, which has yet to tell of them.
+void tree_walking_executor::forget_ended_jobs(job_table& table) {
+	if (_state.interactive())
+		return;
+	for (size_t i = table.all().size(); i-- > 0;)
+		if (const job& one = *table.all()[i]; one.phase() == job_phase::ended)
+			forget_job(table, one, /*waited_for=*/false);
+}
+
 // Drops a job that has ended, keeping its status for a later `wait`.
 void tree_walking_executor::forget_job(job_table& table, const job& one, bool waited_for) {
 	if (!waited_for || style_of(_state) != job_style::zsh)
@@ -200,10 +209,7 @@ void tree_walking_executor::start_job(const tree& t, node_index n, std::span<con
 		poll_jobs(&table);
 		// bash and dash keep one until `jobs` or `wait` has told of it.
 		if (style == job_style::zsh || table.size() >= 16)
-			for (size_t i = table.all().size(); i-- > 0;)
-				if (const job& one = *table.all()[i];
-				    one.phase() == job_phase::ended && !_state.interactive())
-					forget_job(table, one, /*waited_for=*/false);
+			forget_ended_jobs(table);
 	}
 	job& one = table.add(style != job_style::bash);
 	fill_job(one, t, n, pids);
@@ -557,6 +563,11 @@ void tree_walking_executor::write_captured(std::string_view text) {
 job* tree_walking_executor::job_named(const job_table* table, const char* who, const char* spec) {
 	const job_style style = style_of(_state);
 	job* found = nullptr;
+	// A script of zsh's has no job any more once it ended. `wait %1` still
+	// answers for one: the status would be lost.
+	if (style == job_style::zsh && table != nullptr && table == own_jobs() &&
+	    std::strcmp(who, "wait") != 0)
+		forget_ended_jobs(*own_jobs());
 	using lookup = job_table::lookup;
 	const std::string_view text{spec};
 	lookup how = lookup::none;
@@ -578,7 +589,7 @@ job* tree_walking_executor::job_named(const job_table* table, const char* who, c
 		else if (how == lookup::no_previous)
 			report_zsh(who, "no previous job");
 		else if (how == lookup::no_name)
-			report_zsh(who, "job not found: %s", spec + (spec[0] == '%' ? 1 : 0) + (std::strncmp(spec, "%?", 2) == 0 ? 1 : 0));
+			report_zsh(who, "job not found: %s", spec + (spec[0] == '%' ? 1 : 0));
 		else
 			report_zsh(who, "%s%s: no such job", spec[0] == '%' ? "" : "%", spec);
 	} else if (style == job_style::bash) {

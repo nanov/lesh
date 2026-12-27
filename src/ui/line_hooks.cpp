@@ -437,6 +437,19 @@ void event_loop::give_stdin_back() noexcept {
 	runtime::g_give_stdin_back = nullptr;
 }
 
+void event_loop::forget_deferred_interrupt() noexcept {
+	const auto at = std::find(_deferred_signals.begin(), _deferred_signals.end(), SIGINT);
+	if (at != _deferred_signals.end())
+		_deferred_signals.erase(at);
+}
+
+void event_loop::give_line_up() {
+	forget_deferred_interrupt();
+	_function_effects.clear();
+	_hook_interrupted = true;
+	_events.push_back(leshper::signal_event{SIGINT});
+}
+
 void event_loop::run_in_place(in_place what) {
 	const bool nested = _picking;
 	const phase was = _phase;
@@ -516,20 +529,22 @@ void event_loop::run_in_place(in_place what) {
 
 	// CTRL-C WHILE A HOOK RAN cancels the line, as in zsh. The shell has answered
 	// the signal for the function; the line's half is `handle`'s.
-	if (status == 128 + SIGINT) {
-		const auto at = std::find(_deferred_signals.begin(), _deferred_signals.end(), SIGINT);
-		if (at != _deferred_signals.end())
-			_deferred_signals.erase(at);
+	// Asked of the shell and not read off the status: a function may return 130.
+	if (completes ? status == 128 + SIGINT : _shell->line_given_up()) {
+		if (completes || nested)
+			forget_deferred_interrupt();
 		if (completes)
 			return;  // that was all it ended
 		if (nested) {
 			// The command that waits in `vared` ends as well, with its line.
+			_shell->keep_line();
 			_pick_interrupted = true;
 			(void)::raise(SIGINT);
 			return;
 		}
-		_hook_interrupted = true;
-		_events.push_back(leshper::signal_event{SIGINT});
+		give_line_up();
+		if (what == in_place::key)
+			take_this_walks_tail(_events);
 		return;
 	}
 

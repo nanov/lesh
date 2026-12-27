@@ -142,7 +142,7 @@ void complain(const shell_state& state, const char* fmt, ...) {
 	va_start(args, fmt);
 	if (state.opts().on(zsh_opt::opt::zshdiagnostics)) {
 		write_zsh_prefix(stderr, "print");
-		std::vfprintf(stderr, fmt, args);
+		write_visible(stderr, fmt, args);
 	} else {
 		write_diagnostic_prefix(stderr);
 		std::fputs("print: ", stderr);

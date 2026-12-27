@@ -62,3 +62,6 @@ eval 'if() { print IF $1 }'
 print $(if a) $(if b; print c) `if d`
 print $(print do) $(print { G) $(note.txt G)
 enable -r if; print $(if true; then print on; fi)
+
+--- disable leaves the reserved word of a declaration builtin
+disable typeset export; typeset a=`echo b c=d`; echo $a; f() { typeset x=1; print $x; }; f; export y=2; env | grep '^y='; disable -r typeset; eval 'typeset z=1'; echo $?

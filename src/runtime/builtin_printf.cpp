@@ -144,7 +144,7 @@ void warn(const engine& e, bool named, const char* fmt, ...) {
 	va_start(args, fmt);
 	if (e.zsh && e.state.opts().on(zsh_opt::opt::zshdiagnostics)) {
 		write_zsh_prefix(stderr, named ? e.who : std::string_view{});
-		std::vfprintf(stderr, fmt, args);
+		write_visible(stderr, fmt, args);
 	} else {
 		write_diagnostic_prefix(stderr);
 		if (named)

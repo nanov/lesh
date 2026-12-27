@@ -63,7 +63,7 @@ __attribute__((format(printf, 1, 2))) int refuse(const char* fmt, ...) {
 	std::va_list args;
 	va_start(args, fmt);
 	write_zsh_prefix(stderr, "functions");
-	std::vfprintf(stderr, fmt, args);
+	write_visible(stderr, fmt, args);
 	va_end(args);
 	std::fputc('\n', stderr);
 	return 1;

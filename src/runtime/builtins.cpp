@@ -427,7 +427,7 @@ void stack_complain(const shell_state& state, std::string_view who, const char* 
 		write_diagnostic_prefix(stderr);
 		std::fprintf(stderr, "%.*s: ", static_cast<int>(who.size()), who.data());
 	}
-	std::vfprintf(stderr, fmt, args);
+	write_visible(stderr, fmt, args);
 	va_end(args);
 	std::fputc('\n', stderr);
 }
@@ -2370,7 +2370,10 @@ static builtin_result builtin_builtin(shell_state& state, char** argv) {
 		std::fputs("builtin: usage: builtin [shell-builtin [arg ...]]\n", stderr);
 		return {2};
 	}
-	report("builtin: no such builtin: %s", argv[1]);
+	if (state.opts().on(zsh_opt::opt::zshdiagnostics))
+		report_zsh({}, "no such builtin: %s", argv[1]);
+	else
+		report("builtin: no such builtin: %s", argv[1]);
 	return {1};
 }
 
@@ -3022,7 +3025,9 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 				if (state.current_emulation().shell == emulation::bash) {
 					output_sink out{state.captured_output()};
 					list_bash_options(state, out, cur[1][0] != '-');
-				} else if (cur[1][0] == '-')
+				} else if (state.like_zsh())
+					list_every_option(state, cur[1][0] != '-');
+				else if (cur[1][0] == '-')
 					print_options_verbose(state.opts());
 				else
 					print_options_reinputtable(state.opts());
@@ -7319,8 +7324,13 @@ static_assert(find_core("unfunction") == kFirstOfSome && find_core("enable") == 
 
 [[nodiscard, gnu::cold, gnu::noinline]] bool gate_opens(const shell_state& state,
                                                        const builtin_descriptor* core) noexcept {
-	if (state.builtin_disabled(static_cast<size_t>(core - kBuiltinTable.data())))
-		return false;
+	if (state.builtin_disabled(static_cast<size_t>(core - kBuiltinTable.data()))) {
+		// zsh's reserved word of the name stays, until `disable -r` takes it.
+		static constexpr std::string_view kWords[] = {"declare", "export", "float",   "integer",
+		                                              "local",   "readonly", "typeset"};
+		return state.like_zsh() && std::ranges::find(kWords, core->name) != std::end(kWords) &&
+		       !state.reserved_word_disabled(core->name);
+	}
 	if (core < kFirstOfSome)
 		return true;
 	const emulation shell = state.current_emulation().shell;

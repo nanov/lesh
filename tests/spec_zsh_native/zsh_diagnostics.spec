@@ -99,3 +99,10 @@ d=$(mktemp -d); cd $d; echo 'echo hi' >oops; fpath=(.); autoload oops; oops
 whence -v oops | sed 's, /.*/, D/,'; echo ${functions_source[oops]} | sed 's,^/.*/,D/,'
 cd /; rm -r $d
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- a message shows what the terminal would act on
+$'no\r'; $'no\e[31m\x01\x7f\x80\n\ty'; cd $'/no\r'; typeset $'a\rb=1'
+eval $'if true; then\r\necho a\r\nfi\r'
+
+--- a missing builtin is worded as in zsh
+builtin nono; echo $?

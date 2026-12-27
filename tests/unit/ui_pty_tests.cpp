@@ -9772,6 +9772,54 @@ TEST(UiPtyExecution, ATrapRunsWhileThePromptWaitsAndHasTheTerminalInBothModes) {
 	}
 }
 
+// What gives a line up, and the status it leaves (#347): as in zsh, but for a
+// Ctrl-C's own, which is 130 in a widget too. The line typed next says both.
+TEST(UiPtyExecution, ATrapOrAnInterruptGivesTheLineUpWithItsStatusInBothModes) {
+	const std::string widget = "w() { BUFFER='lg kept-'; CURSOR=99; kill -SIG $$; }; zle -N w; bindkey '^T' w\n";
+	const auto with = [&widget](const char* signal) {
+		std::string text = widget;
+		return text.replace(text.find("SIG"), 3, signal);
+	};
+	const struct {
+		std::string rc;
+		const char* keys;  // up to what sends the signal
+		int signal;        // from here, once the keys are on the screen
+		const char* next;
+		const char* line;
+	} cases[] = {
+		{"TRAPUSR1() { return 3; }\n" + with("USR1"), "\x14", 0, "lg st-$?\r", "st-1\n"},
+		{"TRAPINT() { return 3; }\n" + with("INT"), "\x14", 0, "lg st-$?\r", "st-1\n"},
+		{with("INT"), "\x14", 0, "lg st-$?\r", "st-130\n"},
+		{"TRAPUSR1() { false; }\n" + with("USR1"), "\x14", 0, "a\r", "kept-a\n"},
+		{"trap 'return 3' USR1\n" + with("USR1"), "\x14", 0, "a\r", "kept-a\n"},
+		{"w() { BUFFER='lg kept-'; CURSOR=99; return 130; }; zle -N w; bindkey '^T' w\n", "\x14", 0, "a\r", "kept-a\n"},
+		{"TRAPUSR1() { lg T; return 3; }\n", "true", SIGUSR1, "lg st-$?\r", "T\nst-3\n"},
+		{"trap 'lg T; return 3' USR1\n", "true", SIGUSR1, "lg st-$?\r", "T\nst-3\n"},
+		{"trap 'lg T; return 0' USR1\n", "true", SIGUSR1, "lg st-$?\r", "T\nst-1\n"},
+		{"TRAPINT() { lg T; return 3; }\n", "true", SIGINT, "lg st-$?\r", "T\nst-3\n"},
+		{"trap 'lg T; return 3' INT\n", "true", SIGINT, "lg st-$?\r", "T\nst-3\n"},
+		// A Ctrl-C in `precmd` ends that and not the next line's first command.
+		{"precmd() { precmd() { :; }; kill -INT $$; }\n", "", 0, "lg a; lg b\r", "a\nb\n"},
+	};
+	for (const auto& one : cases)
+		for (const char* execution : kExecutionModes) {
+			const scratch_home home{std::string{kRc} + kLogTo + one.rc};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+			shell.type(one.keys);
+			if (one.signal != 0) {
+				ASSERT_TRUE(shell.wait_for_uncoloured(one.keys)) << mode_name(execution) << ": saw: " << shell.seen();
+				::kill(shell.child(), one.signal);
+				(void)log_until(shell, home, "T\n");
+			}
+			shell.type(one.next);
+			const std::string_view last = std::string_view{one.line}.substr(std::string_view{one.line}.rfind('\n', std::string_view{one.line}.size() - 2) + 1);
+			EXPECT_EQ(log_until(shell, home, std::string{last}.c_str()), one.line)
+				<< mode_name(execution) << one.rc << ": saw: " << shell.seen();
+		}
+}
+
 // What a Lua callback runs has the terminal, behind a hook of the line as well.
 TEST(UiPtyExecution, ALuaCallbackHasTheTerminalBehindAHookInBothModes) {
 	const std::string rc = std::string{kRc} + kLogTo +

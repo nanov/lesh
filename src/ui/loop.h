@@ -1937,6 +1937,9 @@ private:
 	// is one of zsh's own (#488).
 	enum class in_place : std::uint8_t { hook, finish, key, completion };
 	void run_in_place(in_place what);
+	// The line a function was interrupted in is cancelled, as Ctrl-C cancels one.
+	void give_line_up();
+	void forget_deferred_interrupt() noexcept;
 	// zsh gives such a function no terminal to read: descriptor 0 is /dev/null
 	// from the first one until the shell runs something else, and the editor
 	// reads the terminal through a descriptor of its own. Not put back behind

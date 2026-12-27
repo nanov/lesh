@@ -217,7 +217,7 @@ void complain(const shell_state& state, std::string_view who, const char* fmt, .
 		write_diagnostic_prefix(stderr);
 		std::fprintf(stderr, "%.*s: ", static_cast<int>(who.size()), who.data());
 	}
-	std::vfprintf(stderr, fmt, args);
+	write_visible(stderr, fmt, args);
 	va_end(args);
 	std::fputc('\n', stderr);
 }

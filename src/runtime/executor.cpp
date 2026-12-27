@@ -750,7 +750,8 @@ int report_exec_failure(const char* name, int failure) {
 			return failure == ENOENT ? 127 : 126;
 		if (failure == ENOENT && std::strchr(name, '/') == nullptr) {
 			write_zsh_prefix(stderr, {});
-			std::fprintf(stderr, "command not found: %s", name);
+			std::fputs("command not found: ", stderr);
+			write_visible(stderr, name);
 			write_alias_chain(stderr);
 			std::fputc('\n', stderr);
 		} else
@@ -3515,10 +3516,19 @@ void tree_walking_executor::abandon_line(int status) {
 	_abandoned_with = status;
 }
 
+int tree_walking_executor::run_traps_of_the_line() {
+	run_pending_traps();
+	if (_flow == control_flow::interrupted && _interrupter < 0)
+		return _trap_interrupts;
+	// `trap '...; return N'`, whose N may be 0: the line goes all the same.
+	if (_flow == control_flow::return_from && _state.like_zsh())
+		return _trap_returned != 0 ? _trap_returned : 1;
+	return 0;
+}
+
 int tree_walking_executor::traps_at_prompt() {
 	const int status = _state.last_status();
-	run_pending_traps();
-	const int given_up = _flow == control_flow::interrupted ? _trap_interrupts : 0;
+	const int given_up = run_traps_of_the_line();
 	if (!_exit_requested) {
 		_flow = control_flow::normal;
 		_state.set_last_status(status);
@@ -3541,11 +3551,11 @@ void tree_walking_executor::interrupt_at_prompt() {
 	// ran and the interactive default sets 130 only where no trap exists. Both
 	// paths land on the same number, which is what #98 decision 3 asks for.
 	_state.set_last_status(128 + SIGINT);
-	run_pending_traps();
-	if (_flow == control_flow::interrupted)
+	const int given_up = run_traps_of_the_line();
+	if (_flow == control_flow::interrupted || given_up != 0)
 		_flow = control_flow::normal;
 	_abandoned_with.reset();
-	_state.set_last_status(128 + SIGINT);
+	_state.set_last_status(given_up != 0 ? given_up : 128 + SIGINT);
 	// A CANCELLED LINE IS A BOUNDARY TOO (#199): no command ran, but the shell is
 	// between commands and about to read again, which is the whole of what the
 	// host is told. LAST, not beside the `run_pending_traps` above, because the
@@ -4971,10 +4981,12 @@ void tree_walking_executor::run_pending_traps() {
 		_state.set_trap_entry_status(outer);
 		// zsh: a TRAPxxx that returns non-zero is an interrupt.
 		if (function && _trap_interrupts != 0 && !_exit_requested && _flow == control_flow::normal) {
-			if (_state.interactive())
+			if (_state.interactive()) {
 				abandon_line(saved);
-			else
+				_interrupter = -signo;
+			} else {
 				_exit_requested = true;
+			}
 		}
 		// An `exit` in the trap BODY decides the shell's status, and lesh threw that
 		// status away: `trap '(exit 2); exit 3' INT; kill -INT $$` exited 0, the
@@ -5013,6 +5025,7 @@ void tree_walking_executor::run_pending_traps() {
 	// reads one complete command at a time. So the unwind stops there and the next
 	// command runs, whether it comes from a terminal or from the script on stdin.
 	_flow = control_flow::interrupted;
+	_interrupter = interrupted_by;
 	// `$?` afterwards. zsh reports 130 and dash exits 130; bash reports 1 and is the
 	// odd one out. Nothing in the conformance suite asserts it - every case runs
 	// `echo ok` next - so the two shells that agree win.
@@ -6376,6 +6389,18 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 		tl::buffer_pool pool{BUFFER_POOL_SIZE};
 		const shell_state::alias_hold hold{_state};
 		const tree t = syntax::parse(pool, text, aliases);
+		// A file that does not parse fails the call that loads it, and no more.
+		if (t.has_errors() && !t.out_of_stack() && _state.like_zsh()) [[unlikely]] {
+			const origin_guard origin{_state};
+			const shell_state::call_frame& caller = _state.call_frame_now();
+			shell_state::call_frame of_file = caller;
+			of_file.name = name;  // and the lines are the file's own
+			of_file.line_base = 0;
+			_state.set_call_frame(&of_file);
+			report_syntax_error(_state, t);
+			_state.set_call_frame(&caller);
+			return 1;
+		}
 		if (ksh_style || defines_only(t, name)) {
 			_next_aliases = aliases;
 			return run_source(text, false, file);
@@ -6487,7 +6512,27 @@ std::string_view tree_walking_executor::stub_directory(std::string_view name) co
 // diagnostics are on.
 [[gnu::cold]] void tree_walking_executor::report_not_found(std::string_view name,
                                                            std::string_view from) const {
-	if (!from.empty() && _state.opts().on(zsh_opt::opt::zshdiagnostics))
+	const shell_state::call_frame& frame = _state.call_frame_now();
+	if (from == frame.name && !from.empty() && frame.caller != nullptr && frame.outer != nullptr &&
+	    _state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+		// The function never began: the complaint is the caller's, at its line.
+		const origin_guard origin{_state};
+		_state.set_call_frame(frame.outer);
+		_state.restore_command_origin(*frame.caller);
+		const shell_state::lineno_pin pin = _state.lineno_pin_now();
+		shell_state::call_frame named = _state.naming_frame();
+		if (named.name.empty() && !_state.is_command_string()) {
+			if (_state.reads_commands_from_stdin())
+				_state.set_lineno_pin({1, _state.scope_level()});  // no line at a prompt
+			else if (_state.opts().on(zsh_opt::opt::functionargzero))
+				named.name = from;  // a script's own `$0`, which the call has changed
+			_state.set_call_frame(&named);
+		}
+		report_zsh({}, "%.*s: function definition file not found", static_cast<int>(name.size()),
+		           name.data());
+		_state.set_lineno_pin(pin);
+		_state.set_call_frame(&frame);
+	} else if (!from.empty() && _state.opts().on(zsh_opt::opt::zshdiagnostics))
 		std::fprintf(stderr, "%.*s:1: %.*s: function definition file not found\n",
 		             static_cast<int>(from.size()), from.data(), static_cast<int>(name.size()),
 		             name.data());

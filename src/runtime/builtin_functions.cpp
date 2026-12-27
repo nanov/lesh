@@ -227,7 +227,12 @@ int run_functions(shell_state& state, char** argv, source_runner run, void* self
 			// zsh loads it first, so the copy is the real body.
 			tl::string load{"builtin autoload +X "};
 			load.append(from);
-			if (run(self, load) != 0)
+			const shell_state::lineno_pin pin = state.lineno_pin_now();
+			if (!state.lineno_is_pinned())
+				state.pin_lineno();  // a complaint names this command's line
+			const int loaded = run(self, load);
+			state.set_lineno_pin(pin);
+			if (loaded != 0)
 				return 1;
 			def = state.lookup_function(from);
 			if (def == nullptr)

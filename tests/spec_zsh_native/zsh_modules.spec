@@ -114,3 +114,6 @@ f() { private -a x; local x=s; print no }; f; print no
 
 --- private: elements
 f() { private 'h[a]'; print no }; typeset -A h; f; print no
+
+--- strftime keeps a NUL of its format
+zmodload zsh/datetime; TZ=UTC strftime $'%Y\0%m\0\0x' 1000000000 | od -c | head -1; strftime -s v $'%Y\0%m' 1000000000; print ${#v}
