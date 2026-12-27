@@ -740,8 +740,8 @@ int tree_walking_executor::run_jobs(char* const* argv) {
 	bool pids_alone = false;
 	bool changed_only = false;
 	size_t at = 1;
-	for (; argv[at] != nullptr && argv[at][0] == '-' && argv[at][1] != '\0'; ++at) {
-		if (std::strcmp(argv[at], "--") == 0) {
+	for (; is_option_word(_state, argv[at]); ++at) {
+		if (ends_options(_state, argv[at])) {
 			++at;
 			break;
 		}

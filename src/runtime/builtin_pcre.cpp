@@ -203,8 +203,8 @@ builtin_result builtin_pcre(shell_state& state, char** argv) {
 	int flags = 0;
 	match_request ask;
 	char** at = argv + 1;
-	for (; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0'; ++at) {
-		if (std::strcmp(*at, "--") == 0) {
+	for (; is_option_word(state, *at); ++at) {
+		if (ends_options(state, *at)) {
 			++at;
 			break;
 		}

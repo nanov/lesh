@@ -675,8 +675,8 @@ private:
 builtin_result builtin_zmodload(shell_state& state, char** argv) {
 	zmodload_options o;
 	char** at = argv + 1;
-	for (; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0'; ++at) {
-		if (std::string_view{*at} == "--") {
+	for (; is_option_word(state, *at); ++at) {
+		if (ends_options(state, *at)) {
 			++at;
 			break;
 		}

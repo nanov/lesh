@@ -192,7 +192,7 @@ namespace utility {
 // POSIX's (`-S` describes the output of the no-operand form). bash prints the
 // new mask symbolically as well.
 builtin_result umask(shell_state& state, char** argv) {
-	const auto parsed = args::parse(kUmask, argv);
+	const auto parsed = args::parse(kUmask, argv, state.like_zsh());
 	if (parsed.err)
 		return {report_option_error("umask", parsed.err)};
 	const char* operand = *parsed.rest;

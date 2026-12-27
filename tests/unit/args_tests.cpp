@@ -278,6 +278,19 @@ TEST(Args, ALoneDashIsAnOperand) {
 	EXPECT_STREQ(*r.rest, "-");
 }
 
+TEST(Args, ALoneDashEndsTheOptionsWhereTheCallerSaysSo) {
+	// zsh's reading (#347): once, and `--` still ends them as before.
+	words w{{"cd", "-P", "-", "-L"}};
+	const auto r = args::parse(kCd, w.argv(), true);
+	EXPECT_FALSE(r.err);
+	EXPECT_EQ(r.opts.mode, cd_mode::physical);
+	EXPECT_EQ(w.index_of(r.rest), 3);
+	words twice{{"cd", "-", "-"}};
+	EXPECT_EQ(twice.index_of(args::parse(kCd, twice.argv(), true).rest), 2);
+	words after{{"cd", "--", "-"}};
+	EXPECT_EQ(after.index_of(args::parse(kCd, after.argv(), true).rest), 2);
+}
+
 TEST(Args, OperandsFollowTheOptionsAndAreNotPermuted) {
 	words w{{"cd", "-L", "a", "-P"}};
 	const auto r = args::parse(kCd, w.argv());

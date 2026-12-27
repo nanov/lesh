@@ -500,7 +500,7 @@ private:
 	// and by the describing form that reports on its operand. Two readings of
 	// `-pv` would eventually disagree, which is the drift the builtin registry
 	// exists to prevent (#35).
-	[[nodiscard]] static command_prefix read_command_options(char* const* argv) noexcept;
+	[[nodiscard]] command_prefix read_command_options(char* const* argv) const noexcept;
 
 	// Strips every `command` prefix off the front of argv, leaving the command to
 	// run. argv is left ALONE when the prefix asked to DESCRIBE a name, because

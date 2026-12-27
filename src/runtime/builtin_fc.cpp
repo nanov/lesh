@@ -229,10 +229,10 @@ int run_zsh_fc(shell_state& state, char** argv, source_runner run, void* self) {
 	const bool only_lists = o.list;
 	const bool takes_options = !o.rerun;
 	char** at = argv + 1;
-	for (; takes_options && *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0' &&
-	       ((*at)[1] < '0' || (*at)[1] > '9');
+	for (; is_option_word(state, *at) && ((*at)[1] < '0' || (*at)[1] > '9') &&
+	       (takes_options || ends_options(state, *at));
 	     ++at) {
-		if (std::strcmp(*at, "--") == 0) {
+		if (ends_options(state, *at)) {
 			++at;
 			break;
 		}

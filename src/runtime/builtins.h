@@ -1721,6 +1721,19 @@ struct builtin_lookup {
 	return argv[1] != nullptr && std::string_view{argv[1]} == "--" ? 2 : 1;
 }
 
+// zsh ends a builtin's options at a lone `-` as at `--` (#347), and so do the
+// lesh and zsh presets. Not for a builtin without options (`wait`, `return`,
+// `eval`), nor for `cd`, `pushd`, `popd`, `kill`, `trap` and `ulimit`, which
+// read `-` themselves. `args::parse` takes the same rule as its last argument;
+// these two are for the loops of a builtin's own.
+[[nodiscard]] inline bool ends_options(const shell_state& state, const char* word) noexcept {
+	return word[0] == '-' &&
+	       ((word[1] == '-' && word[2] == '\0') || (word[1] == '\0' && state.like_zsh()));
+}
+[[nodiscard]] inline bool is_option_word(const shell_state& state, const char* word) noexcept {
+	return word != nullptr && word[0] == '-' && (word[1] != '\0' || state.like_zsh());
+}
+
 // A NUMERIC OPERAND A BUILTIN WILL NOT TAKE. Reports it and answers the status to
 // return - 2, as for any other builtin's usage error, and what dash answers for
 // all four of the sites that use it. `exit`, `shift` and `return` are SPECIAL, so

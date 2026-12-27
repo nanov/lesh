@@ -11009,6 +11009,12 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 			++i;
 			break;
 		}
+		// zsh's `-` before a command: a login shell's name for it.
+		if (arg == "-" && _state.like_zsh()) {
+			opts.login = opts.name == nullptr;
+			++i;
+			break;
+		}
 		if (arg.size() < 2 || arg[0] != '-')
 			break;
 		for (size_t k = 1; k < arg.size(); ++k) {
@@ -11049,14 +11055,14 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 }
 
 tree_walking_executor::command_prefix
-tree_walking_executor::read_command_options(char* const* argv) noexcept {
+tree_walking_executor::read_command_options(char* const* argv) const noexcept {
 	command_prefix opts;
 	size_t i = 1;
 	for (; argv[i] != nullptr; ++i) {
 		const std::string_view arg{argv[i]};
 		// POSIX XBD 12.2 guideline 10: `--` ends the options, so `command -- -v`
 		// runs a command called `-v` rather than describing one.
-		if (arg == "--") {
+		if (arg == "--" || (opts.describe != '\0' && ends_options(_state, argv[i]))) {
 			++i;
 			break;
 		}
@@ -11163,13 +11169,17 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 			argv.truncate(argv.size() - 1);
 			continue;
 		}
+		// zsh's `builtin - NAME`: the `-` lets go of the `builtin`.
+		const bool lets_go = word == "builtin" && std::strcmp(argv[1], "-") == 0 && _state.like_zsh();
 		// `builtin NAME` naming no builtin is left for the `builtin` builtin to
 		// refuse, through this command's redirections.
-		if (word == "builtin" && classify_builtin(_state, argv[1]) == builtin_kind::none)
+		if (word == "builtin" && !lets_go && classify_builtin(_state, argv[1]) == builtin_kind::none)
 			return;
 		for (size_t i = 0; i + 1 < argv.size(); ++i)
 			argv[i] = argv[i + 1];
 		argv.truncate(argv.size() - 1);
+		if (lets_go)
+			continue;
 		if (word == "-") {
 			_argv0_text.assign("-");
 			_argv0_text.append(argv[0]);
