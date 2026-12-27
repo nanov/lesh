@@ -64,3 +64,6 @@ echo $?; (declare a='*'; echo in) 2>/dev/null; echo same $?
 : ${a:=1+} 2>/dev/null; echo same
 echo $?; readonly r=1; printf -v r x 2>/dev/null; echo same $?; a='*' 2>/dev/null; echo same
 echo $? "$a"
+
+--- an element counted back from the end of an unset name is a bad subscript, and empty
+u() { echo "${u[-1]}" "${u[-1]-d}" $?; }; u 2>&1 | sed 's/.*: u: /u: /'; echo "${u[-1]}" 2>/dev/null; echo $?

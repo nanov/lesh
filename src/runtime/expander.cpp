@@ -2395,8 +2395,11 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	if (given != nullptr) {
 		v = *given;  // a hash's keys or values, which have no gaps
 	} else {
-		if (!_params.lookup_value(name, v))
+		if (!_params.lookup_value(name, v)) {
+			if (count != 0 && groups[0].a < 0 && _options.on(zsh_opt::opt::basharrays)) [[unlikely]]
+				report("%.*s: bad array subscript", static_cast<int>(name.size()), name.data());
 			return expansion_status::ok;
+		}
 		// Out of line, so an Array without gaps pays for one test.
 		if (v.is_array) [[likely]] {
 			if (v.shape != array_shape::dense) [[unlikely]]
