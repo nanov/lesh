@@ -100,8 +100,8 @@ std::size_t installed_memory() noexcept {
 // included on macOS. Memory freed is not in it, which a peak would have.
 std::size_t held() noexcept {
 #if defined(LESH_MEMORY_LIMIT_ASAN)
-	// The sanitizer keeps what is freed.
-	return __sanitizer_get_current_allocated_bytes();
+	// The sanitizer keeps what is freed, and does not count a mapping.
+	return __sanitizer_get_current_allocated_bytes() + g_mapped_bytes;
 #elif defined(__APPLE__)
 	struct rusage_info_v0 info {};
 	if (::proc_pid_rusage(::getpid(), RUSAGE_INFO_V0, reinterpret_cast<rusage_info_t*>(&info)) != 0)

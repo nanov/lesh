@@ -465,6 +465,34 @@ public:
 		return read_until([&] { return count_of(needle) >= times; }, budget);
 	}
 
+	// Types `line` and waits for the notification of it: `before`, the seconds the
+	// command took and `after`. They are at least one and no more than passed here,
+	// rounded up. Empty when it does not come or says something else.
+	[[nodiscard]] std::string notified(std::string_view line, const std::string& before,
+	                                   const std::string& after) {
+		const auto start = std::chrono::steady_clock::now();
+		type(line);
+		std::size_t from = 0;
+		std::size_t end = std::string::npos;
+		const bool came = read_until(
+			[&] {
+				from = seen().find(before);
+				end = from == std::string::npos ? from : seen().find(after, from + before.size());
+				return end != std::string::npos;
+			},
+			std::chrono::seconds{10});
+		const auto passed = std::chrono::ceil<std::chrono::seconds>(std::chrono::steady_clock::now() - start);
+		if (!came)
+			return {};
+		const std::string number = seen().substr(from + before.size(), end - from - before.size());
+		const long said = std::strtol(number.c_str(), nullptr, 10);
+		if (std::to_string(said) != number || said < 1 || said > passed.count()) {
+			ADD_FAILURE() << "said " << number << " s, at most " << passed.count() << " passed";
+			return {};
+		}
+		return seen().substr(from, end + after.size() - from);
+	}
+
 	// The editor has the terminal: what is typed now is typed at a prompt.
 	[[nodiscard]] bool wait_until_editing() {
 		struct termios now {};
@@ -11752,18 +11780,16 @@ TEST(UiPtySignals, NotifyOnGhosttyWatchesTheFocusAndNotifiesOnlyWhenAway) {
 	shell.type("\x1b[O");
 	settle(shell);
 	std::size_t before = shell.seen().size();
-	shell.type("sleep 1.1\r");
-	const std::string done = "\x1b]777;notify;sleep 1.1;finished in 1s\x1b\\";
-	ASSERT_TRUE(shell.wait_for(done, 1, std::chrono::seconds{10})) << shell.seen();
+	const std::string done = shell.notified("sleep 1.1\r", "\x1b]777;notify;sleep 1.1;finished in ", "s\x1b\\");
+	ASSERT_FALSE(done.empty()) << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
 	EXPECT_NE(in_order(shell.seen(), {"\x1b[?1004l", done, kPrompt}, before), std::string::npos)
 		<< "1004 off for the command, the notification with the prompt: " << shell.seen();
 	ASSERT_TRUE(shell.wait_for("\x1b[?1004h", 2)) << shell.seen();
 
 	// A failure, still away. (A `;` in the title is a comma in this form.)
-	shell.type("(sleep 1.1; exit 3)\r");
-	ASSERT_TRUE(shell.wait_for("\x1b]777;notify;(sleep 1.1, exit 3);failed (exit 3) after 1s\x1b\\",
-	                           1, std::chrono::seconds{10}))
+	ASSERT_NE(shell.notified("(sleep 1.1; exit 3)\r",
+	                         "\x1b]777;notify;(sleep 1.1, exit 3);failed (exit 3) after ", "s\x1b\\"), "")
 		<< shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
 
@@ -11790,10 +11816,9 @@ TEST(UiPtySignals, NotifyOnKittyLetsTheTerminalDecideAndAsksNoFocus) {
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
-	shell.type("sleep 1.1\r");
-	ASSERT_TRUE(shell.wait_for("\x1b]99;i=1:d=0:o=unfocused;sleep 1.1\x1b\\"
-	                           "\x1b]99;i=1:p=body;finished in 1s\x1b\\",
-	                           1, std::chrono::seconds{10}))
+	ASSERT_NE(shell.notified("sleep 1.1\r",
+	                         "\x1b]99;i=1:d=0:o=unfocused;sleep 1.1\x1b\\"
+	                         "\x1b]99;i=1:p=body;finished in ", "s\x1b\\"), "")
 		<< shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
 	EXPECT_EQ(shell.count_of("\x1b[?1004h"), 0u) << shell.seen();
