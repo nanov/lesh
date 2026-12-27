@@ -2867,6 +2867,16 @@ expander::array_step expander::expand_array_parameter(
 			step.handled = step.no_content = true;
 			return step;
 		}
+		if (op == param_op::substring && ctx.double_quoted && ctx.fields && subscripts == "[@]" &&
+		    _options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+			// Nor is a scalar's slice that starts outside it.
+			const auto n = static_cast<int64_t>(grapheme::characters(sel.scalar));
+			if (bounds.offset > n || bounds.offset < -n) {
+				saw_empty_at();
+				step.handled = step.no_content = true;
+				return step;
+			}
+		}
 		if (op == param_op::length && sel.one_empty) [[unlikely]] {
 			append("1");
 			step.handled = true;
@@ -2932,7 +2942,14 @@ expander::array_step expander::expand_array_parameter(
 		    expand_argv_slice(subscripts, body, sel.as_fields, ctx, out, step.status)) [[unlikely]]
 			return step;
 		const bool whole = sel.first == 0 && sel.last == sel.elements.count;
-		if (!(whole && (sel.gapped || _options.on(zsh_opt::opt::basharrays))
+		if (sel.picked != nullptr && _options.on(zsh_opt::opt::basharrays)) [[unlikely]] {
+			// bash counts a hash's elements from 1, and 0 is the first too.
+			const int64_t n = sel.last;
+			const int64_t at = bounds.offset < 0 ? bounds.offset + n + 1 : bounds.offset;
+			first = at < 0 || at > n ? sel.last : static_cast<uint32_t>(at == 0 ? 0 : at - 1);
+			last = bounds.has_length && bounds.length < n - first
+			           ? first + static_cast<uint32_t>(bounds.length) : sel.last;
+		} else if (!(whole && (sel.gapped || _options.on(zsh_opt::opt::basharrays))
 		          ? slice_by_index(sel.gapped ? _params.lookup_indices(name) : array_indices{},
 		                           sel.last, bounds, first, last)
 		          : slice_elements(sel.last - sel.first, bounds, first, last))) {
@@ -3717,15 +3734,79 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& v
 
 expansion_status expander::evaluate_substring(std::string_view offset,
                                               std::string_view length, bool has_length,
+                                              std::string_view name, std::string_view subscripts,
                                               substring_bounds& out) noexcept {
 	out.has_length = has_length;
-	if (!plain_integer(offset, out.offset)) {
-		const expansion_status s = evaluate_arithmetic(offset, out.offset, true);
-		if (s != expansion_status::ok)
-			return s;
+	const bool plain = plain_integer(offset, out.offset);
+	if (!plain || (has_length && (!plain_integer(length, out.length) || out.length < 0))) {
+		if (_options.on(zsh_opt::opt::basharrays) && !name.empty()) [[unlikely]]
+			return bash_substring(offset, length, name, subscripts, out);
+		if (!plain) {
+			const expansion_status s = evaluate_arithmetic(offset, out.offset, true);
+			if (s != expansion_status::ok)
+				return s;
+		}
+		if (has_length && !plain_integer(length, out.length))
+			return evaluate_arithmetic(length, out.length, true);
 	}
-	if (has_length && !plain_integer(length, out.length))
-		return evaluate_arithmetic(length, out.length, true);
+	return expansion_status::ok;
+}
+
+// bash reads no operand it has no use for: neither of a parameter that is unset,
+// nor the length when the offset is outside the value. A length below 0 is an
+// error for a list.
+expansion_status expander::bash_substring(std::string_view offset, std::string_view length,
+                                          std::string_view name, std::string_view subscripts,
+                                          substring_bounds& out) noexcept {
+	const bool arguments = name == "@" || name == "*";
+	const bool whole = subscripts == "[@]" || subscripts == "[*]";
+	parameter_value v;
+	bool list = arguments;
+	bool there = arguments;
+	int64_t size = 0;   // what a negative offset counts back from
+	int64_t limit = 0;  // the last offset that is not outside
+	if (arguments) {
+		limit = size = static_cast<int64_t>(_params.positional_count()) + 1;
+	} else if (is_assignable_name(name) && _params.lookup_value(name, v)) {
+		list = whole && v.is_array;
+		if (v.is_hash()) {
+			limit = v.elements.count;
+			size = limit + 1;
+		} else if (v.is_array) {
+			size = v.shape == array_shape::gapped ? static_cast<int64_t>(_params.lookup_indices(name).end())
+			                                      : int64_t{v.elements.count};
+			limit = size - 1;
+		}
+		there = !whole || !v.is_array || v.elements.count != 0;
+	} else {
+		bool is_array = false;
+		there = subscripts.empty() && lookup_parameter(name, v.scalar, is_array);
+	}
+	constexpr int64_t kOutside = INT64_MAX;
+	if (!there) {
+		out = {.offset = kOutside};
+		return expansion_status::ok;
+	}
+	if (const expansion_status s = evaluate_arithmetic(offset, out.offset, true); s != expansion_status::ok)
+		return s;
+	if (!out.has_length)
+		return expansion_status::ok;
+	if (list || (!v.is_array && (subscripts.empty() || whole))) {
+		if (!list)
+			limit = size = static_cast<int64_t>(grapheme::characters(v.scalar));
+		const int64_t at = out.offset < 0 ? out.offset + size : out.offset;
+		if (at < 0 || at > limit) {
+			out = {.offset = kOutside};
+			return expansion_status::ok;
+		}
+	}
+	if (const expansion_status s = evaluate_arithmetic(length, out.length, true); s != expansion_status::ok)
+		return s;
+	if (list && out.length < 0) {
+		report("%lld: substring expression < 0", static_cast<long long>(out.length));
+		_fatal_error = true;
+		return expansion_status::expansion_error;
+	}
 	return expansion_status::ok;
 }
 
@@ -6779,7 +6860,8 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 				case param_op::substring: {
 					substring_bounds bounds;
 					const expansion_status evaluated =
-						evaluate_substring(p.argument, p.length, p.has_length, bounds);
+						evaluate_substring(p.argument, p.length, p.has_length,
+						                   nested ? std::string_view{} : name, assign_subscripts, bounds);
 					if (evaluated != expansion_status::ok) {
 						status = evaluated;
 						return true;
@@ -8506,7 +8588,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				substring_bounds bounds;
 				if (p.op == param_op::substring && p.replacement.empty()) {
 					const expansion_status evaluated =
-						evaluate_substring(p.argument, p.length, p.has_length, bounds);
+						evaluate_substring(p.argument, p.length, p.has_length, p.name, p.subscripts,
+						                   bounds);
 					if (evaluated != expansion_status::ok) {
 						status = evaluated;
 						break;

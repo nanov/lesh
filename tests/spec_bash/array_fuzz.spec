@@ -36,3 +36,12 @@ p() { echo $#; printf '<%s>\n' "$@"; }
 a=(); declare -A h; x=; p "${a[@]:+x}"; p "${h[@]:+x}"; p "$x${a[@]:+x}"; p a "${a[@]:+-o "${a[@]}"}" b; p "z${a[@]:+x}"; p "${a[*]:+x}"
 for i in "${a[@]:+x}"; do echo in; done; b=("${a[@]:+x}"); echo ${#b[@]}; v=a[@]; p "${!v:+x}"
 a=(''); p "${a[@]:+x}"; a=('' ''); p "${a[@]:+x}"; a=(1 2); p "${a[@]:+"${a[@]}"}"
+
+--- a slice: a negative length is an error for a list, and nothing outside the value is asked for
+p() { echo $#; printf '<%s>\n' "$@"; }
+for w in '${@:1:-1}' '${@::-1}' '${*: -1:-1}' '${a[@]:1:-1}' '${a[@]:9:-1}' '${@:9:-1}' '${@:4:1+}' '${@: -5:1+}' '${u::1+}' '${u:1+}' '${e[@]:1+}' '${s:4:1+}' '${s:3:-1}' '${s::-1}' '${s[@]:1}' '${n[@]:1}' '${n[@]:0}' '${s[@]:4}'; do
+(set -- a b; a=(x y z); e=(); s=abc; n=; eval 'p "'$w'"' 2>/dev/null); echo "$? $w"; done
+
+--- a slice of a hash counts from 1, and 0 is the first
+declare -A h=([k]=v); for w in :0 :1 :2 ': -1' ': -2' ': -3' ::1 :1:1 :2:-1; do eval 'printf "<%s>" "${h[@]'"$w"'}"'; echo " $w"; done
+declare -A h=([a]=1 [b]=2 [c]=3); a=("${h[@]:1}"); echo ${#a[@]}; a=("${h[@]:2}"); echo ${#a[@]}; a=("${h[@]: -1}"); echo ${#a[@]}; a=("${h[@]:3:5}"); echo ${#a[@]}

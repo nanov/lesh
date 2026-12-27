@@ -953,8 +953,12 @@ private:
 	};
 	[[nodiscard]] expansion_status evaluate_substring(std::string_view offset,
 	                                                  std::string_view length,
-	                                                  bool has_length,
+	                                                  bool has_length, std::string_view name,
+	                                                  std::string_view subscripts,
 	                                                  substring_bounds& out) noexcept;
+	[[nodiscard, gnu::cold, gnu::noinline]] expansion_status bash_substring(
+		std::string_view offset, std::string_view length, std::string_view name,
+		std::string_view subscripts, substring_bounds& out) noexcept;
 	// The characters of `value` the bounds select. False, reported, when a negative
 	// length ends before the offset.
 	[[nodiscard]] bool slice_characters(std::string_view value, const substring_bounds& b,
