@@ -1432,7 +1432,8 @@ stack_options read_stack_options(char** argv, size_t& at) {
 // Whether pushd and popd print the stack after a move: interactively, unless
 // pushdsilent.
 bool stack_announced(const shell_state& state) noexcept {
-	return state.interactive() && !state.opts().on(zsh_opt::opt::pushdsilent);
+	static constexpr auto silent = static_cast<size_t>(zsh_opt::row("pushdsilent"));
+	return state.interactive() && !state.zsh_option_on(silent);
 }
 
 // The status pushd and popd answer once they moved: 0, or the status the

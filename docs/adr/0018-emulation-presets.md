@@ -49,6 +49,7 @@ one, in a second table of the same shape, `kLeshTable`, kept apart so
 | `rematchquoteliteral` | bash | a quoted byte in a `=~` operand matches itself |
 | `zsharithmetic` | zsh, lesh, ksh, csh | arithmetic as zsh reads it: floating point, `#c`, `[#16]`, `^^`, a value read as an expression |
 | `zshdiagnostics` | zsh, lesh, ksh, csh | diagnostics worded as zsh words them, `(eval):1: read-only variable: r` |
+| `zshexpansion` | zsh, lesh, csh | expansion as zsh reads it: `${x:t}`, `$=x`, `$~x`, `$+x`, `$[1+1]`, an empty last field where a value ends at a separator (#499) |
 
 Each carries OPT_EMULATE, so `emulate sh` resets it as it resets zsh's
 behaviour rows. Rows are numbered across both tables (zsh's first), and

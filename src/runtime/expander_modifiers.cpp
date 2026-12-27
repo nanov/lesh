@@ -461,7 +461,7 @@ size_t expander::modifiers_end(std::string_view text, size_t at) const noexcept 
 [[gnu::noinline]] size_t expander::expand_unbraced_modified(
 	std::string_view text, size_t end, std::string_view name, expand_context ctx,
 	tl::arena_array<std::string_view>& out, expansion_status& status) noexcept {
-	if (_options.on(zsh_opt::opt::ksharrays) || !modifiers_on())
+	if (_options.on(zsh_opt::opt::ksharrays) || !zsh_expansion())
 		return 0;
 	size_t at = end;
 	if (text[at] == '[') {

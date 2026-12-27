@@ -797,7 +797,7 @@ private:
 	// The end of a value append_split split. zsh, unlike POSIX, owes an empty
 	// field after a separator that ends the value: `a:` split at `:` is two.
 	void end_split() noexcept {
-		if (_run == split_run::delimited && modifiers_on()) {
+		if (_run == split_run::delimited && zsh_expansion()) {
 			_run = split_run::none;
 			_run_closed_a_field = false;
 			_field_started = true;
@@ -1230,8 +1230,8 @@ private:
 		std::string_view spec, bool braced, expand_context ctx,
 		tl::arena_array<std::string_view>& out) noexcept;
 	// An unbraced `$=x` or `$~x` at `text[at]`, the first switch, expanded:
-	// where lexing goes on, or zero when the bytes are text - under
-	// posixidentifiers, or with no parameter after the switches.
+	// where lexing goes on, or zero when the bytes are text - without
+	// zshexpansion, or with no parameter after the switches.
 	[[nodiscard, gnu::noinline, gnu::cold]] size_t expand_unbraced_switch(
 		std::string_view text, size_t at, expand_context ctx,
 		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
@@ -1712,16 +1712,15 @@ private:
 	                                                  std::string_view name, expand_context ctx,
 	                                                  tl::arena_array<std::string_view>& out,
 	                                                  expansion_status& status) noexcept;
-	// Whether a `${x:letter}` is a modifier here: not under posixidentifiers,
-	// whose presets read it as bash's arithmetic or dash's bad substitution.
-	// zsh's own bodies of `${...}` - `${(t)x}`, `${^a}`, `${:-w}`: the sh, ksh and
-	// bash presets have posixidentifiers and not these, but a zsh that sets it
-	// loses the unbraced forms alone.
+	// zsh's own bodies of `${...}` - `${(t)x}`, `${^a}`, `${:-w}` - which the ksh
+	// preset has too.
 	[[nodiscard]] bool zsh_bodies() const noexcept {
-		return modifiers_on() || _options.on(zsh_opt::opt::zshdiagnostics);
+		return zsh_expansion() || _options.on(zsh_opt::opt::zshdiagnostics);
 	}
-	[[nodiscard]] bool modifiers_on() const noexcept {
-		return !_options.on(zsh_opt::opt::posixidentifiers);
+	// zsh's expansion rather than the sh, ksh and bash presets': `${x:letter}` is a
+	// modifier, where bash reads arithmetic and dash a bad substitution.
+	[[nodiscard]] bool zsh_expansion() const noexcept {
+		return _options.on(zsh_opt::opt::zshexpansion);
 	}
 	// `:s`'s last operands, for `:&` and an empty left side; null until the
 	// first `:s`. Every expander is built for every command, so this state is
