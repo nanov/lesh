@@ -8,6 +8,7 @@
 #include "runtime/arithmetic.h"
 #include "runtime/glob.h"
 #include "runtime/nul_values.h"
+#include "runtime/output_sink.h"
 #include "runtime/pattern.h"
 #include "runtime/unique.h"
 #include "runtime/zpattern.h"
@@ -7544,7 +7545,8 @@ bool expander::expand_transformed(std::string_view pbody, expand_context ctx,
 		if (letter == 'a') {
 			if (!whole || words.size() == 0) {
 				words.truncate(0);
-				if (!whole || declared)
+				// One given `()` has no element to name them for; one with no value has.
+				if (!whole || (declared && !found))
 					words.push(pin(text.view()));
 			} else {
 				const std::string_view letters = pin(text.view());
@@ -7611,15 +7613,10 @@ bool expander::expand_transformed(std::string_view pbody, expand_context ctx,
 				// `0 "a" 1 "b c"`, and a hash's ends in a space.
 				for (size_t i = 0; i < pairs.size(); i += 2) {
 					if (i != 0 && !hash)
-						text.push_back(' ');
-					text.append(pairs[i]);
-					text.append(" \"");
-					for (const char c : pairs[i + 1]) {
-						if (c == '"' || c == '$' || c == '`' || c == '\\')
-							text.push_back('\\');
-						text.push_back(c);
-					}
-					text.push_back('"');
+						sink.put(' ');
+					put_bash_key(sink, pairs[i]);
+					sink.put(' ');
+					put_bash_quoted(sink, pairs[i + 1]);
 					if (hash)
 						text.push_back(' ');
 				}

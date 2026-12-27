@@ -8,3 +8,9 @@ b=(''); p "${b[@]}$@"; p "$@${b[@]}"; p "$a${b[@]}$a$@"; p "${b[0]}$@"; p "${e[@
 
 --- declare -a keeps a scalar's value as element 0, an empty one too
 s=a; declare -a s; declare -p s; s+=(b); declare -p s; e=; declare -a e; declare -p e; f() { declare -ga t; }; t=x; f; declare -p t
+
+--- @K quotes as declare -p does, and @a of an array with no element is nothing
+p() { echo $#; printf '<%s>\n' "$@"; }
+a=("a b" $'x\ty' '' "it's" $'\a' 'a"$b'); p "${a[@]@K}" "${a[*]@K}"
+declare -A h=(["k 1"]="v 1"); p "${h[@]@K}"; declare -A h=(['$']=$'\n'); p "${h[@]@K}"; declare -A h=(); p "${h[@]@a}" "${h@a}" "${h[@]@K}"
+a=(); p "${a[@]@a}"; p "${a[*]@a}"; p ${a[@]@a}; declare -a b; p "${b[@]@a}"

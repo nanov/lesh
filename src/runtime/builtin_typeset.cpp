@@ -553,6 +553,8 @@ void put_value(output_sink& out, const described& d, int style) {
 	out.put(" )");
 }
 
+} // namespace
+
 // bash's double quotes for a `declare -p` value: `"`, `$`, a backquote and a
 // backslash escaped; or `$'...'` when a byte does not print.
 void put_bash_quoted(output_sink& out, std::string_view text) {
@@ -583,6 +585,8 @@ void put_bash_key(output_sink& out, std::string_view key) {
 	else
 		put_bash_quoted(out, key);
 }
+
+namespace {
 
 // The letters of a declaration in bash's order; false for none.
 bool put_bash_letters(output_sink& out, const described& d) {
