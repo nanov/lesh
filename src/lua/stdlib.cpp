@@ -1,4 +1,5 @@
 #include "lua/stdlib.h"
+#include "lua/builtin_input.h"
 #include "lua/push_value.h"
 #include "lua/runtime.h"
 #include "lua/sound.h"
@@ -48,11 +49,6 @@ int raise_message(lua_State* L, const char* message) {
 
 // Upvalue 1 is the message.
 int blocked(lua_State* L) { return raise_message(L, lua_tostring(L, lua_upvalueindex(1))); }
-
-int answer_upvalue(lua_State* L) {
-	lua_pushvalue(L, lua_upvalueindex(1));
-	return 1;
-}
 
 constexpr const char* kStdin = "reading stdin is not available in lesh: it is the terminal the editor owns";
 
@@ -300,22 +296,48 @@ void open_os(lua_State* L, runtime& self) {
 
 constexpr const char* kFile = "lesh.file";
 
+// `io.stdin`'s metatable: a file handle's, but for the names it answers outside
+// a builtin (open_io).
+constexpr const char* kInput = "lesh.stdin";
+
 struct file_handle {
 	std::FILE* f;
-	bool standard; // stdout or stderr: never closed
+	bool standard; // stdin, stdout or stderr: never closed
+	bool input;    // `io.stdin`, which has no FILE: see builtin_input.h
 };
 
 file_handle* new_handle(lua_State* L, std::FILE* f, bool standard) {
 	auto* const h = static_cast<file_handle*>(lua_newuserdata(L, sizeof(file_handle)));
 	h->f = f;
 	h->standard = standard;
+	h->input = false;
 	luaL_getmetatable(L, kFile);
 	lua_setmetatable(L, -2);
 	return h;
 }
 
+file_handle* handle_at(lua_State* L, int at) {
+	void* h = luaL_testudata(L, at, kFile);
+	if (h == nullptr && (h = luaL_testudata(L, at, kInput)) == nullptr)
+		h = luaL_checkudata(L, at, kFile);  // raises
+	return static_cast<file_handle*>(h);
+}
+
+// The running builtin's standard input (#388), or the raise.
+builtin_input& input_or_raise(lua_State* L) {
+	builtin_input* const in = builtin_input::here();
+	if (in == nullptr)
+		raise_message(L, kStdin);
+	return *in;
+}
+
+// Null for `io.stdin`, inside a builtin; raises for it anywhere else.
 std::FILE* open_file(lua_State* L, int at) {
-	auto* const h = static_cast<file_handle*>(luaL_checkudata(L, at, kFile));
+	file_handle* const h = handle_at(L, at);
+	if (h->input) {
+		(void)input_or_raise(L);
+		return nullptr;
+	}
 	if (h->f == nullptr)
 		luaL_error(L, "attempt to use a closed file");
 	return h->f;
@@ -404,6 +426,212 @@ int read_formats(lua_State* L, std::FILE* f, int first) {
 		lua_pushnil(L);
 	}
 	return n - first;
+}
+
+// --- standard input, inside a builtin (#388) ----------------------------------
+//
+// The same formats and "n", over the builtin's fd 0 (builtin_input.h). Each
+// answers what ended it, with its value pushed: `bytes` for a value, `end` for
+// none.
+
+using got = builtin_input::got;
+
+got input_line(lua_State* L, builtin_input& in, bool keep_newline, bool ahead) {
+	luaL_Buffer b;
+	luaL_buffinit(L, &b);
+	bool any = false;
+	std::size_t seen = 0; // what is held and has no newline in it
+	for (;;) {
+		const std::string_view held = in.held();
+		const std::size_t at = held.find('\n', seen);
+		if (at != std::string_view::npos) {
+			luaL_addlstring(&b, held.data(), at + (keep_newline ? 1 : 0));
+			in.take(at + 1);
+			luaL_pushresult(&b);
+			return got::bytes;
+		}
+		seen = held.size();
+		if (seen == builtin_input::kBlock) {
+			luaL_addlstring(&b, held.data(), seen);
+			in.take(seen);
+			any = true;
+			seen = 0;
+		}
+		if (const got answer = in.fill(1, ahead); answer != got::bytes) {
+			if (answer != got::end)
+				return answer;
+			luaL_addlstring(&b, in.held().data(), seen);
+			in.take(seen);
+			luaL_pushresult(&b);
+			return any || seen != 0 ? got::bytes : got::end;
+		}
+	}
+}
+
+// Up to `count` bytes (SIZE_MAX: the rest).
+got input_bytes(lua_State* L, builtin_input& in, std::size_t count) {
+	luaL_Buffer b;
+	luaL_buffinit(L, &b);
+	bool any = false;
+	while (count != 0) {
+		if (in.held().empty()) {
+			const got answer = in.fill(count, false);
+			if (answer == got::end)
+				break;
+			if (answer != got::bytes)
+				return answer;
+		}
+		const std::string_view held = in.held().substr(0, count);
+		luaL_addlstring(&b, held.data(), held.size());
+		in.take(held.size());
+		any = true;
+		if (count != SIZE_MAX)
+			count -= held.size();
+	}
+	luaL_pushresult(&b);
+	return any ? got::bytes : got::end;
+}
+
+// A number as it is written in Lua, blanks before it skipped. The character
+// that ends it stays held, for the builtin's next read. As much of it as could
+// be a number is gone when it is none, as with C's `scanf`.
+struct number_reader {
+	static constexpr int kNone = -1;
+	builtin_input& in;
+	got ended = got::bytes;
+	std::size_t length = 0;
+	bool fits = true;
+	char text[201];
+
+	int peek() {
+		if (in.held().empty() && (ended = in.fill(1, false)) != got::bytes)
+			return kNone;
+		return static_cast<unsigned char>(in.held()[0]);
+	}
+	void skip_blanks() {
+		for (int c = peek(); c == ' ' || (c >= '\t' && c <= '\r'); c = peek())
+			in.take(1);
+	}
+	// One of the two, taken.
+	bool one_of(char a, char b) {
+		const int c = peek();
+		if (c != a && c != b)
+			return false;
+		keep(static_cast<char>(c));
+		return true;
+	}
+	std::size_t digits(bool hex) {
+		std::size_t n = 0;
+		for (int c = peek(); (c >= '0' && c <= '9') || (hex && ((c | 32) >= 'a' && (c | 32) <= 'f'));
+		     c = peek(), ++n)
+			keep(static_cast<char>(c));
+		return n;
+	}
+	void keep(char c) {
+		in.take(1);
+		if (length == sizeof text - 1)
+			fits = false;
+		else
+			text[length++] = c;
+	}
+};
+
+got input_number(lua_State* L, builtin_input& in) {
+	number_reader r{.in = in};
+	r.skip_blanks();
+	(void)r.one_of('-', '+');
+	bool hex = false;
+	std::size_t digits = 0;
+	if (r.one_of('0', '0')) {
+		hex = r.one_of('x', 'X');
+		digits = hex ? 0 : 1;
+	}
+	digits += r.digits(hex);
+	if (r.one_of('.', '.'))
+		digits += r.digits(hex);
+	if (digits != 0 && (hex ? r.one_of('p', 'P') : r.one_of('e', 'E'))) {
+		(void)r.one_of('-', '+');
+		(void)r.digits(false);
+	}
+	if (r.ended == got::error || r.ended == got::cut)
+		return r.ended;
+	lua_pushlstring(L, r.text, r.length);
+	if (!r.fits || lua_isnumber(L, -1) == 0)
+		return got::end;
+	const lua_Number value = lua_tonumber(L, -1);
+	lua_pop(L, 1);
+	lua_pushnumber(L, value);
+	return got::bytes;
+}
+
+// The answer to a read that failed, or the raise that ends the builtin.
+int input_failed(lua_State* L, got why) {
+	if (why == got::cut)
+		return raise_message(L, "interrupted");
+	return luaL_fileresult(L, 0, nullptr);
+}
+
+// `io.stdin:read(...)` and `io.read(...)`.
+int input_formats(lua_State* L, builtin_input& in, int first) {
+	const int top = lua_gettop(L);
+	luaL_checkstack(L, top - first + LUA_MINSTACK, "too many arguments");
+	got answer = got::bytes;
+	int n = first;
+	do {
+		if (n > top) {
+			answer = input_line(L, in, false, false);
+		} else if (lua_type(L, n) == LUA_TNUMBER) {
+			const lua_Integer count = lua_tointeger(L, n);
+			if (count > 0) {
+				answer = input_bytes(L, in, static_cast<std::size_t>(count));
+			} else {
+				answer = in.probe();
+				lua_pushliteral(L, "");
+			}
+		} else {
+			const char* p = luaL_checkstring(L, n);
+			if (*p == '*')
+				++p;
+			if (*p == 'l' || *p == 'L') {
+				answer = input_line(L, in, *p == 'L', false);
+			} else if (*p == 'n') {
+				answer = input_number(L, in);
+			} else if (*p == 'a') {
+				answer = input_bytes(L, in, SIZE_MAX);
+				if (answer == got::end)
+					answer = got::bytes;
+			} else {
+				return luaL_argerror(L, n, "invalid format (\"l\", \"L\", \"n\", \"a\" or a byte count)");
+			}
+		}
+		++n;
+	} while (n <= top && answer == got::bytes);
+	if (answer == got::error || answer == got::cut)
+		return input_failed(L, answer);
+	if (answer == got::end) {
+		lua_pop(L, 1);
+		lua_pushnil(L);
+	}
+	return n - first;
+}
+
+// `io.lines()` and `io.stdin:lines()`: the input of the call it is used in.
+int input_lines_next(lua_State* L) {
+	const got answer = input_line(L, input_or_raise(L), false, true);
+	if (answer == got::bytes)
+		return 1;
+	if (answer == got::end)
+		return 0;
+	if (answer == got::error)
+		return luaL_error(L, "%s", std::strerror(errno));
+	return input_failed(L, answer);
+}
+
+int push_input_lines(lua_State* L, int at) {
+	if (lua_gettop(L) > at)
+		return luaL_argerror(L, at + 1, "lines reads lines; formats are not available in lesh");
+	lua_pushcfunction(L, input_lines_next);
+	return 1;
 }
 
 // LUA'S STDOUT IS FLUSHED WHEN LUA RETURNS TO THE SHELL (#316): set by every
@@ -495,10 +723,19 @@ int push_lines(lua_State* L, int at, bool close_at_end) {
 	return 1;
 }
 
-int file_read(lua_State* L) { return read_formats(L, open_file(L, 1), 2); }
+int file_read(lua_State* L) {
+	std::FILE* const f = open_file(L, 1);
+	return f != nullptr ? read_formats(L, f, 2) : input_formats(L, input_or_raise(L), 2);
+}
+
+int io_read(lua_State* L) { return input_formats(L, input_or_raise(L), 1); }
 
 int file_write(lua_State* L) {
 	std::FILE* const f = open_file(L, 1);
+	if (f == nullptr) {
+		errno = EBADF;
+		return luaL_fileresult(L, 0, nullptr);
+	}
 	if (!write_values(L, f, 2))
 		return luaL_fileresult(L, 0, nullptr);
 	lua_settop(L, 1);
@@ -506,11 +743,13 @@ int file_write(lua_State* L) {
 }
 
 int file_lines(lua_State* L) {
-	(void)open_file(L, 1);
-	return push_lines(L, 1, false);
+	return open_file(L, 1) != nullptr ? push_lines(L, 1, false) : push_input_lines(L, 1);
 }
 
-int file_flush(lua_State* L) { return luaL_fileresult(L, std::fflush(open_file(L, 1)) == 0, nullptr); }
+int file_flush(lua_State* L) {
+	std::FILE* const f = open_file(L, 1);
+	return luaL_fileresult(L, f == nullptr || std::fflush(f) == 0, nullptr);
+}
 
 int file_close(lua_State* L) {
 	(void)open_file(L, 1);
@@ -526,8 +765,10 @@ int file_gc(lua_State* L) {
 }
 
 int file_tostring(lua_State* L) {
-	auto* const h = static_cast<file_handle*>(luaL_checkudata(L, 1, kFile));
-	if (h->f == nullptr)
+	file_handle* const h = handle_at(L, 1);
+	if (h->input)
+		lua_pushliteral(L, "file (stdin)");
+	else if (h->f == nullptr)
 		lua_pushliteral(L, "file (closed)");
 	else
 		lua_pushfstring(L, "file (%p)", static_cast<void*>(h->f));
@@ -558,10 +799,12 @@ int io_open(lua_State* L) {
 	return h->f != nullptr ? 1 : luaL_fileresult(L, 0, path);
 }
 
-// `io.lines(path)`; `io.lines()` reads stdin and raises.
+// `io.lines(path)`, and `io.lines()`, which is a builtin's standard input.
 int io_lines(lua_State* L) {
-	if (lua_isnoneornil(L, 1))
-		return raise_message(L, kStdin);
+	if (lua_isnoneornil(L, 1)) {
+		(void)input_or_raise(L);
+		return push_input_lines(L, 1);
+	}
 	const char* const path = luaL_checkstring(L, 1);
 	file_handle* const h = new_handle(L, nullptr, false);
 	h->f = std::fopen(path, "r");
@@ -580,7 +823,9 @@ int io_close(lua_State* L) {
 int io_type(lua_State* L) {
 	luaL_checkany(L, 1);
 	auto* const h = static_cast<file_handle*>(luaL_testudata(L, 1, kFile));
-	if (h == nullptr)
+	if (luaL_testudata(L, 1, kInput) != nullptr)
+		lua_pushliteral(L, "file");
+	else if (h == nullptr)
 		lua_pushnil(L);
 	else if (h->f == nullptr)
 		lua_pushliteral(L, "closed file");
@@ -599,6 +844,21 @@ int io_write(lua_State* L) {
 
 int io_flush(lua_State* L) { return luaL_fileresult(L, std::fflush(stdout) == 0, nullptr); }
 
+// `io.stdin.NAME`: a file handle's method, upvalue 1 the table of them. Any
+// other name is a function that raises, outside a builtin: upvalue 2.
+int input_index(lua_State* L) {
+	lua_settop(L, 2);
+	lua_rawget(L, lua_upvalueindex(1));
+	if (lua_isnil(L, -1) && builtin_input::here() == nullptr)
+		lua_pushvalue(L, lua_upvalueindex(2));
+	return 1;
+}
+
+int input_call(lua_State* L) {
+	(void)input_or_raise(L);
+	return raise_message(L, "attempt to call io.stdin");
+}
+
 void open_io(lua_State* L) {
 	static constexpr luaL_Reg kMethods[] = {
 		{"close", file_close}, {"flush", file_flush}, {"lines", file_lines},
@@ -612,10 +872,21 @@ void open_io(lua_State* L) {
 	lua_setfield(L, -2, "__gc");
 	lua_pushcfunction(L, file_tostring);
 	lua_setfield(L, -2, "__tostring");
-	lua_pop(L, 1);
+	luaL_newmetatable(L, kInput);
+	lua_getfield(L, -2, "__index");
+	lua_pushstring(L, kStdin);
+	lua_pushcclosure(L, blocked, 1);
+	lua_pushcclosure(L, input_index, 2);
+	lua_setfield(L, -2, "__index");
+	lua_pushcfunction(L, input_call);
+	lua_setfield(L, -2, "__call");
+	lua_pushcfunction(L, file_tostring);
+	lua_setfield(L, -2, "__tostring");
+	lua_pop(L, 2);
 
 	static constexpr luaL_Reg kIo[] = {
-		{"flush", io_flush}, {"lines", io_lines}, {"open", io_open}, {"type", io_type}, {nullptr, nullptr},
+		{"flush", io_flush}, {"lines", io_lines}, {"open", io_open},
+		{"read", io_read},   {"type", io_type},   {nullptr, nullptr},
 	};
 	lua_createtable(L, 0, 12);
 	set_functions(L, kIo);
@@ -630,17 +901,8 @@ void open_io(lua_State* L) {
 	new_handle(L, stderr, true);
 	lua_setfield(L, -2, "stderr");
 	set_blocked(L, "popen", "io.popen is not available in lesh; use lesh.run{...}");
-	set_blocked(L, "read", kStdin);
-	// `io.stdin`: a stand-in whose every method raises.
-	lua_newtable(L);
-	lua_newtable(L);
-	lua_pushstring(L, kStdin);
-	lua_pushcclosure(L, blocked, 1);
-	lua_pushvalue(L, -1);
-	lua_setfield(L, -3, "__call");
-	// __index answers the raising function for any method name.
-	lua_pushcclosure(L, answer_upvalue, 1);
-	lua_setfield(L, -2, "__index");
+	new_handle(L, nullptr, true)->input = true;
+	luaL_getmetatable(L, kInput);
 	lua_setmetatable(L, -2);
 	lua_setfield(L, -2, "stdin");
 	lua_setglobal(L, "io");

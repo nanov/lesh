@@ -655,6 +655,7 @@ private:
 	[[nodiscard]] bool last_stage_in_shell(const syntax::tree& t, syntax::node_index stage) const;
 	enum class stage_place : uint8_t { process, shell, layer };
 	[[nodiscard]] stage_place last_stage_place(const syntax::tree& t, syntax::node_index stage) const;
+	[[nodiscard]] bool reads_only_the_pipe(const syntax::tree& t, syntax::node_index n) const;
 	int run_last_stage_in_shell(const syntax::tree& t, syntax::node_index stage, int input_fd,
 	                            stage_place place);
 	int run_stage_in_layer(const syntax::tree& t, syntax::node_index stage);

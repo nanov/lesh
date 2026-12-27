@@ -1,4 +1,5 @@
 #include "lua/api.h"
+#include "lua/builtin_input.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
@@ -1979,6 +1980,7 @@ int api_run(lua_State* L) {
 	}
 	// No host to suspend to: phase 2 runs it into the bindings' own buffer, and
 	// phase 3 pushes from there with nothing alive in this frame.
+	builtin_input::release_here();  // `tty = true` shares fd 0
 	return push_run_answer(L, kb.run_now(L));
 }
 

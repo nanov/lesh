@@ -8232,6 +8232,7 @@ uint32_t g_extension_depth = 0;
 		out = {128 + ended};
 	}
 	--g_extension_depth;
+	state.set_private_input(false);  // a builtin that did not ask
 	state.restore_lazy_floor(floor);
 	if (nested && state.builtin_context_refreshes() != refreshes) [[unlikely]]
 		state.restore_builtin_context(outer_context);

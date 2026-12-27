@@ -1701,6 +1701,12 @@ function File:flush() end
 ---@return string? err
 function File:close() end
 
+---`"n"` is a number.
+---@alias lesh.StdinFormat lesh.ReadFormat|"n"|"*n"
+
+---@class lesh.Stdin: lesh.File
+---@field read fun(self: lesh.Stdin, ...: lesh.StdinFormat): any ...
+
 ---@class iolib
 io = {}
 
@@ -1710,9 +1716,9 @@ io.stdout = nil
 ---@type lesh.File
 io.stderr = nil
 
----Raises when used: stdin is the terminal the line editor owns.
----@deprecated
----@type table<string, fun(...: any)>
+---The standard input of the `lesh.builtin` that is running. Raises when used
+---anywhere else: there stdin is the terminal the line editor owns.
+---@type lesh.Stdin
 io.stdin = nil
 
 ---@param path string
@@ -1722,8 +1728,9 @@ io.stdin = nil
 ---@return integer? errno
 function io.open(path, mode) end
 
----The lines of a file.
----@param path string
+---The lines of a file, or with no path, of the running `lesh.builtin`'s
+---standard input.
+---@param path? string
 ---@return fun(): string?
 function io.lines(path) end
 
@@ -1750,7 +1757,8 @@ function io.type(value) end
 ---@param ... any
 function io.popen(...) end
 
----Raises: stdin is the terminal the line editor owns.
----@deprecated
----@param ... any
+---Reads the standard input of the `lesh.builtin` that is running. Raises
+---anywhere else: there stdin is the terminal the line editor owns.
+---@param ... lesh.StdinFormat A line by default.
+---@return any ...
 function io.read(...) end

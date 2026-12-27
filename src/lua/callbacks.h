@@ -172,9 +172,12 @@ public:
 	struct builtin_record;
 	struct module_record;
 
+	// The one trampoline of every Lua builtin, by the name in argv[0]. `self` is
+	// the callbacks.
+	static std::int32_t on_builtin(const lesh_builtin_context* ctx, char** argv, void* self);
+
 private:
 	static void on_event(lesh_shell* shell, const lesh_hook_event* event, void* record);
-	static std::int32_t on_builtin(const lesh_builtin_context* ctx, char** argv, void* self);
 	static std::int32_t on_render(lesh_prompt_context* context, void* record);
 
 	void report(std::string_view message);

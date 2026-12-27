@@ -2661,6 +2661,14 @@ public:
 			refresh_builtin_context();
 		return _builtin_context;
 	}
+	// THE BUILTIN ABOUT TO RUN HAS FD 0 FOR ITSELF (#388): it is a stage of a
+	// pipeline and nothing else, so nobody reads the pipe after it. Said by the
+	// executor around the call, and taken by the one builtin it is said to: what
+	// that one runs in turn shares the pipe with it.
+	void set_private_input(bool on) noexcept { _private_input = on; }
+	[[nodiscard]] bool take_private_input() noexcept {
+		return std::exchange(_private_input, false);
+	}
 	// One more change for the next call to see.
 	void note_context_change() noexcept { ++_context_generation; }
 	// WHAT THE TERMINAL SAID (#410): the interactive session's probe names the
@@ -3822,6 +3830,7 @@ private:
 	// See set_terminal_probe; 0xFF until the probe answers.
 	uint8_t _probed_host = 0xFF;
 	bool _probed_truecolor = false;
+	bool _private_input = false;
 	// See raise_lazy_floor.
 	uint32_t _lazy_floor = 0;
 	// Non-owning; see set_binding_console. Null in every non-interactive shell,

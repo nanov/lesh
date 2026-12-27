@@ -12432,6 +12432,8 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 			}
 		}
 		if (ok && !refused) {
+			if (builtin.extension) [[unlikely]]
+				_state.set_private_input(reads_only_the_pipe(t, n));
 			if (!run_builtin(_state, builtin, argv.data(), result, cmd.present)) {
 				// A CLASSIFIED name with no implementation. The registry guard in
 				// builtins.cpp makes this a compile error, and this branch is what
@@ -12840,6 +12842,8 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage, b
 			// `cmd.present` for the same reason the branch above passes it, though this
 			// stage discards `r.flow` either way: a stage is its own process and has no
 			// shell left to end. Passing it keeps the two sites saying the same thing.
+			if (builtin.extension) [[unlikely]]
+				_state.set_private_input(reads_only_the_pipe(t, stage));
 			const bool handled = run_builtin(_state, builtin, argv.data(), r, cmd.present);
 			LESH_ASSERT(handled);
 			(void)handled;
@@ -12949,6 +12953,14 @@ int tree_walking_executor::run_stage_in_layer(const tree& t, node_index stage) {
 		_outer_jobs = nullptr;
 	++_stages_layered;
 	return leave_layer(entry, run_layered_body(t, stage));
+}
+
+// Whether command `n` is itself a stage with a pipe on its fd 0 (#388): the pipe
+// was made for it, and is closed when it is done. A redirection of its own could
+// put anything there.
+bool tree_walking_executor::reads_only_the_pipe(const tree& t, node_index n) const {
+	return n == _stage_command && &t == _stage_tree && (_stage_pipes & 1u) != 0 &&
+	       !has_redirections(t, n);
 }
 
 // The last stage, run in the shell with the pipe on its fd 0 (#399). The pipe

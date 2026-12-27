@@ -97,7 +97,8 @@ end
 
 -- Commands and their specs.
 lesh.builtin("greet", function(argv)
-	print("hello " .. (argv[2] or "you"))
+	print("hello " .. (argv[2] or io.read() or "you"), io.read("*n", 4), io.stdin:read("n"))
+	for line in io.lines() do print(line) end
 	return true
 end)
 local deploy = lesh.builtin{

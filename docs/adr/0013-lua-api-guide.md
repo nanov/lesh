@@ -431,7 +431,7 @@ warn after the fact, lesh's Lua state does not offer the blocking forms:
 | `os.execute` | raises: use `lesh.run{...}` | blocks; runs through `/bin/sh` |
 | `io.popen` | raises: use `lesh.run{...}` | blocks |
 | `os.exit` | raises: use `lesh.cmd("exit")` | would end the shell without saving history or restoring the terminal |
-| `io.read`, reading `io.stdin` | raises | stdin is the terminal the editor owns |
+| `io.read`, reading `io.stdin` | raises, except while a `lesh.builtin` runs (#388) | stdin is the terminal the editor owns; a builtin runs as a command does, and has its own fd 0 |
 | `io.open`, `io.lines(path)` | kept | reading the user's own files is ordinary and quick |
 
 A removed function keeps its name and raises a message naming the replacement,

@@ -1547,7 +1547,8 @@ through `lesh_builtin_register`. It is a row in the extension table that
 is visible only where those are (`set -o leshnici`, on in interactive shells).
 One C trampoline serves every one, dispatching on `argv[0]`. A core builtin's
 name is refused. Its output is written to the builtin's file descriptors and
-flushed before it returns, so it works in pipelines and `$( )`.
+flushed before it returns, and `io.read`, `io.lines()` and `io.stdin` read its
+fd 0 (#388), so it works in pipelines and `$( )`.
 
 **Prompt module (Lua)** _[lesh]_:
 A prompt **module** whose render is a Lua function, registered with

@@ -51,5 +51,5 @@ require("lesh.sound").toon(1) --> undefined-field
 os.execute("ls") --> deprecated
 io.popen("ls") --> deprecated
 os.exit(1) --> deprecated
-print(io.read()) --> deprecated
+print(io.read("q")) --> param-type-mismatch
 os.setlocale("C") --> undefined-field
