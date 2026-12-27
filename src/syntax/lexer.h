@@ -430,10 +430,11 @@ struct ansi_c_step {
 // know loses its backslash. `\cX` stays bash's and POSIX's.
 [[nodiscard]] ansi_c_step decode_zsh_escape(std::string_view body, size_t at) noexcept;
 
-// True for bytes that end an unquoted word in command position.
+// True for bytes that end an unquoted word in command position. Not a NUL: it is
+// a byte of the word, as in zsh; bash and dash drop it before a script gets here.
 [[nodiscard, gnu::always_inline]] constexpr bool is_word_terminator(char c) noexcept {
 	switch (c) {
-		case '\0': case ' ': case '\t': case '\n':
+		case ' ': case '\t': case '\n':
 		case '|': case '&': case ';': case '(': case ')': case '<': case '>':
 			return true;
 		default:

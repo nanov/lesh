@@ -39,6 +39,7 @@
 #include <thread>
 #include <time.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -643,7 +644,31 @@ private:
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds{5});
 		}
-		return done();
+		const bool answered = done();
+		if (!answered && budget >= std::chrono::seconds{10} && awake_clock::now() >= deadline)
+			tell_what_runs();
+		return answered;
+	}
+
+	// A wait of ten seconds that got nothing under load says too little by the
+	// screen alone: what the terminal's processes were doing, once.
+	void tell_what_runs() {
+		if (std::exchange(_told_what_runs, true))
+			return;
+		double load[3] = {};
+		(void)::getloadavg(load, 3);
+		std::cerr << "a wait on the pty ran out; load " << load[0] << ' ' << load[1] << ' ' << load[2] << '\n';
+		const char* const terminal = ::ptsname(_master);
+		if (terminal == nullptr)
+			return;
+		const std::string ask = "/bin/ps -o pid,ppid,pgid,tpgid,stat,time,etime,command -t " +
+		                        std::string{terminal}.substr(std::string_view{"/dev/"}.size());
+		if (std::FILE* const from = ::popen(ask.c_str(), "r"); from != nullptr) {
+			char line[512];
+			while (std::fgets(line, sizeof line, from) != nullptr)
+				std::cerr << line;
+			(void)::pclose(from);
+		}
 	}
 
 	// A shell that is gone without a byte: the failure that follows says only
@@ -684,6 +709,7 @@ private:
 	}
 
 	bool _reported_deadline = false;
+	bool _told_what_runs = false;
 	int _master = -1;
 	int _slave = -1;
 	pid_t _child = -1;

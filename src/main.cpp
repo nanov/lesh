@@ -43,6 +43,7 @@ x .d88"               z`    ^%    .uef^"
 #include "lua/locations.h"
 #include "runtime/executor.h"
 #include "runtime/invocation.h"
+#include "runtime/nul_values.h"
 #include "runtime/script_host.h"
 #include "runtime/shell_state.h"
 #include "sound/engine.h"
@@ -125,8 +126,9 @@ int run_shell(std::string_view source, lesh::tl::buffer_pool& pool,
 // (#67, and see runtime::script_input).
 //
 // read(2) to end of file, not an istream (#357): the same bytes, and a final
-// line without its newline gets one, as reading it line by line gave it.
-lesh::tl::string read_all(int fd) {
+// line without its newline gets one, as reading it line by line gave it. In bash
+// and dash a `\\` before that end stays, so it is doubled.
+lesh::tl::string read_all(int fd, bool zsh) {
 	lesh::tl::string out;
 	char chunk[16384];
 	for (;;) {
@@ -140,8 +142,11 @@ lesh::tl::string read_all(int fd) {
 		if (lesh::tl::memory_limit::passed()) [[unlikely]]
 			return {};
 	}
-	if (!out.empty() && out.back() != '\n')
+	if (!out.empty() && out.back() != '\n') {
+		if (!zsh && lesh::runtime::ends_escaped(out.view()))
+			out.push_back('\\');
 		out.push_back('\n');
+	}
 	return out;
 }
 
@@ -692,7 +697,7 @@ int start_shell(int argc, char** argv, const char* own_path) {
 				std::fprintf(stderr, "lesh: %s: cannot open\n", script_path);
 			return 127;
 		}
-		lesh::tl::string source = read_all(script);
+		lesh::tl::string source = read_all(script, state.like_zsh());
 		if (input_too_large())
 			return 2;
 		// Closed before the first command runs: held open, it reached every
@@ -706,6 +711,8 @@ int start_shell(int argc, char** argv, const char* own_path) {
 				return 126;
 			}
 			lesh::runtime::drop_nul_bytes(source);
+		} else {
+			lesh::runtime::note_value(source);
 		}
 		return run_shell(source, pool, state, true, nullptr, false, startup);
 	}
@@ -723,15 +730,19 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		lesh::runtime::script_input input{STDIN_FILENO};
 		// dash reads a pipe ahead.
 		if (state.current_emulation().shell != lesh::runtime::emulation::sh) {
-			if (lesh::runtime::script_feed feed{STDIN_FILENO}; feed.usable()) {
+			if (lesh::runtime::script_feed feed{STDIN_FILENO, state.like_zsh()}; feed.usable()) {
 				const int status = run_shell({}, pool, state, true, &input, false, startup,
 				                             prompts_on_pipe, interactive && state.like_zsh(), &feed);
 				return feed.too_large() && input_too_large(true) ? 2 : status;
 			}
 		}
-		const lesh::tl::string source = read_all(STDIN_FILENO);
+		lesh::tl::string source = read_all(STDIN_FILENO, state.like_zsh());
 		if (input_too_large())
 			return 2;
+		if (state.like_zsh())
+			lesh::runtime::note_value(source);
+		else
+			input.drop_nul_bytes(source);
 		return run_shell(source, pool, state, true, &input, false, startup, prompts_on_pipe,
 		                 interactive && state.like_zsh());
 	}

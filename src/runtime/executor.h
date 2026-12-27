@@ -80,11 +80,16 @@ public:
 	// input on the old path.
 	[[nodiscard]] size_t resume_at(size_t fallback, size_t limit) noexcept;
 
+	// bash and dash step over a NUL as they read. Dropped here, the offsets above
+	// have to count it still.
+	void drop_nul_bytes(tl::string& script);
+
 private:
 	// -1 once the input is known not to be seekable, or once it has stopped being
 	// the file the script came from. One field for both, because the shell's
 	// answer to either is the same: stop tracking and read on from memory.
 	int _fd = -1;
+	tl::vector<size_t> _dropped;  // where each stood, in the text without them
 	off_t _origin = 0;
 	// Which file the script arrived on. A script may run `exec < other`, and an
 	// offset read back from THAT file measured against this origin would send the
@@ -98,6 +103,14 @@ private:
 	[[nodiscard]] bool still_the_script() noexcept;
 };
 
+// Whether the last byte is a `\\` that no other escapes.
+[[nodiscard]] inline bool ends_escaped(std::string_view text) noexcept {
+	size_t slashes = 0;
+	while (slashes < text.size() && text[text.size() - 1 - slashes] == '\\')
+		++slashes;
+	return slashes % 2 != 0;
+}
+
 // A script on a pipe, read a line at a time and a byte at a read, as bash and zsh
 // read one: what follows the command being read is still in the pipe for that
 // command - `ssh host lesh <<X` with a `read` or another shell in it. The text
@@ -105,7 +118,9 @@ private:
 class script_feed final : public syntax::source_feed {
 public:
 	// Bound to `fd` when that is a pipe, a socket or a terminal; see usable.
-	explicit script_feed(int fd) noexcept;
+	// `zsh` keeps a NUL and joins a last line ending in `\\` with nothing; bash
+	// drops the one and prints the other.
+	script_feed(int fd, bool zsh) noexcept;
 	~script_feed();
 	script_feed(const script_feed&) = delete;
 	script_feed& operator=(const script_feed&) = delete;
@@ -125,6 +140,7 @@ private:
 	size_t _counted = 0;  // what of the room the memory limit knows about
 	bool _ended = false;
 	bool _too_large = false;
+	bool _zsh;
 };
 
 // Runs a parse tree. See issues #12 and #18.
@@ -1995,6 +2011,7 @@ private:
 	// The next line under set_typed_on_pipe; `typed` holds it when it changed.
 	[[gnu::cold]] syntax::tree next_typed(std::string_view source, size_t& at, tl::string& typed,
 	                                      script_feed* feed);
+	[[nodiscard]] int refuse_line(const syntax::tree& t);
 	// Both's body, its last command claimed for a lazy fork's child (#306).
 	int run_layered_subshell_body(const syntax::tree& t, syntax::node_index n);
 	int run_layered_body(const syntax::tree& t, syntax::node_index body);

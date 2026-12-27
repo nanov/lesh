@@ -3542,9 +3542,26 @@ bool script_input::still_the_script() noexcept {
 	return false;
 }
 
+void script_input::drop_nul_bytes(tl::string& script) {
+	size_t kept = script.view().find('\0');
+	if (kept == std::string_view::npos) [[likely]]
+		return;
+	for (size_t i = kept; i < script.size(); ++i) {
+		if (script[i] == '\0')
+			_dropped.push_back(kept);
+		else
+			script.data()[kept++] = script[i];
+	}
+	script.resize(kept);
+}
+
 void script_input::hand_back(size_t consumed) noexcept {
 	if (!still_the_script())
 		return;
+	size_t before = 0;
+	while (before < _dropped.size() && _dropped[before] < consumed)
+		++before;
+	consumed += before;
 	if (lseek(_fd, _origin + static_cast<off_t>(consumed), SEEK_SET) < 0)
 		_fd = -1;
 }
@@ -3563,11 +3580,15 @@ size_t script_input::resume_at(size_t fallback, size_t limit) noexcept {
 	// was GIVEN, so that is end of input either way.
 	if (now < _origin)
 		return 0;
-	const size_t moved = static_cast<size_t>(now - _origin);
+	size_t moved = static_cast<size_t>(now - _origin);
+	size_t before = 0;
+	while (before < _dropped.size() && _dropped[before] + before < moved)
+		++before;
+	moved -= before;
 	return moved > limit ? limit : moved;
 }
 
-script_feed::script_feed(int fd) noexcept : _fd(fd) {
+script_feed::script_feed(int fd, bool zsh) noexcept : _fd(fd), _zsh(zsh) {
 	struct stat st;
 	if (fstat(fd, &st) != 0 ||
 	    !(S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || ::isatty(fd) != 0))
@@ -3609,9 +3630,17 @@ bool script_feed::more(std::string_view& source) noexcept {
 				continue;
 			if (got <= 0) {
 				_ended = true;
-				if (_size != line)
+				if (_size != line) {
+					if (!_zsh && ends_escaped(text()))
+						_text[_size++] = '\\';
 					_text[_size++] = '\n';
+				}
 				break;
+			}
+			if (c == '\0') [[unlikely]] {
+				if (!_zsh)
+					continue;
+				nul_in_values = true;
 			}
 			_text[_size++] = c;
 			if (c == '\n')
@@ -3851,7 +3880,10 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		const bool recorded = _state.history_recorded();
 		if (recorded) [[unlikely]]
 			record_bash_line(_state, parsed, source.substr(from, at - from));
-		status = run_parsed(parsed);
+		if (input != nullptr && parsed.has_errors()) [[unlikely]]
+			status = refuse_line(parsed);
+		else
+			status = run_parsed(parsed);
 		if (recorded) [[unlikely]]
 			finish_bash_line(_state);
 		// zsh's EXIT trap reads the line the shell ended on, and nothing knows it
@@ -4109,6 +4141,7 @@ int tree_walking_executor::run_parsed(const tree& t, source_kind kind) {
 			return 2;
 		}
 		_exit_requested = true;
+		_state.set_last_status(2);  // an EXIT trap reads it, as in dash
 		return 2;
 	}
 
@@ -4119,6 +4152,19 @@ int tree_walking_executor::run_parsed(const tree& t, source_kind kind) {
 	if (!t.holds_no_command())
 		_ran_command = true;
 	return run_command_list(t, t.root(), kind, _state.last_status());
+}
+
+// A line of a script on standard input that does not parse: zsh reports it and
+// reads the next one, bash and dash end there. At a prompt all go on.
+[[gnu::cold]] int tree_walking_executor::refuse_line(const tree& t) {
+	const emulation shell = _state.current_emulation().shell;
+	if (_state.interactive() || t.out_of_stack() || shell == emulation::sh)
+		return run_parsed(t);
+	report_syntax_error(_state, t);
+	const bool bash = shell == emulation::bash;
+	_exit_requested = bash;
+	_state.set_last_status(bash ? 2 : 1);
+	return bash ? 2 : 1;
 }
 
 // THE COMMAND LOOP, and after #77 the only one in the shell.
@@ -6921,7 +6967,9 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		status = _state.last_status();
 		return true;
 	}
-	if (!_state.like_zsh())
+	if (_state.like_zsh())
+		note_value(source);
+	else
 		drop_nul_bytes(source);
 	// A diagnostic inside the script names the SCRIPT, not `$0`, because the line
 	// it carries is counted in the script (#61). bash and zsh both do this; dash
@@ -11209,7 +11257,7 @@ inline int tree_walking_executor::run_eval_operands(char* const* argv) {
 	for (size_t i = operand; argv[i] != nullptr; ++i) {
 		if (i > operand)
 			joined += ' ';
-		joined += argv[i];
+		joined.append(_state.argument(argv[i]));
 	}
 	if (first != nullptr && first[0] == '-' && first[1] != '\0' && first[1] != '-' &&
 	    _state.current_emulation().shell == emulation::bash) [[unlikely]] {
