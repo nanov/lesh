@@ -279,7 +279,7 @@ TEST_F(Emulate, ItSwitchesLeshsZshReadings) {
 // `set -o zsh` is `emulate zsh`, `set +o zsh` is `emulate sh` (#329), and
 // `set -o` lists no `zsh`.
 TEST_F(Emulate, SetDashOZshIsAnAlias) {
-	EXPECT_EQ(capture("set +o zsh; emulate; set -o zsh; emulate; set -o | grep -c zsh"),
+	EXPECT_EQ(capture("set +o zsh; emulate; set -o zsh; emulate; set -o | grep -c '^zsh '"),
 	          "sh\nzsh\n0\n");
 	EXPECT_FALSE(state.opts().on(zsh_opt::opt::shwordsplit));
 }

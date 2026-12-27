@@ -2993,7 +2993,9 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 				if (state.current_emulation().shell == emulation::bash) {
 					output_sink out{state.captured_output()};
 					list_bash_options(state, out, cur[1][0] != '-');
-				} else if (cur[1][0] == '-')
+				} else if (state.like_zsh())
+					list_every_option(state, cur[1][0] != '-');
+				else if (cur[1][0] == '-')
 					print_options_verbose(state.opts());
 				else
 					print_options_reinputtable(state.opts());

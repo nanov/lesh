@@ -249,7 +249,7 @@ TEST_F(LeshniciBuiltinsTest, WithTheOptionOffTheNameFallsThroughToPath) {
 
 TEST_F(LeshniciBuiltinsTest, TheOptionIsListedAndTogglesLikeAnyOther) {
 	const std::string listing = capture("set -o");
-	EXPECT_NE(listing.find("leshnici        off\n"), std::string::npos) << listing;
+	EXPECT_NE(listing.find("leshnici              off\n"), std::string::npos) << listing;
 	EXPECT_EQ(run("set -o leshnici"), 0);
 	EXPECT_TRUE(state.opts().leshnici);
 	EXPECT_EQ(run("set +o leshnici"), 0);

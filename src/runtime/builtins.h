@@ -1197,6 +1197,8 @@ enum class option_query { off, on, unknown };
 // `set -o word` as zsh reads it, any option `setopt` names: false when there
 // is no such option or it may not change.
 [[nodiscard]] bool set_option_word(shell_state& state, std::string_view word, bool enable);
+// `set -o` and `set +o` as zsh prints them: every option there is.
+void list_every_option(const shell_state& state, bool commands);
 // The same, saying why a word was not applied: no such option, or one zsh
 // refuses to change (`interactive`, ...). `lesh.opt`'s write (#415).
 enum class option_change { applied, unknown, refused };

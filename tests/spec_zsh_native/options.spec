@@ -63,3 +63,9 @@ eval "print -r -- 'one''quoted''expression' '''' x'a''b'y"
 eval "x='it''s'; print -r -- \$x; case \"a'b\" in 'a''b') echo matched;; esac"
 unsetopt rcquotes
 eval "print -r -- 'another''quoted''expression' ''''"
+
+--- set -o and set +o name every option, as setopt does under kshoptionprint
+set -o | head -3; set +o | head -3; set -o | grep 'posixtraps\|restricted'
+
+--- set +o is taken back by eval
+setopt extendedglob nounset; s=$(set +o); unsetopt extendedglob nounset; eval "$s"; echo $? $options[extendedglob] $options[nounset]
