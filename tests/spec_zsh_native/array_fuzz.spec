@@ -171,3 +171,12 @@ a=(1); a[9999]='xé'; b="${a//x/y}"; print ${#b} ${b[-2,-1]}; b="${(U)a//(1|x)}"
 
 --- unset 'a[-1]' of an empty Array makes one empty element
 a=(); unset 'a[-1]'; print $#a; a=(x y); unset 'a[-1]'; print $#a "$a[1]"
+
+--- [0,0] after another subscript is set: no element, or one empty one of a list with none
+p() { print -r - $# "$@"; }
+a=(x y); p "${a[@][0,0]}"; p "${a[@][0,0]-d}"; p "${+a[@][0,0]}"; p "${a[1,2][@][0,0]}"; p "${a[1,2][0,0]-d}"; p "${(@)a[1,2][0,0]-d}"; p "${a[@][0,0][1,2]}"; p "${a[@][0,0][1,1]}"
+p "${a[0,0]-d}"; p "${(@)a[0,0]}"; a=(''); p "${a[@][0,0]}"; a=(); p "${a[@][0,0]}"; p "${a[@][0,0]-d}"; p "${+a[@][0,0]}"
+
+--- a search backwards from past the end finds nothing
+a=(a a); s=aba; print -r - "${a[(Ib:2:)a]}" "${a[(Ib:3:)a]}" "${a[(Rb:9:)a]-u}" "${a[(Ib:-1:)a]}" "${a[1,(Rb:9:)a]}" "${a[(Rb:9:)a,2]}" "${s[(Ib:3:)a]}" "${s[(Ib:4:)a]}" "${s[(Rb:9:)a]}" "${a[(ib:9:)a]}"
+(: ${a[(Rb:3:)a]=z}; print on); a[(Rb:2:)a]=z; print -r - $a

@@ -1814,8 +1814,9 @@ int64_t expander::subscript_search(const subscript_flags& f, bool list, array_vi
 	if (f.begin != 0) [[unlikely]] {
 		// `(b:i:)` starts the search at position i, either way.
 		const int64_t b = f.begin < 0 ? n + 1 + f.begin : f.begin;
+		// From past the end a backward one finds nothing.
 		if (backwards)
-			hi = b < hi ? b : hi;
+			hi = b > n ? 0 : b;
 		else
 			lo = b > lo ? b : lo;
 	}
@@ -2460,10 +2461,17 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 				continue;
 			}
 			if (g.a == 0 && g.b == 0 && !zero_is_first()) [[unlikely]] {
-				now = state::unset;
-				out.no_range = true;
-				out.one_empty = n == 0;
-				continue;
+				if (k == 0 && given == nullptr) {
+					now = state::unset;
+					out.no_range = true;
+					out.one_empty = n == 0;
+					continue;
+				}
+				// `${a[@][0,0]}` is set: no element, or one empty one of none.
+				if (n == 0) {
+					select_range(2, 3, elements, first, last);
+					continue;
+				}
 			}
 			select_range(g.a, g.b, elements, first, last);
 			continue;
