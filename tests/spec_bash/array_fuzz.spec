@@ -30,3 +30,9 @@ i=1; declare 'a[$i]=x' 'a[$((i+2))]=z' 'a[i+1]=y'; declare -p a; f() { local i=2
 
 --- $(( )) with nothing in it is 0
 echo $(( )) "$((  $u ))" $[ ]
+
+--- "${a[@]:+x}" of an Array with no element is no field
+p() { echo $#; printf '<%s>\n' "$@"; }
+a=(); declare -A h; x=; p "${a[@]:+x}"; p "${h[@]:+x}"; p "$x${a[@]:+x}"; p a "${a[@]:+-o "${a[@]}"}" b; p "z${a[@]:+x}"; p "${a[*]:+x}"
+for i in "${a[@]:+x}"; do echo in; done; b=("${a[@]:+x}"); echo ${#b[@]}; v=a[@]; p "${!v:+x}"
+a=(''); p "${a[@]:+x}"; a=('' ''); p "${a[@]:+x}"; a=(1 2); p "${a[@]:+"${a[@]}"}"

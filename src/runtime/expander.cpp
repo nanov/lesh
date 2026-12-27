@@ -2983,10 +2983,13 @@ expander::array_step expander::expand_array_parameter(
 		return step;
 	}
 	// bash: an Array with no element is unset to `-`, `+`, `=` and `?` (#469).
-	if (!colon && sel.first >= sel.last && _options.on(zsh_opt::opt::basharrays)) {
+	// `"${a[@]+x}"` and `"${a[@]:+x}"` of one are no field.
+	if ((!colon || op == param_op::use_alternate) && sel.first >= sel.last &&
+	    _options.on(zsh_opt::opt::basharrays)) {
 		step.handled = step.no_content = op == param_op::use_alternate && sel.as_fields &&
 		                                 ctx.double_quoted && ctx.fields;
-		_saw_empty_at = _saw_empty_at || step.no_content;
+		if (step.no_content)
+			saw_empty_at();
 		return step;
 	}
 	// What the colon forms make of an Array: absent when its elements join to
