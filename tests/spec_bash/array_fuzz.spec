@@ -70,3 +70,8 @@ u() { echo "${u[-1]}" "${u[-1]-d}" $?; }; u 2>&1 | sed 's/.*: u: /u: /'; echo "$
 
 --- the length of an element of an unset name does not look at the subscript
 echo ${#u[-1]} ${#u[i=3]} "$i"
+
+--- an element of an integer Array: the subscript is looked at before the value
+declare -i a; a=(1); printf -v 'a[-3]' %s 1+ 2>/dev/null; echo same $?
+read 'a[-3]' 2>/dev/null <<< 1+; echo same; printf -v 'a[-1]' %s 1+ 2>/dev/null; echo same
+echo $? "${a[@]}"; declare 'a[-3]=1+' 2>/dev/null; echo same $?

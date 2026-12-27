@@ -4018,9 +4018,20 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 	element_home made = element_home::was_there;
 	variable* v = element_target(name, created, made);
 	if (v == nullptr) {
-		if (t_refusal == kDeriveFirst)
+		if (t_refusal == kDeriveFirst) {
+			// bash looks at the subscript before the value: `declare -i a; a[-9]=1+`.
+			// A name with no value counts back from one element.
+			if (first == last && first < 0 && _options.on(zsh_opt::opt::basharrays) &&
+			    element_index(name, first) < 0) {
+				parameter_value now;
+				if (first != -1 || (lookup_value(name, now) && now.is_array)) {
+					t_refusal = "bad array subscript";
+					return false;
+				}
+			}
 			return write_derived(name, with,
 			                     [&](auto values) { return splice(name, first, last, values); });
+		}
 		if (t_refusal == kScalarRefusal && with.size() == 1 && _options.on(zsh_opt::opt::basharrays))
 			return splice_by_index(name, nullptr, first, with[0]);
 		return !list && write_scalar_characters(name, first, last, with, false);

@@ -76,6 +76,10 @@ KNOWN = [
     ("bash", r"\$\{#\w+\[", "bad array subscript", "bad array subscript",
      "the length of an element before the start: bash ends the line, lesh says 0"),
     ("zsh ksh", r"\$\{\([^)]*[kv][^)]*\)[as@*]\w*\[", "", "", "(k) and (v) of an array's element" + ODDITY),
+    ("zsh ksh", r"\$\{\w+\[[^]]*\]:?:?=", "assignment to invalid subscript range", "assignment to invalid subscript range",
+     "the status after ${a[a]=}: zsh keeps the one of the line before, lesh says 1" + ODDITY),
+    ("zsh ksh", r"\[\([^)]*[RrIi][^)]*\)[^],]*,[^]]*\]\[", "invalid subscript", "invalid subscript",
+     "${a[(i)x,2][1]}: zsh says invalid subscript and goes on, lesh ends as without the [1]" + ODDITY),
 ]
 
 
