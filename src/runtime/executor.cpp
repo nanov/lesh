@@ -290,6 +290,88 @@ bool run_as_script(Attempt& attempt, std::string_view self, const char* file, ch
 	return attempt.start(self_owned.c_str(), rewritten.data());
 }
 
+// `dir` and `name` as one pathname in `into`, false when it does not fit.
+bool join_candidate(std::string_view dir, std::string_view name, char (&into)[PATH_MAX]) {
+	if (dir.empty())
+		dir = ".";
+	if (dir.size() + 1 + name.size() >= sizeof into)
+		return false;
+	std::memcpy(into, dir.data(), dir.size());
+	into[dir.size()] = '/';
+	std::memcpy(into + dir.size() + 1, name.data(), name.size());
+	into[dir.size() + 1 + name.size()] = '\0';
+	return true;
+}
+
+// The first executable file of that name along PATH, true when there is one.
+bool first_along_path(std::string_view path_value, std::string_view name, char (&found)[PATH_MAX]) {
+	for (size_t at = 0; at <= path_value.size();) {
+		const size_t colon = std::min(path_value.find(':', at), path_value.size());
+		struct stat info;
+		if (join_candidate(path_value.substr(at, colon - at), name, found) &&
+		    ::access(found, X_OK) == 0 && ::stat(found, &info) == 0 && S_ISREG(info.st_mode))
+			return true;
+		at = colon + 1;
+	}
+	return false;
+}
+
+// zsh looks for a `#!` interpreter written without a slash along PATH, which the
+// kernel does not: `#!sh`, `#!echo foo`. Asked only once nothing else ran the
+// command. False, errno as it was, when `file` is no such script.
+template <class Attempt>
+[[gnu::cold]] bool run_named_interpreter(Attempt& attempt, std::string_view path_value,
+                                         const char* file, char** argv) {
+	const int saved = errno;
+	char head[256];
+	const int fd = ::open(file, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	const ssize_t got = fd < 0 ? 0 : ::read(fd, head, sizeof head);
+	if (fd >= 0)
+		::close(fd);
+	std::string_view line{head, got > 0 ? static_cast<size_t>(got) : 0};
+	const size_t end = line.find('\n');
+	char program[PATH_MAX];
+	bool ran = false;
+	if (line.starts_with("#!") && end != std::string_view::npos && ::access(file, X_OK) == 0) {
+		line = line.substr(2, end - 2);
+		while (line.ends_with(' ') || line.ends_with('\t'))
+			line.remove_suffix(1);
+		line.remove_prefix(std::min(line.find_first_not_of(' '), line.size()));
+		const size_t space = std::min(line.find(' '), line.size());
+		tl::string name{line.substr(0, space)};
+		tl::string argument{line.substr(std::min(space + 1, line.size()))};
+		if (!name.empty() && name.view().find('/') == std::string_view::npos &&
+		    first_along_path(path_value, name.view(), program)) {
+			tl::string file_owned{file};
+			tl::vector<char*> rewritten;
+			rewritten.push_back(name.data());
+			if (!argument.empty())
+				rewritten.push_back(argument.data());
+			rewritten.push_back(file_owned.data());
+			for (size_t i = 1; argv[i] != nullptr; ++i)
+				rewritten.push_back(argv[i]);
+			rewritten.push_back(nullptr);
+			ran = attempt.start(program, rewritten.data());
+		}
+	}
+	if (!ran)
+		errno = saved;
+	return ran;
+}
+
+// The same for the command argv names, looked for as the search does.
+template <class Attempt>
+[[gnu::cold]] bool run_script_of_named(Attempt& attempt, std::string_view path_value, char** argv) {
+	if (!attempt.may_lack_interpreter() || g_diagnostic_state == nullptr ||
+	    !g_diagnostic_state->like_zsh())
+		return false;
+	if (std::strchr(argv[0], '/') != nullptr)
+		return run_named_interpreter(attempt, path_value, argv[0], argv);
+	char file[PATH_MAX];
+	return first_along_path(path_value, argv[0], file) &&
+	       run_named_interpreter(attempt, path_value, file, argv);
+}
+
 // Answers 0 when something now runs, and otherwise the errno that says why
 // nothing does, rather than acting on it.
 //
@@ -309,6 +391,8 @@ int search_and_run(Attempt& attempt, char** argv, std::string_view path_value,
 		if (attempt(argv[0], argv))
 			return 0;
 		if (errno == ENOEXEC && run_as_script(attempt, self_path, argv[0], argv))
+			return 0;
+		if (errno == ENOENT && run_script_of_named(attempt, path_value, argv))
 			return 0;
 	} else {
 		if (remembered != nullptr) {
@@ -354,6 +438,8 @@ int search_and_run(Attempt& attempt, char** argv, std::string_view path_value,
 			at = colon + 1;
 		}
 		errno = last_errno;
+		if (last_errno == ENOENT && run_script_of_named(attempt, path_value, argv))
+			return 0;
 	}
 	return errno;
 }
@@ -387,6 +473,8 @@ struct exec_attempt {
 	char** env;
 	const shell_state* in_place = nullptr;
 
+	// execve gives ENOENT for the file and for its interpreter alike.
+	[[nodiscard]] bool may_lack_interpreter() const noexcept { return true; }
 	bool start(const char* file, char** args) const {
 		execve(file, args, env);
 		return false;
@@ -444,7 +532,10 @@ struct spawn_attempt {
 	// The terminal its new group is given, or -1. The command then starts
 	// suspended (spawn_without_fork), so it cannot look before it has it.
 	int tty = -1;
+	// A file that was there gave ENOENT: its interpreter was not.
+	mutable bool lacked_interpreter = false;
 
+	[[nodiscard]] bool may_lack_interpreter() const noexcept { return lacked_interpreter; }
 	bool start(const char* file, char** args) const {
 		const int rc = ::posix_spawn(&pid, file, nullptr, &attr, args, envp);
 		if (rc == 0) {
@@ -454,6 +545,7 @@ struct spawn_attempt {
 			}
 			return true;
 		}
+		lacked_interpreter = lacked_interpreter || rc == ENOENT;
 		errno = rc;
 		return false;
 	}
@@ -521,6 +613,7 @@ struct renamed_attempt {
 	Attempt& inner;
 	char* name;
 
+	[[nodiscard]] bool may_lack_interpreter() const noexcept { return inner.may_lack_interpreter(); }
 	bool start(const char* file, char** args) const { return inner.start(file, args); }
 	bool no_shebang_in_place(std::string_view self, const char* file, char** args) const {
 		return inner.no_shebang_in_place(self, file, args);
