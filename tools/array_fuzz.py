@@ -101,7 +101,8 @@ class Snippet:
         return self.r.choice(["a", "a", "a", "s"])
 
     def range(self) -> str:
-        return f"{self.number()},{self.number()}"
+        first = self.number()
+        return f"{first},{first if self.r.random() < 0.25 else self.number()}"  # equal ends are a case of their own
 
     def subscript(self) -> str:
         r = self.r
