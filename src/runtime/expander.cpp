@@ -141,8 +141,9 @@ constexpr bool is_unterminated_substitution(token_error error) noexcept {
 
 // True for a name `${x=...}` may assign to: a variable, and nothing else. A
 // positional or special parameter is not assignable, which is a diagnostic rather
-// than a silent substitution.
-bool is_assignable_name(std::string_view name) noexcept {
+// than a silent substitution. Inlined by force: a call in expand_text costs every
+// word about ten instructions.
+[[gnu::always_inline]] inline bool is_assignable_name(std::string_view name) noexcept {
 	return shell_name::is(name);
 }
 
@@ -3778,10 +3779,10 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& v
 }
 
 // Whether reading a slice's bound can neither fail nor change anything: `n`,
-// ` -2`, `n-1`.
+// ` -2`, `n-1`. Asked in the bash preset alone, where names are ASCII.
 static bool plain_bound(std::string_view text) noexcept {
-	for (size_t at = 0; (at = shell_name::end(text, at)) != text.size(); ++at)
-		if (text[at] != '-' && text[at] != ' ')
+	for (const char c : text)
+		if (!shell_name::is_ascii_rest(c) && c != '-' && c != ' ')
 			return false;
 	return !text.empty() && text.back() != '-' && text.back() != ' ';
 }
