@@ -9961,11 +9961,15 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	const uint32_t close = syntax::subscript_end(head, static_cast<uint32_t>(name.size()), false);
 	const std::string_view subscript = head.substr(name.size() + 1, close - name.size() - 2);
 	const size_t eq = close + (append ? 1 : 0);
-	// `(I)` and `(R)` name every match, which zsh calls a slice too.
-	const bool every_match =
-		subscript.starts_with('(') &&
-		subscript.substr(0, subscript.find(')')).find_first_of("IR") != std::string_view::npos;
-	if (list || subscript == "@" || subscript == "*" || every_match) {
+	// A search - `(i)`, `(R)`, `(ne:2:)` - names no key to write; zsh calls it a
+	// slice too. Letters that are no flags are the key's own text.
+	const std::string_view flags =
+		subscript.starts_with('(') && !_state.opts().on(zsh_opt::opt::basharrays)
+			? subscript.substr(1, subscript.find(')') - 1)
+			: std::string_view{};
+	const bool search = flags.find_first_of("iIrRkK") != std::string_view::npos &&
+	                    flags.find_first_not_of("iIrRkKewfpnb:0123456789-") == std::string_view::npos;
+	if (list || subscript == "@" || subscript == "*" || search) {
 		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
 			report_zsh({}, "%.*s: attempt to set slice of associative array",
 			           static_cast<int>(name.size()), name.data());

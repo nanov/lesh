@@ -50,3 +50,7 @@ s=ab; eval 's[@]=(x y)'; print $? $s; eval 's[*]+=(x)'; print $? $s
 --- under ksharrays braces subscript $@ and $*, from 0, and an unbraced one takes none
 p() { print -r -- $#; print -rl -- "$@"; }
 setopt ksharrays; set -- x y; p ${*[1]} ${@[0,1]} ${@[-1]} "${@[1]}"; p "$@[1]"; print ${#@[1]}
+
+--- a search is no key to write to
+typeset -A h; h=(ab 1); for s in '(i)a*' '(r)1' '(k)ab' '(I)a*'; do eval "h[$s]=x"; print $?; done; typeset -p h
+unset 'h[ab]'; h[(e)a]=2; typeset -p h; unset 'h[a]'; h[(Item)]=3; typeset -p h
