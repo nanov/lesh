@@ -238,22 +238,34 @@ int tree_walking_executor::run_coproc(const tree& t, node_index n) {
 	// A process of its own, and the subshell's (#331 phase 4).
 	if (lazy_layer() && fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]]
 		return 0;
+	// A script that went on would print to the coprocess that is not there, and
+	// die of SIGPIPE. zsh's ends at once: no `eval` stops it, and neither an
+	// always block nor the EXIT trap runs. A prompt gives up the line.
+	const auto failed = [&] {
+		if (!_state.like_zsh() || interrupted_at_the_keyboard())
+			return 1;
+		if (_state.interactive())
+			return abort_to_eval();
+		_exit_requested = _exit_called = _skips_exit_trap = true;
+		_state.set_last_status(1);
+		return 1;
+	};
 	int to_child[2] = {-1, -1};
 	int from_child[2] = {-1, -1};
 	if (::pipe(to_child) == -1 || ::pipe(from_child) == -1) {
 		report("coproc: pipe: %s", std::strerror(errno));
 		close_if_open(to_child[0]);
 		close_if_open(to_child[1]);
-		return 1;
+		return failed();
 	}
 	shell_state::coprocess_fds& fds = _state.coprocess();
 	std::fflush(nullptr);
-	const pid_t pid = ::fork();
+	const pid_t pid = fork_child();
 	if (pid == -1) {
-		report("fork: %s", std::strerror(errno));
+		report_no_process(errno);
 		for (int* fd : {&to_child[0], &to_child[1], &from_child[0], &from_child[1]})
 			close_if_open(*fd);
-		return 1;
+		return failed();
 	}
 	if (pid == 0) {
 		const bool controlled = _state.forms_process_groups();

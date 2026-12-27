@@ -1319,8 +1319,8 @@ builtin_result builtin_pcre(shell_state& state, char** argv);
 [[nodiscard]] int run_zregexparse(shell_state& state, char** argv,
                                   bool (*run)(void*, std::string_view, int&), void* ctx);
 // zsh/zpty's `zpty`. `child` runs the command in the new process, and does not
-// come back.
-[[nodiscard]] int run_zpty(shell_state& state, char** argv,
+// come back; `fork` starts it.
+[[nodiscard]] int run_zpty(shell_state& state, char** argv, pid_t (*fork)(void*),
                            void (*child)(void*, std::string_view), void* ctx);
 builtin_result builtin_zselect(shell_state& state, char** argv);
 builtin_result builtin_zsystem(shell_state& state, char** argv);

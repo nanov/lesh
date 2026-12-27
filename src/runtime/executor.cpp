@@ -434,6 +434,9 @@ int search_and_run(Attempt& attempt, char** argv, std::string_view path_value,
 			// Only ENOENT means "keep looking"; anything else is the real answer.
 			if (errno != ENOENT)
 				last_errno = errno;
+			// No process for this one is no reason to run another's file.
+			if (errno == EAGAIN) [[unlikely]]
+				break;
 			if (colon == std::string_view::npos)
 				break;
 			at = colon + 1;
@@ -551,7 +554,7 @@ struct spawn_attempt {
 		return false;
 	}
 	bool fork_fresh(fresh_invocation& inv) const {
-		const pid_t child = ::fork();
+		const pid_t child = fork_shell();
 		if (child == -1)
 			return false;
 		if (child == 0) {
@@ -2199,9 +2202,9 @@ bool tree_walking_executor::start_writers(redirect_walk& walk,
 			ok = false;
 			break;
 		}
-		const pid_t pid = fork();
+		const pid_t pid = fork_child();
 		if (pid == -1) {
-			report("fork: %s", std::strerror(errno));
+			report_no_process(errno);
 			ok = false;
 			break;
 		}
@@ -2333,6 +2336,42 @@ void tree_walking_executor::finish_orphan_writers() noexcept {
 	_orphan_count = 0;
 }
 
+// Between two tries to start a process. What has ended and is still to be reaped
+// counts against the limit, so the shell's own go first. A Ctrl-C or a hang-up
+// ends it, with `error` EINTR; a trap waits, as it does for any command.
+[[gnu::cold]] bool tree_walking_executor::await_process(process_room& room, int& error) noexcept {
+	refresh_jobs();
+	if (!_disowned.empty())
+		reap_disowned();
+	const auto ended = [&] {
+		return hung_up() || interrupted_at_the_keyboard() || interrupt_key_held();
+	};
+	const bool again = !ended() && room.wait();
+	if (!ended())
+		return again;
+	error = EINTR;
+	return false;
+}
+
+[[gnu::cold]] pid_t tree_walking_executor::fork_once_there_is_room(
+	pid_t (*fork)() noexcept) noexcept {
+	int error = errno;
+	process_room room;
+	while (error == EAGAIN && await_process(room, error)) {
+		if (const pid_t pid = fork(); pid != -1)
+			return pid;
+		error = errno;
+	}
+	errno = error;
+	return -1;
+}
+
+// The one message for it. An interrupt says enough by itself.
+[[gnu::cold]] void tree_walking_executor::report_no_process(int error) {
+	if (error != EINTR)
+		report("fork: %s", std::strerror(error));
+}
+
 // A child about to exec, whose redirections started writers. The exec would
 // leave nobody to wait for them, and the shell would report the command's status
 // with its output still on the way: `/bin/echo hi >a >b; cat a` could print
@@ -2342,7 +2381,7 @@ void tree_walking_executor::finish_orphan_writers() noexcept {
 void tree_walking_executor::fork_command_from_writers() {
 	if (_orphan_count == 0) [[likely]]
 		return;
-	const pid_t command = fork();
+	const pid_t command = fork_child();
 	if (command <= 0) {
 		// The command itself, or no second process to be had: then the writers
 		// finish on their own, and only the wait for them is lost.
@@ -2570,9 +2609,9 @@ int tree_walking_executor::run_redirections_only(const tree& t, node_index n) {
 	}
 	const uint64_t substitutions_before = _substitutions;
 	std::fflush(nullptr);
-	const pid_t pid = fork();
+	const pid_t pid = fork_child();
 	if (pid == -1) {
-		report("fork: %s", std::strerror(errno));
+		report_no_process(errno);
 		close(result_pipe[0]);
 		close(result_pipe[1]);
 		return redirection_error_status();
@@ -2942,9 +2981,9 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 	}
 	flush_command_streams();
 	std::fflush(nullptr);
-	const pid_t pid = fork_for_keys();
+	const pid_t pid = fork_child_for_keys();
 	if (pid == -1) {
-		report("fork: %s", std::strerror(errno));
+		report_no_process(errno);
 		close_all();
 		_layer_fork_status = 1;
 		_layer_forked = _exit_requested = true;
@@ -5804,8 +5843,9 @@ byte_read read_select_line(shell_state& state, tl::string& line) {
 	if (self.children_count < 2)
 		return self.children_count == 0 ? 0 : run_node(t, t.child_of(self, 0));
 	const int status = run_node(t, t.child_of(self, 0));
-	// The always list of a body a lazy fork abandoned is its child's (#331).
-	if (_layer_forked) [[unlikely]]
+	// The always list of a body a lazy fork abandoned is its child's (#331), and
+	// a shell that ends there and then, its EXIT trap not run, runs none.
+	if (_layer_forked || _skips_exit_trap) [[unlikely]]
 		return status;
 	const bool exiting = _exit_requested;
 	const bool aborting = _aborting;
@@ -7727,9 +7767,9 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 	}
 
 	std::fflush(nullptr);
-	const pid_t pid = fork();
+	const pid_t pid = fork_child();
 	if (pid == -1) {
-		report("fork: %s", std::strerror(errno));
+		report_no_process(errno);
 		return 1;
 	}
 	if (pid == 0) {
@@ -7824,9 +7864,9 @@ int tree_walking_executor::run_in_foreground_child(const tree& t, node_index n, 
 	if (hands_over_terminal())
 		relay.begin(_state.signals(), _state.tty_fd());
 	const pid_t shell = ::getpid();  // take_terminal_in_child
-	const pid_t pid = fork_for_keys();
+	const pid_t pid = fork_child_for_keys();
 	if (pid == -1) {
-		report("fork: %s", std::strerror(errno));
+		report_no_process(errno);
 		return 1;
 	}
 	if (pid == 0) {
@@ -7900,9 +7940,9 @@ void tree_walking_executor::stop_reader() {
 		return;
 	keyboard_relay relay;
 	relay.begin(_state.signals(), _state.tty_fd());
-	const pid_t pid = fork_for_keys();
+	const pid_t pid = fork_child_for_keys();
 	if (pid == -1) {
-		report("fork: %s", std::strerror(errno));
+		report_no_process(errno);
 		return;
 	}
 	if (pid == 0) {
@@ -8211,9 +8251,9 @@ tree_walking_executor::spawn_command(tl::arena_array<char*>& argv, const spawn_c
 		return spawn_without_fork(argv, ctx, plan, *t, command);
 
 	const pid_t shell = ::getpid();  // take_terminal_in_child
-	const pid_t pid = fork_for_keys();
+	const pid_t pid = fork_child_for_keys();
 	if (pid == -1) {
-		report("fork: %s", std::strerror(errno));
+		report_no_process(errno);
 		return {};
 	}
 
@@ -8935,11 +8975,16 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	                    .set_group = (flags & POSIX_SPAWN_SETPGROUP) != 0,
 	                    .group = ctx.group,
 	                    .tty = tty};
-	int failure = 0;
-	{
+	const auto run = [&] {
 		const stop_ignored_for_spawn stops;
-		failure = search_and_run_as(start, argv.data(), plan.path, _state.own_path(),
-		                            plan.remembered, plan.argv0 != nullptr ? plan.argv0 : _argv0_override);
+		return search_and_run_as(start, argv.data(), plan.path, _state.own_path(),
+		                         plan.remembered, plan.argv0 != nullptr ? plan.argv0 : _argv0_override);
+	};
+	int failure = run();
+	if (failure == EAGAIN) [[unlikely]] {
+		process_room room;
+		while (failure == EAGAIN && await_process(room, failure))
+			failure = run();
 	}
 	::posix_spawnattr_destroy(&attr);
 
@@ -8949,8 +8994,8 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	// No process to spare is the fork lane's failed fork, not the command's:
 	// reported as `fork:` with no pid, which a caller answers 1 and a pipeline
 	// takes as a stage that could not start (#268).
-	if (failure == EAGAIN) [[unlikely]] {
-		report("fork: %s", std::strerror(failure));
+	if (failure == EAGAIN || failure == EINTR) [[unlikely]] {
+		report_no_process(failure);
 		result = {.pid = -1, .status = 1};
 	} else if (failure != 0) {
 		result = {.pid = 0, .status = report_exec_failure(argv[0], failure)};
@@ -11558,6 +11603,7 @@ inline int tree_walking_executor::run_eval_operands(char* const* argv) {
 	} else if (which == executor_builtin::zpty) {
 		status = run_zpty(
 			_state, argv.data(),
+			[](void* self) { return static_cast<tree_walking_executor*>(self)->fork_child(); },
 			[](void* self, std::string_view source) {
 				static_cast<tree_walking_executor*>(self)->run_pty_command(source);
 			},
@@ -13287,7 +13333,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 				break;
 			}
 			std::fflush(nullptr);
-			const pid_t writer = fork();
+			const pid_t writer = fork_child();
 			if (writer == 0) {
 				_state.enter_subshell();
 				(void)::close(ends[0]);
@@ -13304,7 +13350,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 			}
 			(void)::close(ends[1]);
 			if (writer == -1) {
-				report("fork: %s", std::strerror(errno));
+				report_no_process(errno);
 				(void)::close(ends[0]);
 				launch_failed = true;
 				break;
@@ -13636,7 +13682,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 		// issue #50.
 		std::fflush(nullptr);
 		const pid_t shell = ::getpid();  // take_terminal_in_child
-		const pid_t pid = fork_for_keys();
+		const pid_t pid = fork_child_for_keys();
 		if (pid == 0) {
 			// EVERY STAGE TAKES THE TERMINAL FOR THE JOB (#160, #158 decision 3,
 			// #458): a pipeline is ONE foreground job in one group, and it is that
@@ -13720,7 +13766,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			_exit(status);
 		}
 		if (pid == -1) {
-			report("fork: %s", std::strerror(errno));
+			report_no_process(errno);
 			launch_failed = true;
 			if (input_fd != STDIN_FILENO)
 				close(input_fd);
@@ -15324,9 +15370,9 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	}
 
 	std::fflush(nullptr);
-	const pid_t pid = fork_for_keys();
+	const pid_t pid = fork_child_for_keys();
 	if (pid == -1) {
-		report("fork: %s", std::strerror(errno));
+		report_no_process(errno);
 		close(pipe_fds[0]);
 		close(pipe_fds[1]);
 		return substitution_result::unavailable;
@@ -15542,9 +15588,9 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 	const int shell_end = kind == '=' ? -1 : kind == '>' ? ends[1] : ends[0];
 
 	std::fflush(nullptr);
-	const pid_t pid = fork_for_keys();
+	const pid_t pid = fork_child_for_keys();
 	if (pid == -1) {
-		report("fork: %s", std::strerror(errno));
+		report_no_process(errno);
 		::close(child_end);
 		if (shell_end >= 0)
 			::close(shell_end);

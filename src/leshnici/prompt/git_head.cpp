@@ -7,6 +7,7 @@
 #include "substrate/environ.h"
 #include "substrate/fork_guard.h"
 #include "substrate/high_fd.h"
+#include "substrate/process_room.h"
 
 #include <algorithm>
 #include <array>
@@ -622,7 +623,12 @@ bool run_command(const char* command, char* const argv[], const budget& deadline
 		POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK));
 
 	pid_t pid = -1;
-	const int rc = ::posix_spawn(&pid, command, &actions, &attr, argv, process_environ());
+	int rc = ::posix_spawn(&pid, command, &actions, &attr, argv, process_environ());
+	if (rc == EAGAIN) [[unlikely]] {
+		process_room room{deadline.remaining_ms()};
+		while (rc == EAGAIN && room.wait())
+			rc = ::posix_spawn(&pid, command, &actions, &attr, argv, process_environ());
+	}
 
 	::posix_spawn_file_actions_destroy(&actions);
 	::posix_spawnattr_destroy(&attr);

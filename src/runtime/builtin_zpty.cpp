@@ -151,7 +151,7 @@ int open_terminal(bool echo, int& slave) {
 }
 
 int start(shell_state& state, std::string_view name, char** words, const zpty_options& o,
-          void (*child)(void*, std::string_view), void* ctx) {
+          pid_t (*fork)(void*), void (*child)(void*, std::string_view), void* ctx) {
 	if (find(name) != nullptr) {
 		report_zsh(kWho, "pty command name already used: %.*s", static_cast<int>(name.size()),
 		           name.data());
@@ -173,7 +173,7 @@ int start(shell_state& state, std::string_view name, char** words, const zpty_op
 	// starts when the pipe `closed` says the shell's end is gone.
 	int closed[2] = {-1, -1};
 	std::fflush(nullptr);
-	const pid_t pid = ::pipe(closed) == 0 ? ::fork() : -1;
+	const pid_t pid = ::pipe(closed) == 0 ? fork(ctx) : -1;
 	if (pid < 0) {
 		report_zsh_reason(kWho, "can't create pty command", errno);
 		for (const int fd : {master, slave, closed[0], closed[1]})
@@ -380,7 +380,7 @@ void forget_ptys() noexcept {
 	g_ptys = nullptr;
 }
 
-int run_zpty(shell_state& state, char** argv, void (*child)(void*, std::string_view), void* ctx) {
+int run_zpty(shell_state& state, char** argv, pid_t (*fork)(void*), void (*child)(void*, std::string_view), void* ctx) {
 	zpty_options o;
 	char** args = argv + 1;
 	for (; *args != nullptr && (*args)[0] == '-' && (*args)[1] != '\0'; ++args) {
@@ -450,7 +450,7 @@ int run_zpty(shell_state& state, char** argv, void (*child)(void*, std::string_v
 			report_zsh(kWho, "missing command");
 			return 1;
 		}
-		return start(state, *args, args + 1, o, child, ctx);
+		return start(state, *args, args + 1, o, fork, child, ctx);
 	}
 	list(state, o.list);
 	return 0;
