@@ -124,3 +124,13 @@ for w in '(k)a[2,3]' '(k)@[1,2]' '(kv)a[0,0]' '(kv)a[2,3]' '(v)s[(i)y,3]'; do ev
 p() { print -r -- $#; print -rl -- "$@"; }
 n=0; p "${@[1,$#]}"; p "${@[1,$n]}"; p "$@[$n,1]"; p "x${@[1,$n]}"; p "${argv[@][1,$#]}"; p "$argv[1,$#]"
 set -- a; p "${@[2,$#]}"; p "${@[1,$#]}"; p "$n${@[2,$#]}"; a=(); p "${(@)a[1,$#a]}"; p "${a[@][1,$n]}"
+
+--- a group in a trim beside a character that is not ASCII
+p() { print -r -- $#; print -rl -- "$@"; }
+a=aéb; p "${a#(a|b)}" "${a#(a|é)}" "${a#(a|b)?}" "${a##*(é|c)}" "${a#(a)*}" "${a##(a|b)*}" "${a%(b|é)}" "${a%%(é|b)*}"
+a=/tmp/é/x; p "${a#(/tmp|/var)}" "${a#(/tmp|/var)/*/}"; a=ab; p "${a#(a|é)}" "${a#(é|x)}"; a=(aé bé cé); p "${a[@]#(a|b)}"
+typeset -A h; h=('(a|b)é' 1); p "${h[(k)bé]}" "${h[(k)cé]}"; s=xaéb; p "${s[(i)(a|b)]}" "${s[(r)(é|b)]}"
+setopt extendedglob; a=AéB; p "${a#(#i)(a|b)}" "${a%(#i)(a|b)}"; unsetopt casematch; p "${a#(a|b)}"
+
+--- a parameter named by a sign has no test
+for w in '$+@' '"$+*"' '${+@}' '${+#}' '"$+?"' '${+1}' '${+0}' '${(U)+@}'; do eval 'print -r -- '$w; print $?; done

@@ -527,8 +527,9 @@ bool match_characters(std::string_view pattern, std::string_view text, size_t en
 				star_p = p++;
 				star_t = t;
 				continue;
-			} else if (pc == '(' && end == text.size()) {
-				return match_groups(pattern, text, period_is_special);
+			} else if (pc == '(') {
+				// Cut here, a group being rare: it shows in bytes that are no character.
+				return match_groups(pattern, text.substr(0, end), period_is_special);
 			} else {
 				const character literal = read_character(pattern, p);
 				if (literal.value == tc.value) {
@@ -550,8 +551,8 @@ bool match_characters(std::string_view pattern, std::string_view text, size_t en
 
 	while (p < pattern.size() && pattern[p] == '*')
 		++p;
-	if (p < pattern.size() && pattern[p] == '(' && end == text.size()) [[unlikely]]
-		return match_groups(pattern, text, period_is_special);
+	if (p < pattern.size() && pattern[p] == '(') [[unlikely]]
+		return match_groups(pattern, text.substr(0, end), period_is_special);
 	return p == pattern.size();
 }
 
