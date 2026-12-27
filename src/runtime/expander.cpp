@@ -5958,8 +5958,21 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 		return c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|' ||
 		       c == '<' || c == '>' || c == '(' || c == ')';
 	};
+	// Where a command may start, `(` opens a subshell or arithmetic; elsewhere it
+	// opens a pattern, and that is one word: `a (b|c d)`, `a ((1))`.
 	bool command_start = true;
-	std::string_view last;
+	bool after_redirection = false;  // the target: a word, whatever comes after it
+	bool in_list = false;            // `x=(...)`, `for x (...)`
+	bool in_array = false;           // the first of the two
+	bool in_condition = false;       // `[[ ... ]]`
+	// What a reserved word expects: the name of a loop, then its list; a count.
+	enum class expected : uint8_t { none, header, name, list, count } next = expected::none;
+	const auto starts_commands = [](std::string_view word) {
+		constexpr std::string_view reserved[] = {
+			"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "end", "esac",
+			"time", "coproc", "nocorrect", "function", "repeat", "!", "{", "}", "[["};
+		return std::find(std::begin(reserved), std::end(reserved), word) != std::end(reserved);
+	};
 	size_t at = 0;
 	while (at < text.size()) {
 		const char c = text[at];
@@ -5969,8 +5982,9 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 		}
 		if (c == '\n') {
 			push(std::string_view{";"});
-			last = ";";
 			command_start = true;
+			after_redirection = in_list = in_array = false;
+			next = expected::none;
 			++at;
 			continue;
 		}
@@ -5983,8 +5997,9 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 			at = end;
 			continue;
 		}
-		if (c == '(' && at + 1 < text.size() && text[at + 1] == '(' &&
-		    (command_start || last == "for")) {
+		const bool in_command = command_start && !after_redirection && !in_list;
+		const bool loop_header = next == expected::header;
+		if (c == '(' && at + 1 < text.size() && text[at + 1] == '(' && (in_command || loop_header)) {
 			// Arithmetic: `((` closed by `))` at depth zero.
 			// One that does not close is arithmetic to the end of the text; one
 			// whose first `)` back to depth one is not `))` is a subshell.
@@ -5992,7 +6007,9 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 			size_t close = std::string_view::npos;
 			bool arithmetic = true;
 			for (size_t i = at; i < text.size(); ++i) {
-				if (text[i] == '(') {
+				if (text[i] == '\\') {
+					++i;
+				} else if (text[i] == '(') {
 					++depth;
 				} else if (text[i] == ')' && --depth == 1) {
 					if (i + 1 < text.size() && text[i + 1] == ')')
@@ -6002,7 +6019,7 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 					break;
 				}
 			}
-			if (arithmetic && last == "for" && close != std::string_view::npos) {
+			if (arithmetic && loop_header && close != std::string_view::npos) {
 				// `for ((a; b; c))`: the three parts, each with its `;`.
 				push(std::string_view{"(("});
 				size_t from = at + 2;
@@ -6017,16 +6034,16 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 					from = semi + 1;
 				}
 				push(std::string_view{"))"});
-				last = "))";
-				command_start = false;
+				command_start = true;
+				next = expected::none;
 				at = close;
 				continue;
 			}
 			if (arithmetic) {
 				const size_t end = close == std::string_view::npos ? text.size() : close;
 				push(text.substr(at, end - at));
-				last = text.substr(at, end - at);
-				command_start = false;
+				command_start = true;
+				next = expected::none;
 				at = end;
 				continue;
 			}
@@ -6037,9 +6054,16 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 		const size_t digit = c >= '0' && c <= '9' && (after.starts_with('<') || after.starts_with('>') ||
 		                                              after.starts_with("&>")) ? 1 : 0;
 		const std::string_view from = text.substr(at + digit);
-		const bool process_sub = from.starts_with("<(") || from.starts_with(">(");
+		if (from.starts_with("()")) {
+			push(text.substr(at, 2));
+			command_start = true;
+			at += 2;
+			continue;
+		}
+		const bool process_sub = from.starts_with("<(") || from.starts_with(">(") || from.starts_with("=(");
+		const bool pattern = c == '(' && !in_command;
 		spelling op;
-		if (!process_sub && past_range(at + digit) == 0)
+		if (!process_sub && !pattern && past_range(at + digit) == 0)
 			for (const spelling& o : operators)
 				if (from.starts_with(o.written)) {
 					op = o;
@@ -6048,8 +6072,19 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 		if (!op.written.empty()) {
 			push(op.shown == op.written ? text.substr(at, digit + op.written.size())
 			                            : spelled(text.substr(at, digit + op.written.size()), digit, op.shown));
-			last = op.shown;
-			command_start = op.written != ")" && op.written.find_first_of("<>") == std::string_view::npos;
+			if (op.written.find_first_of("<>") != std::string_view::npos) {
+				after_redirection = true;
+			} else {
+				after_redirection = false;
+				if (c == '(') {
+					in_list = next == expected::list;
+				} else {
+					// `(a) (b)`: the second is a pattern, but not after an assignment.
+					command_start = c != ')' || in_array;
+					in_list = in_array = false;
+				}
+				next = expected::none;
+			}
 			at += digit + op.written.size();
 			continue;
 		}
@@ -6058,6 +6093,7 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 		if (process_sub)
 			at = lex_construct_end(text, at + digit + 1);
 		bool array_open = false;
+		int depth = 0;
 		while (at < text.size()) {
 			const char k = text[at];
 			if (k == '\\' || k == '\'' || k == '"' || k == '`' ||
@@ -6066,17 +6102,28 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 				at = lex_construct_end(text, at);
 				continue;
 			}
-			if (k == '(' && at > start) {
+			if (k == '(') {
 				// `name=(`: an Array assignment opens; its elements are words.
-				const size_t name_n = parameter_name_length(text.substr(start));
+				size_t name_n = parameter_name_length(text.substr(start));
+				if (name_n != 0 && text[start + name_n] == '[')
+					name_n = lex_construct_end(text, start + name_n) - start;
 				const bool plus = at - start >= 2 && text[at - 2] == '+';
-				if (text[at - 1] == '=' && name_n != 0 && name_n + 1 + (plus ? 1 : 0) == at - start) {
+				if (depth == 0 && in_command && at > start && text[at - 1] == '=' && name_n != 0 &&
+				    name_n + 1 + (plus ? 1 : 0) == at - start) {
 					++at;
 					array_open = true;
 					break;
 				}
-				// Anything else: a glob group, inside the word.
-				at = lex_construct_end(text, at);
+				if (text.substr(at).starts_with("()"))
+					break;
+				++depth;
+				++at;
+				continue;
+			}
+			// Inside a pattern blanks and `|` belong to it.
+			if (depth > 0 && (is_blank(k) || k == '\n' || k == '|' || k == ')')) {
+				depth -= k == ')' ? 1 : 0;
+				++at;
 				continue;
 			}
 			if (const size_t past = k == '<' ? past_range(at) : 0; past != 0) {
@@ -6088,8 +6135,27 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 			++at;
 		}
 		push(text.substr(start, at - start));
-		last = text.substr(start, at - start);
-		command_start = array_open ? false : (command_start && last.find('=') != std::string_view::npos);
+		const std::string_view word = text.substr(start, at - start);
+		if (std::exchange(after_redirection, false) || in_list)
+			continue;
+		if (array_open) {
+			in_list = in_array = true;
+		} else if (in_condition && word == "]]") {
+			in_condition = false;
+			command_start = true;
+		} else if (next == expected::header || next == expected::name || next == expected::count) {
+			command_start = true;
+			next = next == expected::count ? expected::none : expected::list;
+		} else if (command_start) {
+			next = word == "for"                           ? expected::header
+			       : word == "foreach" || word == "select" ? expected::name
+			       : word == "repeat"                      ? expected::count
+			                                               : expected::none;
+			in_condition = in_condition || word == "[[";
+			command_start = starts_commands(word) || word.find('=') != std::string_view::npos;
+		} else {
+			next = expected::none;
+		}
 	}
 }
 
