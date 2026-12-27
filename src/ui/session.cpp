@@ -622,6 +622,10 @@ public:
 	// loop calls the moment the action returns, on this thread.
 	void note_cancel() noexcept { _cancelled = true; }
 	[[nodiscard]] bool line_given_up() const noexcept override { return _given_up != 0; }
+	[[nodiscard]] bool given_up_by_ctrl_c() const noexcept override {
+		return _given_up == 0 || _given_up == 128 + SIGINT;
+	}
+	void keep_line() noexcept override { _given_up = 0; }
 
 private:
 	void register_line_actions();
@@ -2105,8 +2109,7 @@ std::int32_t session::run_function(std::string_view name) {
 	// A user's own `zi` function - zoxide's init script defines one - wins, as
 	// it does at the prompt; the builtin is what runs otherwise.
 	if (name == kTraps) {
-		if (_given_up = _executor.traps_at_prompt(); _given_up != 0)
-			(void)_loop.editor_console().run_action("cancel_line", std::nullopt);
+		_given_up = _executor.traps_at_prompt();
 		status = 0;
 	} else if (name == kCompletion) {
 		_executor.begin_line();
@@ -2151,6 +2154,11 @@ std::int32_t session::run_function(std::string_view name) {
 			call.append(" ").append(arguments);
 		_executor.begin_line();
 		status = _executor.run_input(call);
+		// AN INTERRUPT IN A WIDGET GIVES THE LINE UP, and so does a TRAPxxx that
+		// returns non-zero. A hook of the line is left alone by all but SIGINT's.
+		if (const int by = _executor.interrupter();
+		    by != 0 && !_executor.exit_requested() && (!hook || std::abs(by) == SIGINT)) [[unlikely]]
+			_given_up = by > 0 ? 128 + by : 1;
 	}
 	// The rest is `execute`'s way out, for `execute`'s reasons: an `exit` in the
 	// function ends the session, a `cd` in it (zoxide's widget) moves the prompt,

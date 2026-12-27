@@ -123,7 +123,14 @@ builtin_result builtin_strftime(shell_state& state, char** argv) {
 			report_zsh(kWho, "%s: unable to convert to time", at[1]);
 			return {1};
 		}
-		put_time(at[0], tm, when.tv_nsec, text);
+		// A NUL in the format stays one; the C library would stop there.
+		std::string_view format = state.argument(at[0]);
+		for (size_t nul; (nul = format.find('\0')) != std::string_view::npos;
+		     format.remove_prefix(nul + 1)) {
+			put_time(tl::small_string{format.substr(0, nul)}.view(), tm, when.tv_nsec, text);
+			text.push_back('\0');
+		}
+		put_time(format, tm, when.tv_nsec, text);
 	}
 
 	if (const char* const name = given.value('s'); name != nullptr)

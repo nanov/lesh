@@ -117,8 +117,12 @@ public:
 		(void)status;
 	}
 
-	// The line that is being cancelled was given up by a trap, not by Ctrl-C.
+	// The function that just ran gave the line up: a Ctrl-C ended it, or a trap.
 	[[nodiscard]] virtual bool line_given_up() const noexcept { return false; }
+	// Whether the line that is being cancelled ends with `^C`: no trap ended it.
+	[[nodiscard]] virtual bool given_up_by_ctrl_c() const noexcept { return true; }
+	// Nothing comes of it: the function was not the line's.
+	virtual void keep_line() noexcept {}
 
 	// A CHILD CHANGED STATE WHILE THE LINE IS EDITED (#275): what to say of the
 	// shell's jobs, above the line, under `notify`. False when there is nothing.

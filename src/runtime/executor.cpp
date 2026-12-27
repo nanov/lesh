@@ -3503,10 +3503,19 @@ void tree_walking_executor::abandon_line(int status) {
 	_abandoned_with = status;
 }
 
+int tree_walking_executor::run_traps_of_the_line() {
+	run_pending_traps();
+	if (_flow == control_flow::interrupted && _interrupter < 0)
+		return _trap_interrupts;
+	// `trap '...; return N'`, whose N may be 0: the line goes all the same.
+	if (_flow == control_flow::return_from && _state.like_zsh())
+		return _trap_returned != 0 ? _trap_returned : 1;
+	return 0;
+}
+
 int tree_walking_executor::traps_at_prompt() {
 	const int status = _state.last_status();
-	run_pending_traps();
-	const int given_up = _flow == control_flow::interrupted ? _trap_interrupts : 0;
+	const int given_up = run_traps_of_the_line();
 	if (!_exit_requested) {
 		_flow = control_flow::normal;
 		_state.set_last_status(status);
@@ -3529,11 +3538,11 @@ void tree_walking_executor::interrupt_at_prompt() {
 	// ran and the interactive default sets 130 only where no trap exists. Both
 	// paths land on the same number, which is what #98 decision 3 asks for.
 	_state.set_last_status(128 + SIGINT);
-	run_pending_traps();
-	if (_flow == control_flow::interrupted)
+	const int given_up = run_traps_of_the_line();
+	if (_flow == control_flow::interrupted || given_up != 0)
 		_flow = control_flow::normal;
 	_abandoned_with.reset();
-	_state.set_last_status(128 + SIGINT);
+	_state.set_last_status(given_up != 0 ? given_up : 128 + SIGINT);
 	// A CANCELLED LINE IS A BOUNDARY TOO (#199): no command ran, but the shell is
 	// between commands and about to read again, which is the whole of what the
 	// host is told. LAST, not beside the `run_pending_traps` above, because the
@@ -4959,10 +4968,12 @@ void tree_walking_executor::run_pending_traps() {
 		_state.set_trap_entry_status(outer);
 		// zsh: a TRAPxxx that returns non-zero is an interrupt.
 		if (function && _trap_interrupts != 0 && !_exit_requested && _flow == control_flow::normal) {
-			if (_state.interactive())
+			if (_state.interactive()) {
 				abandon_line(saved);
-			else
+				_interrupter = -signo;
+			} else {
 				_exit_requested = true;
+			}
 		}
 		// An `exit` in the trap BODY decides the shell's status, and lesh threw that
 		// status away: `trap '(exit 2); exit 3' INT; kill -INT $$` exited 0, the
@@ -5001,6 +5012,7 @@ void tree_walking_executor::run_pending_traps() {
 	// reads one complete command at a time. So the unwind stops there and the next
 	// command runs, whether it comes from a terminal or from the script on stdin.
 	_flow = control_flow::interrupted;
+	_interrupter = interrupted_by;
 	// `$?` afterwards. zsh reports 130 and dash exits 130; bash reports 1 and is the
 	// odd one out. Nothing in the conformance suite asserts it - every case runs
 	// `echo ok` next - so the two shells that agree win.

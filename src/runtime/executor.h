@@ -182,7 +182,17 @@ public:
 	[[nodiscard]] bool exit_called() const noexcept { return _exit_called; }
 	// Whether a command ran since begin_line: an empty line and a line with a
 	// syntax error leave the warning standing.
-	void begin_line() noexcept { _ran_command = _exit_called = _listed_jobs = false; }
+	void begin_line() noexcept {
+		_ran_command = _exit_called = _listed_jobs = false;
+		// What a Ctrl-C ended in `precmd` or another hook is behind the shell.
+		if (_flow == control_flow::interrupted) [[unlikely]]
+			_flow = control_flow::normal;
+		_abandoned_with.reset();
+		_interrupter = 0;
+	}
+	// The signal that ended the line since begin_line: SIGINT without a trap, or
+	// minus the signal whose TRAPxxx said so. 0 for none.
+	[[nodiscard]] int interrupter() const noexcept { return _interrupter; }
 	[[nodiscard]] bool ran_command() const noexcept { return _ran_command; }
 	// `jobs` told of them, so the next `exit` need not: zsh's and bash's rule.
 	[[nodiscard]] bool listed_jobs() const noexcept { return _listed_jobs; }
@@ -311,7 +321,8 @@ public:
 	// return to.
 	void interrupt_at_prompt();
 	// The traps of the signals that came while a line is edited, `$?` left alone.
-	// Not 0 when one of them gave the line up: the N of a TRAPxxx's `return N`.
+	// Not 0 when one of them gave the line up: the N of its `return N`. A trap
+	// that is no function gives it up with `return 0` too, and that says 1.
 	[[nodiscard]] int traps_at_prompt();
 	// Tab's question to a completion function (#487), between two commands.
 	void complete_at_prompt(const completion_question& asked, completion_reply& into);
@@ -1245,6 +1256,7 @@ private:
 		const tl::fresh_room _room;  // for the body, after the word list
 	};
 	void run_pending_traps();
+	[[nodiscard]] int run_traps_of_the_line();
 	void abandon_line(int status);
 	// Runs the EXIT trap. True when the BODY itself called `exit`, in which case
 	// `status` is the status the shell must exit with - `trap 'exit 7' EXIT` wins
@@ -2347,6 +2359,7 @@ private:
 	// The N of the last TRAPxxx when it said `return N`: not 0 is an interrupt. A
 	// body whose last command fails is none.
 	int _trap_interrupts = 0;
+	int _interrupter = 0;  // see interrupter()
 	// What the last `$( )` parsed its body into, kept for the next one: 32 KB
 	// taken and given back each time was 6% of `$(:)`, and more whenever malloc
 	// had no other block of that size.

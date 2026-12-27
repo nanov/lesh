@@ -2565,7 +2565,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				if (_have_previous)
 					settle_line(false);
 				if (_options.manage_terminal || _fds.output >= 0)
-					write_all(_fds.output, _shell != nullptr && _shell->line_given_up() ? "\r\n" : "^C\r\n");
+					write_all(_fds.output, _shell != nullptr && !_shell->given_up_by_ctrl_c() ? "\r\n" : "^C\r\n");
 				apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
 				// A line `push-line` set aside comes back now (#374), as zsh
 				// pops its buffer stack at the next prompt.
@@ -4432,6 +4432,13 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	resume_after_execution();
 	if (ending) {
 		_exiting = true;
+		return;
+	}
+	// A Ctrl-C or a trap ended it, and the line with it; what was typed behind
+	// the key is the next line's.
+	if (_shell->line_given_up()) [[unlikely]] {
+		give_line_up();
+		take_walk_tail(_events);
 		return;
 	}
 	if (!_function_effects.empty()) {
