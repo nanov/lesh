@@ -33,8 +33,12 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <util.h>
 #include <vector>
+#if defined(__APPLE__)
+#include <util.h>
+#else
+#include <pty.h>
+#endif
 
 using lesh::terminal_host;
 using lesh::leshper::input_decoder;

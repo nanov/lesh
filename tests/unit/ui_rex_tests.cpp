@@ -602,8 +602,10 @@ struct fake_rex final : transport {
 			return -1;
 		::fcntl(pair[0], F_SETFL, O_NONBLOCK);
 		::fcntl(pair[1], F_SETFL, O_NONBLOCK);
+#if defined(SO_NOSIGPIPE)
 		const int on = 1;
 		(void)::setsockopt(pair[1], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
 		conns.push_back(conn{pair[1], false, false, false, {}, {}});
 		++connects;
 		return pair[0];
@@ -622,7 +624,11 @@ struct fake_rex final : transport {
 
 	static void flush(conn& c) {
 		while (c.fd >= 0 && !c.out.empty()) {
+#if defined(SO_NOSIGPIPE)
 			const ssize_t n = ::write(c.fd, c.out.data(), c.out.size());
+#else
+			const ssize_t n = ::send(c.fd, c.out.data(), c.out.size(), MSG_NOSIGNAL);
+#endif
 			if (n <= 0)
 				return;
 			c.out.erase(0, static_cast<std::size_t>(n));
