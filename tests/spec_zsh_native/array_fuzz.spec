@@ -87,3 +87,6 @@ e=; a=(); p "${(s::)e}"; p "${(z)e}"; p "${(@s::)e}"; p "${(@z)e}"; p "${(@f)a}"
 --- a slice behind flags takes elements inside quotes too
 a=(abc de fg); print -r -- "${(U)a:1}"; print -r -- "${(j:-:)a:1}"; print -r -- "${(q)a:0:2}"; print -r -- "${(U)a[1,2]:1}"
 print -r -- "${(U)a[*]: -1}"; print -rl -- "${(@U)a:1}" "${(U)${a}:1}" "${(s:e:)a:1}"; s=abc; print -r -- "${(U)s:1}"
+
+--- an unset scalar has no character to leave out
+eval 'print ${u::-1}'; print $?; eval 'print "${u:0:-1}"'; print $?; set --; eval 'print ${1::-1}'; print $?; print -r -- "<${u:1}${u:0:1}${u: -1}>"; f() { print ${u::-1}; }; f; print not reached

@@ -7611,6 +7611,7 @@ bool expander::expand_transformed(std::string_view pbody, expand_context ctx,
 					words.push(w);
 			} else if (pairs.size() != 0) {
 				// `0 "a" 1 "b c"`, and a hash's ends in a space.
+				output_sink sink{&text};
 				for (size_t i = 0; i < pairs.size(); i += 2) {
 					if (i != 0 && !hash)
 						sink.put(' ');
@@ -7618,7 +7619,7 @@ bool expander::expand_transformed(std::string_view pbody, expand_context ctx,
 					sink.put(' ');
 					put_bash_quoted(sink, pairs[i + 1]);
 					if (hash)
-						text.push_back(' ');
+						sink.put(' ');
 				}
 				words.push(pin(text.view()));
 			}
@@ -8811,8 +8812,13 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							break;
 						}
 						if (!found) {
+							// zsh slices the empty text, which `${x::-1}` cannot.
+							std::string_view none;
 							if (report_unset(p.name))
 								status = expansion_status::parameter_unset;
+							else if (_options.on(zsh_opt::opt::zshdiagnostics) &&
+							         !slice_characters({}, bounds, none))
+								status = expansion_status::expansion_error;
 							break;
 						}
 						std::string_view slice;
