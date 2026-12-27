@@ -10975,6 +10975,10 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	                    ::getpid() == _state.process_id_value();
 	if (leaves)
 		_state.step_shell_level(-1);
+	// The command is there for good, so it gets the line editing back if it can (#500).
+	if (const int tty = _state.tty_fd(); leaves && _state.line_editing_withheld() && tty >= 0 &&
+	                                     !_state.keeps_line_editing_off(tty))
+		(void)::tcsetattr(tty, TCSADRAIN, _state.shell_modes());
 	char* const argv0 = renamed_argv0(argv[0], opts);
 	const int failure = search_and_exec(argv.data(),
 	                                   opts.clear_environment ? empty_environment

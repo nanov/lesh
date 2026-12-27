@@ -86,11 +86,7 @@
 
 namespace {
 
-// `$LESH_TYPEAHEAD` for the next shell a test starts (#264), or null for unset.
-// Set through `typeahead_scope`, never directly.
-const char* g_typeahead = nullptr;
-
-// And `$LESH_SPAWN`, through `spawn_scope` (#417).
+// `$LESH_SPAWN` for the next shell a test starts, through `spawn_scope` (#417).
 const char* g_spawn = nullptr;
 
 struct spawn_scope {
@@ -98,13 +94,6 @@ struct spawn_scope {
 	~spawn_scope() { g_spawn = nullptr; }
 	spawn_scope(const spawn_scope&) = delete;
 	spawn_scope& operator=(const spawn_scope&) = delete;
-};
-
-struct typeahead_scope {
-	explicit typeahead_scope(const char* value) noexcept { g_typeahead = value; }
-	~typeahead_scope() { g_typeahead = nullptr; }
-	typeahead_scope(const typeahead_scope&) = delete;
-	typeahead_scope& operator=(const typeahead_scope&) = delete;
 };
 
 // THE TERMINAL'S IDENTITY for the next shell a test starts (#409): pairs of
@@ -358,12 +347,6 @@ public:
 				::setenv("LESH_EXECUTION", execution, 1);
 			else
 				::unsetenv("LESH_EXECUTION");
-			// And how type-ahead is read (#264), by the same rule: only a test
-			// that asks for the per-byte reads gets them.
-			if (g_typeahead != nullptr)
-				::setenv("LESH_TYPEAHEAD", g_typeahead, 1);
-			else
-				::unsetenv("LESH_TYPEAHEAD");
 			if (g_spawn != nullptr)
 				::setenv("LESH_SPAWN", g_spawn, 1);
 			else
@@ -451,12 +434,15 @@ public:
 	// kilobyte; past that this master, which does not block, takes a part or
 	// answers EAGAIN, and a shell slow to read would get a line with a hole in it.
 	// What the shell paints is read meanwhile, or it could wait for us in turn.
-	void type(std::string_view bytes) {
-		const auto deadline = awake_clock::now() + std::chrono::seconds{30};
+	// `pause` is how long a full queue is left alone.
+	void type(std::string_view bytes, std::chrono::milliseconds pause = std::chrono::milliseconds{5}) {
+		// Since it last took one: two hundred lines run while they are typed.
+		auto deadline = awake_clock::now() + std::chrono::seconds{30};
 		while (!bytes.empty()) {
 			const ssize_t wrote = ::write(_master, bytes.data(), bytes.size());
 			if (wrote > 0) {
 				bytes.remove_prefix(static_cast<std::size_t>(wrote));
+				deadline = awake_clock::now() + std::chrono::seconds{30};
 				continue;
 			}
 			if (wrote < 0 && errno == EINTR)
@@ -468,7 +454,7 @@ public:
 				ADD_FAILURE() << "the terminal had no room for the last " << bytes.size() << " bytes typed";
 				return;
 			}
-			drain_for(std::chrono::milliseconds{5});
+			drain_for(pause);
 		}
 	}
 
@@ -704,6 +690,27 @@ public:
 		return ::tcgetattr(_master, &out) == 0;
 	}
 
+	// A wait of ten seconds that got nothing under load says too little by the
+	// screen alone: what the terminal's processes were doing, once.
+	void tell_what_runs() {
+		if (std::exchange(_told_what_runs, true))
+			return;
+		double load[3] = {};
+		(void)::getloadavg(load, 3);
+		std::cerr << "a wait on the pty ran out; load " << load[0] << ' ' << load[1] << ' ' << load[2] << '\n';
+		const char* const terminal = ::ptsname(_master);
+		if (terminal == nullptr)
+			return;
+		const std::string ask = "/bin/ps -o pid,ppid,pgid,tpgid,stat,time,etime,command -t " +
+		                        std::string{terminal}.substr(std::string_view{"/dev/"}.size());
+		if (std::FILE* const from = ::popen(ask.c_str(), "r"); from != nullptr) {
+			char line[512];
+			while (std::fgets(line, sizeof line, from) != nullptr)
+				std::cerr << line;
+			(void)::pclose(from);
+		}
+	}
+
 private:
 	// The one read loop: until `done`, the end of the budget or of the test's
 	// time, or the slave side is gone. Answers `done`.
@@ -724,33 +731,12 @@ private:
 					tell_how_it_ended(n == 0 ? 0 : errno);
 				break;
 			}
-			std::this_thread::sleep_for(std::chrono::milliseconds{5});
+			std::this_thread::sleep_for(std::min(budget, std::chrono::milliseconds{5}));
 		}
 		const bool answered = done();
 		if (!answered && budget >= std::chrono::seconds{10} && awake_clock::now() >= deadline)
 			tell_what_runs();
 		return answered;
-	}
-
-	// A wait of ten seconds that got nothing under load says too little by the
-	// screen alone: what the terminal's processes were doing, once.
-	void tell_what_runs() {
-		if (std::exchange(_told_what_runs, true))
-			return;
-		double load[3] = {};
-		(void)::getloadavg(load, 3);
-		std::cerr << "a wait on the pty ran out; load " << load[0] << ' ' << load[1] << ' ' << load[2] << '\n';
-		const char* const terminal = ::ptsname(_master);
-		if (terminal == nullptr)
-			return;
-		const std::string ask = "/bin/ps -o pid,ppid,pgid,tpgid,stat,time,etime,command -t " +
-		                        std::string{terminal}.substr(std::string_view{"/dev/"}.size());
-		if (std::FILE* const from = ::popen(ask.c_str(), "r"); from != nullptr) {
-			char line[512];
-			while (std::fgets(line, sizeof line, from) != nullptr)
-				std::cerr << line;
-			(void)::pclose(from);
-		}
 	}
 
 	// A shell that is gone without a byte: the failure that follows says only
@@ -1542,8 +1528,7 @@ open(my $taken, ">", "$ENV{HOME}/taken"); print $taken "x\n"; close($taken);
 if ($stay) { open(my $end, "<", "$ENV{HOME}/end"); <$end>; }
 )";
 
-void steal_and_answer(const char* typeahead, bool cooked, bool stay, bool hang_up = false) {
-	const typeahead_scope reads{typeahead};
+void steal_and_answer(bool cooked, bool stay, bool hang_up = false) {
 	const scratch_home home{kRc};
 	std::ofstream{home.path() + "/thief.pl"} << kThief;
 	for (const char* fifo : {"/go", "/taken", "/end"})
@@ -1599,13 +1584,11 @@ void steal_and_answer(const char* typeahead, bool cooked, bool stay, bool hang_u
 
 TEST(UiPty, ATerminalTakenAtThePromptIsTakenBack) {
 	// #454: the next read is EIO, which was read as a hangup and ended the shell.
-	for (const char* typeahead : {static_cast<const char*>(nullptr), "bytes"})
-		for (const bool cooked : {false, true})
-			for (const bool stay : {false, true}) {
-				SCOPED_TRACE((typeahead != nullptr ? "per byte" : "bulk")
-				             + std::string{cooked ? ", cooked" : ""} + (stay ? ", alive" : ""));
-				steal_and_answer(typeahead, cooked, stay);
-			}
+	for (const bool cooked : {false, true})
+		for (const bool stay : {false, true}) {
+			SCOPED_TRACE(std::string{cooked ? "cooked" : "raw"} + (stay ? ", alive" : ""));
+			steal_and_answer(cooked, stay);
+		}
 }
 
 TEST(UiPty, ALineWithASyntaxErrorReportsItAndRunsNothing) {
@@ -1658,18 +1641,15 @@ TEST(UiPty, ACtrlCRightBehindTheCommandsStartEndsIt) {
 TEST(UiPty, AHangupEndsAShellThatIgnoresTheSignal) {
 	// #454's other side: a terminal that is gone is not a stolen one. With
 	// SIGHUP ignored only the failing read can say so.
-	for (const char* typeahead : {static_cast<const char*>(nullptr), "bytes"}) {
-		const typeahead_scope reads{typeahead};
-		const scratch_home home{kRc};
-		shell_on_a_pty shell{home};
-		ASSERT_TRUE(shell.alive());
-		ASSERT_TRUE(shell.wait_for(kPrompt));
-		shell.type("trap '' HUP\r");
-		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
-		shell.hang_up();
-		EXPECT_TRUE(shell.reap().has_value());
-		steal_and_answer(typeahead, false, true, /*hang_up=*/true);
-	}
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("trap '' HUP\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	shell.hang_up();
+	EXPECT_TRUE(shell.reap().has_value());
+	steal_and_answer(false, true, /*hang_up=*/true);
 }
 
 TEST(UiPty, AShellPutInTheBackgroundLeavesTheTerminalToItsParent) {
@@ -3722,6 +3702,18 @@ protected:
 		shell->type(line + "\r");
 		return prompt();
 	}
+	// `done` holds, looked at while the terminal is drained.
+	template <typename Done>
+	[[nodiscard]] bool until(Done done) {
+		for (int rounds = 0; !done(); ++rounds) {
+			if (rounds == 1000) {
+				shell->tell_what_runs();
+				return false;
+			}
+			shell->drain_for(std::chrono::milliseconds{10});
+		}
+		return true;
+	}
 	[[nodiscard]] bool prompt() {
 		// A notice draws the prompt once more, so what is counted is a mark.
 		++prompts;
@@ -4364,32 +4356,24 @@ TEST_P(UiPtyJobs, MonitorIsOnAtAPromptAndTurnsOffWhereItMay) {
 // SIGNAL KEYS TYPED AHEAD (#483)
 // ===========================================================================
 //
-// Read back per byte or pushed back, on the fiber or inline: what a key does
-// is decided by what was typed before it, and never by when the shell got to it.
+// On the fiber or inline: what a key does is decided by what was typed before it, and never by when the shell got to it.
 
 class UiPtyTypedAhead : public UiPtyJobs {
 protected:
 	// Whether a Ctrl-Z behind an Enter reaches the command when the shell left it
 	// unread. Darwin reads raw input again, signals and all, once the terminal is
 	// cooked; on Linux it stays a byte of input, as under zsh.
+	// With an answer still owed the first Enter reads on for it, one line far.
+	[[nodiscard]] bool answered() {
+		shell->type("\x1b[?62;22c");
+		return run("true") && shell->wait_until_editing();
+	}
 	[[nodiscard]] static bool an_unread_stop_is_one() {
 #if defined(__APPLE__)
 		return true;
 #else
-		return g_typeahead == nullptr && lesh::ui::input_push_back_permitted();
+		return false;
 #endif
-	}
-	// Every case with both ways to read. `body` starts at a fresh prompt.
-	template <typename Body>
-	void both_ways(Body body) {
-		for (const char* how : {static_cast<const char*>(nullptr), "bytes"}) {
-			SCOPED_TRACE(how == nullptr ? "pushed back" : "per byte");
-			const typeahead_scope reads{how};
-			start();
-			if (!HasFatalFailure())
-				body();
-			shell.reset();
-		}
 	}
 };
 
@@ -4397,84 +4381,263 @@ INSTANTIATE_TEST_SUITE_P(Execution, UiPtyTypedAhead, ::testing::Values(nullptr, 
                          [](const auto& mode) { return mode.param == nullptr ? "Fiber" : "Inline"; });
 
 TEST_P(UiPtyTypedAhead, ControlZStopsTheCommandItsEnterStarted) {
-	both_ways([this] {
-		ASSERT_TRUE(shell->type_while_held({"/bin/sleep 1000\r", "\x1a", "echo then-$((3 * 3))\r"}));
-		ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000")) << seen();
-		EXPECT_TRUE(shell->wait_for("then-9")) << seen();
-		// It can be ended before it has gone on, and it can go on.
-		ASSERT_TRUE(run("kill %1; wait %1; echo st-$?")) << seen();
-		EXPECT_TRUE(shell->wait_for("st-143")) << seen();
-		// The first line's was read, with what the terminal had to answer.
-		if (!an_unread_stop_is_one())
-			return;
-		ASSERT_TRUE(shell->type_while_held({"/bin/sh -c 'echo up-$((1 + 1))' | cat\r", "\x1a"}));
-		ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sh -c") && prompt()) << seen();
-		EXPECT_EQ(shell->count_of("up-2"), 0u) << seen();
-		shell->type("fg\r");
-		EXPECT_TRUE(shell->wait_until_up() && prompt()) << seen();
-	});
+	ASSERT_TRUE(shell->type_while_held({"/bin/sleep 1000\r", "\x1a", "echo then-$((3 * 3))\r"}));
+	ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000")) << seen();
+	EXPECT_TRUE(shell->wait_for("then-9")) << seen();
+	// It can be ended before it has gone on, and it can go on.
+	ASSERT_TRUE(run("kill %1; wait %1; echo st-$?")) << seen();
+	EXPECT_TRUE(shell->wait_for("st-143")) << seen();
+	// The first line's was read, with what the terminal had to answer.
+	if (!an_unread_stop_is_one())
+		return;
+	ASSERT_TRUE(shell->type_while_held({"/bin/sh -c 'echo up-$((1 + 1))' | cat\r", "\x1a"}));
+	ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sh -c") && prompt()) << seen();
+	EXPECT_EQ(shell->count_of("up-2"), 0u) << seen();
+	shell->type("fg\r");
+	EXPECT_TRUE(shell->wait_until_up() && prompt()) << seen();
 }
 
 TEST_P(UiPtyTypedAhead, ControlZWithNoJobToStopLosesNothing) {
-	both_ways([this] {
-		// A builtin's line, and the job of the line after it is not its own.
-		ASSERT_TRUE(shell->type_while_held({"echo ran-$((1 + 1))\r", "\x1a",
-		                                    "/bin/sh -c 'echo later-$((3 * 3))'\r"}));
-		EXPECT_TRUE(shell->wait_for("ran-2") && shell->wait_for("later-9") && prompt()) << seen();
-		// In the middle of a line, with Ctrl-\\ and Ctrl-Y, which are keys too.
-		ASSERT_TRUE(shell->type_while_held({"echo ab", "\x1a", "c", "\x1c", "d-$((1 + 1))\r"}));
-		EXPECT_TRUE(shell->wait_for("abcd-2") && prompt()) << seen();
-		EXPECT_EQ(shell->count_of("suspended"), 0u) << seen();
-	});
+	// A builtin's line, and the job of the line after it is not its own.
+	ASSERT_TRUE(shell->type_while_held({"echo ran-$((1 + 1))\r", "\x1a",
+	                                    "/bin/sh -c 'echo later-$((3 * 3))'\r"}));
+	EXPECT_TRUE(shell->wait_for("ran-2") && shell->wait_for("later-9") && prompt()) << seen();
+	// In the middle of a line, with Ctrl-\\ and Ctrl-Y, which are keys too.
+	ASSERT_TRUE(shell->type_while_held({"echo ab", "\x1a", "c", "\x1c", "d-$((1 + 1))\r"}));
+	EXPECT_TRUE(shell->wait_for("abcd-2") && prompt()) << seen();
+	EXPECT_EQ(shell->count_of("suspended"), 0u) << seen();
 }
 
-TEST_P(UiPtyTypedAhead, WhatIsTypedBeforeAControlZComesToThePrompt) {
-	// The job stops before it reads, so the keys are nobody's yet. (Per byte the
-	// driver throws them away with the Ctrl-Z, as it does under any command.)
-	if (!lesh::ui::input_push_back_permitted())
-		GTEST_SKIP() << "TIOCSTI is refused here";
+TEST_P(UiPtyTypedAhead, AControlZDropsWhatWasTypedBeforeItAndNothingBehindIt) {
+	// The terminal's driver throws the line away with the key, as under any
+	// command and in zsh. What is typed behind the key is the next prompt's.
+	if (!an_unread_stop_is_one())
+		GTEST_SKIP() << "a Ctrl-Z typed ahead stays a byte here";
+	ASSERT_TRUE(answered()) << seen();
 	ASSERT_TRUE(shell->type_while_held({"/bin/sleep 1000\r", "echo one-$((1 + 1))\r", "\x1a",
-	                                    "/bin/sleep 999\r", "\x1a", "jobs | sed s/^/row/\r"}));
-	ASSERT_TRUE(shell->wait_for("row[2]  + suspended  /bin/sleep 999")) << seen();
-	EXPECT_EQ(shell->count_of("row[1]  - suspended  /bin/sleep 1000"), 1u) << seen();
-	EXPECT_EQ(shell->count_of("one-2"), 1u) << seen();
+	                                    "jobs | sed s/^/row/\r"}));
+	ASSERT_TRUE(shell->wait_for("row[1]  + suspended  /bin/sleep 1000") && prompt()) << seen();
+	EXPECT_EQ(shell->count_of("one-2"), 0u) << seen();
 }
 
 TEST_P(UiPtyTypedAhead, ControlCCancelsWhatCameBeforeItAndNothingBehindIt) {
-	both_ways([this] {
-		ASSERT_TRUE(shell->type_while_held({"echo no-$((1 + 1))", "\x03", "echo yes-$((1 + 1))-$?\r"}));
-		EXPECT_TRUE(shell->wait_for("yes-2-130") && prompt()) << seen();
-		// Behind an Enter nobody has read: the driver threw both away, and a
-		// command that was cancelled does not run.
-		ASSERT_TRUE(shell->type_while_held({"echo no-$((1 + 1))\r", "\x03"}));
-		ASSERT_TRUE(run("echo st-$?")) << seen();
-		EXPECT_TRUE(shell->wait_for("st-130")) << seen();
-		EXPECT_EQ(shell->count_of("no-2"), 0u) << seen();
-		// Behind one that was read, it is the command's.
-		shell->type("trap 'echo TRAPPED' INT; /bin/sh -c 'echo up-$((1 + 1)); exec sleep 1000'\r");
-		ASSERT_TRUE(shell->wait_until_up()) << seen();
-		shell->type("\x03");
-		ASSERT_TRUE(run("echo after-$?")) << seen();
-		EXPECT_TRUE(shell->wait_for("after-130")) << seen();
-	});
+	ASSERT_TRUE(shell->type_while_held({"echo no-$((1 + 1))", "\x03", "echo yes-$((1 + 1))-$?\r"}));
+	EXPECT_TRUE(shell->wait_for("yes-2-130") && prompt()) << seen();
+	// Behind an Enter nobody has read: the driver threw both away, and a
+	// command that was cancelled does not run.
+	ASSERT_TRUE(shell->type_while_held({"echo no-$((1 + 1))\r", "\x03"}));
+	ASSERT_TRUE(run("echo st-$?")) << seen();
+	EXPECT_TRUE(shell->wait_for("st-130")) << seen();
+	EXPECT_EQ(shell->count_of("no-2"), 0u) << seen();
+	// Behind one that was read, it is the command's.
+	shell->type("trap 'echo TRAPPED' INT; /bin/sh -c 'echo up-$((1 + 1)); exec sleep 1000'\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("echo after-$?")) << seen();
+	EXPECT_TRUE(shell->wait_for("after-130")) << seen();
 }
 
-TEST_P(UiPtyTypedAhead, UnderTheKittyProtocolTheKeysSayTheirOrder) {
-	if (!lesh::ui::input_push_back_permitted())
-		GTEST_SKIP() << "TIOCSTI is refused here; the per-byte reads cannot re-encode";
+TEST_P(UiPtyTypedAhead, UnderTheKittyProtocolTheKeysOfAnEarlierPromptStayKeys) {
 	shell->type("\x1b[?0u\x1b[?62;22c");  // kitty's answers
 	ASSERT_TRUE(run("true") && shell->wait_until_editing()) << seen();
-	ASSERT_TRUE(shell->type_while_held({"/bin/sleep 1000\r", "\x1b[122;5u", "echo then-$((3 * 3))\r"}));
-	ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000") && shell->wait_for("then-9")) << seen();
-	ASSERT_TRUE(run("kill %1; wait")) << seen();
 	ASSERT_TRUE(shell->type_while_held({"echo no-$((1 + 1))", "\x1b[99;5u", "bad", "\x1b[99;5u",
 	                                    "echo yes-$((1 + 1))\r"}));
 	EXPECT_TRUE(shell->wait_for("yes-2") && prompt()) << seen();
 	EXPECT_EQ(shell->count_of("no-2"), 0u) << seen();
-	// The Enter is known to be before it, so its command runs and is interrupted.
-	ASSERT_TRUE(shell->type_while_held({"/bin/sleep 1000\r", "\x1b[99;5u", "echo st-$?\r"}));
-	EXPECT_TRUE(shell->wait_for("st-130")) << seen();
+	// Behind an Enter, before the terminal has heard to stop encoding: no signal
+	// for the command, and a key again at the next prompt (#500).
+	ASSERT_TRUE(shell->type_while_held({"/bin/sleep 0.2; echo ran-$((1 + 1))\r", "echo no-$((1 + 1))",
+	                                    "\x1b[99;5u", "echo next-$((1 + 1))\r"}));
+	EXPECT_TRUE(shell->wait_for("ran-2") && shell->wait_for("next-2") && prompt()) << seen();
+	EXPECT_EQ(shell->count_of("no-2"), 0u) << seen();
 }
+
+TEST_P(UiPtyTypedAhead, UnderTheKittyProtocolASignalKeyWorksOnceTheTerminalHasTheSwitchOff) {
+	// Sent when the Enter is read, so also while the shell is still in its hooks.
+	shell->type("\x1b[?0u\x1b[?62;22c");
+	ASSERT_TRUE(run("preexec() { [[ $1 == */sleep* ]] && /bin/sleep 0.3; }") && shell->wait_until_editing())
+		<< seen();
+	const auto start_one = [&] {
+		const std::size_t off = shell->count_of("\x1b[<u");
+		shell->type("/bin/sleep 1000\r");
+		return shell->wait_for("\x1b[<u", off + 1);
+	};
+	ASSERT_TRUE(start_one()) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("echo st-$?") && shell->wait_for("st-130")) << seen();
+	ASSERT_TRUE(shell->wait_until_editing() && start_one()) << seen();
+	std::this_thread::sleep_for(std::chrono::milliseconds{600});
+	shell->type("\x1a");
+	EXPECT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000") && prompt()) << seen();
+}
+
+// ===========================================================================
+// LINES SENT WITHOUT PASTE MARKS (#500)
+// ===========================================================================
+//
+// Every line runs, once, in order and as it was typed: checked in the file the
+// lines write, not on the screen. The writer never waits longer than it must,
+// which is what spoiled the kernel's queue.
+
+namespace {
+
+[[nodiscard]] std::string file_text(const std::string& path) {
+	std::ifstream in{path, std::ios::binary};
+	return {std::istreambuf_iterator<char>{in}, {}};
+}
+
+[[nodiscard]] std::string numbered(int number, const char* format) {
+	char text[96];
+	std::snprintf(text, sizeof text, format, number);
+	return text;
+}
+
+} // namespace
+
+class UiPtyUnmarkedPaste : public UiPtyTypedAhead {
+protected:
+	void every_line_runs(const char* kind, const char* line, const char* wrote) {
+		for (const int lines : {25, 200}) {
+			SCOPED_TRACE(std::to_string(lines) + " lines");
+			std::string typed, wanted;
+			for (int i = 0; i < lines; ++i) {
+				typed += numbered(i, line);
+				wanted += numbered(i, wrote);
+			}
+			const std::string out = home.path() + "/out";
+			::unlink(out.c_str());
+			ASSERT_TRUE(shell->wait_until_editing());
+			shell->type(typed, std::chrono::milliseconds{1});
+			const std::string done = std::string{kind} + std::to_string(lines);
+			shell->type("echo " + done + "-$((1 + 1))\r");
+			ASSERT_TRUE(shell->wait_for(done + "-2", 1, std::chrono::seconds{60}) && prompt()) << seen();
+			EXPECT_EQ(file_text(out), wanted);
+		}
+	}
+};
+
+INSTANTIATE_TEST_SUITE_P(Execution, UiPtyUnmarkedPaste, ::testing::Values(nullptr, "inline"),
+                         [](const auto& mode) { return mode.param == nullptr ? "Fiber" : "Inline"; });
+
+TEST_P(UiPtyUnmarkedPaste, EveryBuiltinLineRunsAsTyped) {
+	every_line_runs("builtin", "echo row-%04d >>~/out\r", "row-%04d\n");
+}
+
+TEST_P(UiPtyUnmarkedPaste, EveryExternalLineRunsAsTyped) {
+	every_line_runs("external", "/bin/echo row-%04d >>~/out\r", "row-%04d\n");
+}
+
+TEST_P(UiPtyUnmarkedPaste, EveryReadTakesTheLineBehindIt) {
+	ASSERT_TRUE(answered()) << seen();
+	every_line_runs("read", "read x; echo \"got $x\" >>~/out\rtext %04d\r", "got text %04d\n");
+}
+
+TEST_P(UiPtyTypedAhead, WhatIsTypedBeforeTheFirstPromptAndDuringACommandRuns) {
+	// Below what a cooked terminal takes: past 1,024 bytes the kernel drops.
+	std::string typed, wanted;
+	for (int i = 0; i < 30; ++i) {
+		typed += numbered(i, "echo row-%04d >>~/out\r");
+		wanted += numbered(i, "row-%04d\n");
+	}
+	shell.emplace(home, "xterm-256color", GetParam());
+	shell->type(typed + "echo first-$((1 + 1))\r");
+	ASSERT_TRUE(shell->wait_for("first-2") && shell->wait_until_editing()) << seen();
+	EXPECT_EQ(file_text(home.path() + "/out"), wanted);
+	shell->type(std::string{kSayUp} + "/bin/sleep 0.3\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type(typed + "echo later-$((1 + 1))\r");
+	ASSERT_TRUE(shell->wait_for("later-2")) << seen();
+	EXPECT_EQ(file_text(home.path() + "/out"), wanted + wanted);
+}
+
+TEST_P(UiPtyTypedAhead, ACommandReadsWhatWasTypedForIt) {
+	// Below a ring of bytes the terminal is as always: Ctrl-D ends the input.
+	std::string text;
+	for (int i = 0; i < 40; ++i)
+		text += numbered(i, "line %04d\n");
+	ASSERT_TRUE(answered()) << seen();
+	ASSERT_TRUE(shell->type_while_held({"/bin/cat >~/out\r", text}));
+	ASSERT_TRUE(until([&] { return shell->foreground() != shell->child(); })) << seen();
+	shell->type("\x04");
+	ASSERT_TRUE(prompt()) << seen();
+	EXPECT_EQ(file_text(home.path() + "/out"), text);
+}
+
+#if defined(__APPLE__)
+// `line` starts with more than a ring of bytes since the queue was last empty
+// and `text` still in it: the state in which ICANON stays off.
+class UiPtyWrappedQueue : public UiPtyTypedAhead {
+protected:
+	void run_wrapped(const std::string& line, std::string_view text, bool answers = true) {
+		ASSERT_EQ(::mkfifo((home.path() + "/gate").c_str(), 0600), 0);
+		if (answers)
+			ASSERT_TRUE(answered()) << seen();
+		ASSERT_TRUE(shell->type_while_held(
+			{": " + std::string(600, 'x') + "; " + std::string{kSayUp} + "/bin/cat ~/gate\r", line + "\r"}));
+		ASSERT_TRUE(shell->wait_until_up()) << seen();
+		shell->type(text.substr(0, 600));
+		std::ofstream{home.path() + "/gate"} << "\n";
+		shell->type(text.substr(std::min<std::size_t>(600, text.size())));
+	}
+	[[nodiscard]] bool line_editing() {
+		struct termios now {};
+		return shell->modes(now) && (now.c_lflag & ICANON) != 0;
+	}
+};
+
+INSTANTIATE_TEST_SUITE_P(Execution, UiPtyWrappedQueue, ::testing::Values(nullptr, "inline"),
+                         [](const auto& mode) { return mode.param == nullptr ? "Fiber" : "Inline"; });
+
+TEST_P(UiPtyWrappedQueue, TheCommandGetsEveryByteAndLineEditingComesBackWithFg) {
+	std::string text;
+	for (int i = 0; i < 300; ++i)
+		text += numbered(i, "line %04d\n");
+	const std::string out = home.path() + "/out";
+	run_wrapped("/bin/sh -c 'head -c 3000 >~/out; kill -STOP $$; exec cat >>~/out'", text);
+	ASSERT_TRUE(until([&] { return file_text(out).size() >= text.size(); })) << seen();
+	EXPECT_EQ(file_text(out), text);
+	ASSERT_TRUE(shell->wait_for("lesh: suspended") && prompt()) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(until([&] { return line_editing(); })) << seen();
+	shell->type("end\r\x04");
+	ASSERT_TRUE(prompt()) << seen();
+	EXPECT_EQ(file_text(out), text + "end\n");
+	// And the parent never gets a terminal without it.
+	shell->type("exit\r");
+	ASSERT_TRUE(shell->reap().has_value()) << seen();
+	EXPECT_TRUE(line_editing());
+}
+
+TEST_P(UiPtyWrappedQueue, ControlCEndsWhatControlDCannot) {
+	run_wrapped("/bin/cat >~/out", std::string(599, 'y') + "\n");
+	ASSERT_TRUE(until([&] { return file_text(home.path() + "/out").size() == 600; })) << seen();
+	EXPECT_FALSE(line_editing());
+	shell->type("\x04");
+	ASSERT_TRUE(until([&] { return file_text(home.path() + "/out").size() == 601; })) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("echo st-$?") && shell->wait_for("st-130")) << seen();
+	ASSERT_TRUE(run("/bin/stty -a | grep -o '.icanon' | sed s/^/mode/")) << seen();
+	EXPECT_EQ(shell->count_of("mode-icanon"), 0u) << seen();
+}
+
+TEST_P(UiPtyWrappedQueue, ALineReadAheadForAnAnswerTakesNothingBehindItAlong) {
+	// The terminal answers no query, so the first Enter reads one line on.
+	run_wrapped("/bin/cat >~/out", std::string(599, 'y') + "\n", false);
+	ASSERT_TRUE(until([&] { return file_text(home.path() + "/out").size() == 600; }))
+		<< file_text(home.path() + "/out").size() << (line_editing() ? " cooked " : " ") << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("echo st-$?") && shell->wait_for("st-130")) << seen();
+}
+
+TEST_P(UiPtyWrappedQueue, ExecGivesLineEditingBackWhenTheQueueIsEmpty) {
+	run_wrapped("read x; exec /bin/cat >~/out", std::string(599, 'y') + "\n");
+	ASSERT_TRUE(until([&] { return line_editing() && ::access((home.path() + "/out").c_str(), F_OK) == 0; }))
+		<< seen();
+	shell->type("end\r\x04");
+	ASSERT_TRUE(shell->reap().has_value()) << seen();
+	EXPECT_EQ(file_text(home.path() + "/out"), "end\n");
+}
+#endif
 
 TEST_P(UiPtyTypedAhead, ACommandFindsTheKeysAsTheUserHadThem) {
 	// A command, a bound function's, and one in a job that stopped and went on.
@@ -5664,6 +5827,19 @@ TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 namespace {
 
 constexpr std::string_view kPositionQuery = "\x1b[?6n";
+
+// The prompt after the first command has asked where it is. The first prompt may
+// not have: with its line already typed it leaves the question out (#500).
+[[nodiscard]] bool asked_for_the_row(shell_on_a_pty& shell) {
+	constexpr std::string_view kEnded = "\x1b]133;D";
+	if (!shell.wait_for(kEnded))
+		return false;
+	const std::size_t before = shell.seen().substr(0, shell.seen().rfind(kEnded)).size();
+	std::size_t asked = 0;
+	for (std::size_t at = 0; (at = shell.seen().find(kPositionQuery, at)) < before; ++at)
+		++asked;
+	return shell.wait_for(kPositionQuery, asked + 1);
+}
 // Two candidates, the cursor on the screen's last row (frame row 0): two
 // newlines scroll the screen, and the paint climbs two rows to the reserve.
 constexpr std::string_view kReserveOfTwo = "\r\n\r\n\r\x1b[2A";   // the pty maps \n to \r\n
@@ -5688,7 +5864,7 @@ TEST(UiPtyCompletion, AtTheScreensBottomThePopupOpensAboveAndThePromptKeepsItsRo
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 		shell.type("cd \"$HOME\"\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
-		ASSERT_TRUE(shell.wait_for(kPositionQuery, 2))
+		ASSERT_TRUE(asked_for_the_row(shell))
 			<< mode_name(execution) << ": the prompt asked nothing; saw: " << shell.seen();
 		shell.type("\x1b[?24;1R");   // the last row of 24
 		shell.type("cat al");
@@ -5713,7 +5889,7 @@ TEST(UiPtyCompletion, MidScreenThePopupOpensBelowAndNothingScrolls) {
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 	shell.type("cd \"$HOME\"\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
-	ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
+	ASSERT_TRUE(asked_for_the_row(shell)) << "saw: " << shell.seen();
 	shell.type("\x1b[?5;1R");
 	shell.type("cat al\t");
 	EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt")) << "saw: " << shell.seen();
@@ -5733,7 +5909,7 @@ TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) 
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 	shell.type("cd \"$HOME\"\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
-	ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
+	ASSERT_TRUE(asked_for_the_row(shell)) << "saw: " << shell.seen();
 	// Keys before, between the halves of, and after the answer.
 	shell.type("cat a");
 	shell.type("\x1b[?2");
@@ -5761,7 +5937,7 @@ TEST(UiPtyCompletion, ATypedRowTemplateWithAWidthRuleAndAGroupDrawsThePopup) {
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 	shell.type("cd \"$HOME\"\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
-	ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
+	ASSERT_TRUE(asked_for_the_row(shell)) << "saw: " << shell.seen();
 	shell.type("\x1b[?5;1R");
 	shell.type("cat al\t");
 	EXPECT_TRUE(shell.wait_for_uncoloured("f album… · file")) << "saw: " << shell.uncoloured();
@@ -5780,7 +5956,7 @@ TEST(UiPtyCompletion, AtTheScreensBottomThePopupStillOpensBelow) {
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 	shell.type("cd \"$HOME\"\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
-	ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
+	ASSERT_TRUE(asked_for_the_row(shell)) << "saw: " << shell.seen();
 	shell.type("\x1b[?24;1R");
 	shell.type("cat al");
 	ASSERT_TRUE(shell.wait_for_uncoloured("cat al"));
@@ -5830,7 +6006,7 @@ TEST(UiPtyCompletion, WithNoAnswerThePopupOpensBelowAndWithTheDefaultMenuNothing
 		ASSERT_TRUE(shell.wait_for(kPrompt));
 		shell.type("cd \"$HOME\"\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
-		ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << "saw: " << shell.seen();
+		ASSERT_TRUE(asked_for_the_row(shell)) << "saw: " << shell.seen();
 		shell.type("cat al\t");   // never answered: nothing waits on it
 		EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt")) << "saw: " << shell.seen();
 		EXPECT_EQ(shell.seen().find(kReserveOfTwo), std::string::npos);
@@ -8583,7 +8759,8 @@ constexpr std::string_view kGhosttyAnswers =
 	"\x1b[?1006;2$y\x1b[?2026;2$y\x1b[?0u\x1b[?62;22;52c";
 // Ghostty answers 2031 with 2 and the default theme is made from the
 // terminal's colours, so the stack owns the scheme reports too (#409).
-constexpr std::string_view kRestore = "\x1b[<u\x1b[?2031l\x1b[?2026l\x1b[?2004l";
+// The kitty flags are off by then: that goes out as the Enter is read (#500).
+constexpr std::string_view kRestore = "\x1b[?2031l\x1b[?2026l\x1b[?2004l";
 constexpr std::string_view kModesBack = "\x1b[>5u\x1b[?2031h\x1b[?2004h";
 
 [[nodiscard]] bool reach_a_probed_prompt(shell_on_a_pty& shell) {
@@ -8624,6 +8801,10 @@ TEST(UiPtyExecution, ACommandGetsTheOriginalModesAndThePromptGetsThemBackInBothM
 		ASSERT_NE(handed, std::string::npos)
 			<< mode_name(execution) << ": the restore was not one write in its order: " << wire;
 		EXPECT_TRUE(no_mode_set(wire, handed, output)) << mode_name(execution) << ": " << wire;
+		const std::size_t popped = wire.rfind(kKittyPop, handed);
+		ASSERT_NE(popped, std::string::npos) << mode_name(execution) << ": " << wire;
+		EXPECT_GT(popped, wire.rfind(kKittyPush, handed)) << mode_name(execution) << ": " << wire;
+		EXPECT_LT(popped, wire.find("\r\n", popped)) << mode_name(execution);
 		const std::size_t back = wire.find(kModesBack, output);
 		ASSERT_NE(back, std::string::npos) << mode_name(execution) << ": " << wire;
 		EXPECT_EQ(wire.find("\x1b[?2004h", output), back + kModesBack.size() - 8)
@@ -8768,12 +8949,9 @@ TEST(UiPty, TheFirstPromptDoesNotWaitForTheProbe) {
 // TYPE-AHEAD AFTER THE ENTER THAT STARTS A COMMAND (#264)
 // ===========================================================================
 //
-// `cat -n⏎hello⏎` in ONE write, as a paste or `tmux send-keys` delivers it:
-// bash, zsh and fish all give `hello` to cat, and so must lesh - whether it
-// pushes the keys it already read back onto the terminal (the default on
-// macOS) or never reads past the Enter (`LESH_TYPEAHEAD=bytes`, what a kernel
-// that refuses TIOCSTI gets). `cat -n` because its `1<TAB>` is a mark only the
-// command can write: the terminal's own echo of the pushed-back line is
+// `cat -n⏎hello⏎` in ONE write, as `tmux send-keys` delivers it: bash, zsh and
+// fish all give `hello` to cat, and so must lesh, which never reads past the Enter. `cat -n` because its `1<TAB>` is a mark only the
+// command can write: the terminal's own echo of the line is
 // `hello` too.
 
 namespace {
@@ -8809,24 +8987,9 @@ TEST(UiPtyExecution, TypeAheadAfterEnterReachesTheCommandInBothModes) {
 	}
 }
 
-TEST(UiPtyExecution, TypeAheadReachesTheCommandWithPerByteReadsInBothModes) {
-	const typeahead_scope per_byte{"bytes"};
-	for (const char* execution : kExecutionModes) {
-		SCOPED_TRACE(mode_name(execution));
-		expect_typeahead_reaches_the_command(execution);
-	}
-}
-
-TEST(UiPtyExecution, KittyTypeAheadReachesTheCommandAsLegacyBytesInBothModes) {
-	// The keys after the Enter were read under the protocol - Ctrl-A as
-	// `CSI 97;5u`, the second Enter as `CSI 13u` - and cat reads a terminal with
-	// the protocol popped, so they go back as U+0001 and CR. The terminal's echo
-	// spells the control as `^A`; only cat writes the byte itself.
-	//
-	// PUSH-BACK ONLY: a kernel that refuses TIOCSTI gets the per-byte reads,
-	// which leave these bytes unread and so cannot re-encode them.
-	if (!lesh::ui::input_push_back_permitted())
-		GTEST_SKIP() << "TIOCSTI is refused here; the per-byte reads cannot re-encode";
+TEST(UiPtyExecution, KittyTypeAheadIsLegacyOnceTheTerminalHasTheSwitchOffInBothModes) {
+	// Text, Enter and the arrows are the same bytes either way. A Ctrl-A typed
+	// before the terminal heard is `CSI 97;5u` to cat, as in any shell (#500).
 	for (const char* execution : kExecutionModes) {
 		SCOPED_TRACE(mode_name(execution));
 		const scratch_home home{kRc};
@@ -8834,10 +8997,11 @@ TEST(UiPtyExecution, KittyTypeAheadReachesTheCommandAsLegacyBytesInBothModes) {
 		ASSERT_TRUE(shell.alive());
 		ASSERT_TRUE(reach_a_kitty_prompt(shell)) << shell.seen();
 
-		shell.type(std::string{kSayUp} + "cat -n\r\x1b[97;5ux\x1b[13u");
+		shell.type(std::string{kSayUp} + "cat -n\r\x1b[97;5ux\r");
 		ASSERT_TRUE(shell.wait_until_up()) << shell.seen();
-		shell.type("\x04");
-		EXPECT_TRUE(shell.wait_for("1\t\x01x")) << "saw: " << shell.seen();
+		shell.type("\x01y\r\x04");
+		EXPECT_TRUE(shell.wait_for("1\t\x1b[97;5ux")) << "saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("2\t\x01y")) << "saw: " << shell.seen();
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
 		shell.type("echo next$((1 + 1))\r");
 		ASSERT_TRUE(shell.wait_for("next2")) << shell.seen();
@@ -10709,7 +10873,7 @@ namespace {
 	if (!shell.wait_for(kPrompt))
 		return false;
 	shell.type("cd \"$HOME\"\r");
-	if (!shell.wait_for(kPrompt, 2) || !shell.wait_for(kPositionQuery, 2))
+	if (!shell.wait_for(kPrompt, 2) || !asked_for_the_row(shell))
 		return false;
 	shell.type("\x1b[?5;1R");
 	shell.type("cat al\t");
@@ -11187,7 +11351,7 @@ TEST(UiPtyColors, TheDefaultPopupIsACardOffTheTerminalsOwnBackground) {
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << one.name << ": " << shell.seen();
 		shell.type("cd \"$HOME\"\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << one.name;
-		ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << one.name << ": " << shell.seen();
+		ASSERT_TRUE(asked_for_the_row(shell)) << one.name << ": " << shell.seen();
 		shell.type("\x1b[?5;1R");
 		shell.type("cat al\t");
 		EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt")) << one.name << ": " << shell.seen();

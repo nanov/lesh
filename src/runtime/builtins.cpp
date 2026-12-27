@@ -4507,7 +4507,8 @@ class echo_off : private unwind_canary::guard {
 public:
 	// `by_character`: bash's `read -n`, `-N` and `-d`, which the terminal's
 	// line editing would hold back until Enter.
-	echo_off(int fd, bool wanted, bool by_character = false) noexcept : _fd(fd) {
+	echo_off(shell_state& state, int fd, bool wanted, bool by_character = false) noexcept
+	    : _state(state), _fd(fd) {
 		if ((!wanted && !by_character) || ::tcgetattr(fd, &_before) != 0)
 			return;
 		// A trap's own `read -s`, inside another: the terminal goes back to what
@@ -4521,6 +4522,7 @@ public:
 		termios quiet = _before;
 		if (wanted)
 			quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+		_by_character = by_character;
 		if (by_character) {
 			quiet.c_lflag &= ~static_cast<tcflag_t>(ICANON);
 			quiet.c_cc[VMIN] = 1;
@@ -4530,8 +4532,13 @@ public:
 		_armed = true;
 	}
 	~echo_off() {
-		if (_changed)
+		if (_changed) {
+			// The line editing it took away comes back with an empty queue only: the
+			// kernel may spoil what is typed ahead (#500, `ui::terminal`).
+			if (_by_character && (_before.c_lflag & ICANON) != 0 && _state.keeps_line_editing_off(_fd))
+				_before.c_lflag &= ~static_cast<tcflag_t>(ICANON);
 			(void)::tcsetattr(_fd, TCSADRAIN, &_before);
+		}
 		if (!_armed || _outer)
 			return;
 		give_up();
@@ -4573,8 +4580,10 @@ private:
 	}
 	static bool at_default(int signo) noexcept { return handler_of(signo) == SIG_DFL; }
 
+	shell_state& _state;
 	int _fd;
 	termios _before;  // only when _changed
+	bool _by_character = false;
 	bool _changed = false;
 	bool _armed = false;
 	bool _outer = false;
@@ -4846,7 +4855,7 @@ builtin_result bash_read(shell_state& state, char** argv) {
 		return {ready == byte_read::byte ? 0 : 1};
 	}
 	const char delimiter = o.delimiter.empty() ? '\0' : o.delimiter[0];
-	const echo_off quiet{fd, o.silent, limit >= 0 || delimiter != '\n'};
+	const echo_off quiet{state, fd, o.silent, limit >= 0 || delimiter != '\n'};
 	if (!o.prompt.empty() && ::isatty(fd) != 0) {
 		std::fflush(stdout);
 		(void)::write(STDERR_FILENO, o.prompt.data(), o.prompt.size());
@@ -5050,7 +5059,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		}
 	// So is what `-d` waits for, which the terminal would hold back until Enter.
 	const bool own_end = delimiter.front() != '\n';
-	const echo_off quiet{fd, unseen, by_character || own_end};
+	const echo_off quiet{state, fd, unseen, by_character || own_end};
 	// `-t SECONDS`: nothing arriving in time fails with nothing assigned.
 	if (!parsed.opts.timeout.empty() && read == 0) [[unlikely]] {
 		char* end = nullptr;

@@ -996,9 +996,11 @@ TEST(UiLoopShell, ASixteenKeyTurnWithAnAcceptInTheMiddleLosesNothing) {
 	map->bind(encoded, "ask_accept");
 
 	tty.type("12345678\x01" "abcdefg");
-	const turn_result result = loop.turn(50);
-
+	const turn_result first = loop.turn(50);
 	EXPECT_EQ(shell.executed, "12345678");
+	// Left unread for the command, which took none (#500).
+	EXPECT_EQ(buffer_of(loop), "");
+	const turn_result second = loop.turn(50);
 	EXPECT_EQ(buffer_of(loop), "abcdefg")
 		<< "the seven keys typed after the accept still reached the fresh line";
 	// SIXTEEN KEYS PLUS ONE. Fifteen of the sixteen change the buffer - the accept
@@ -1007,7 +1009,7 @@ TEST(UiLoopShell, ASixteenKeyTurnWithAnAcceptInTheMiddleLosesNothing) {
 	// slice and walked by the pass after it. It was 31 and 15 when every keystroke
 	// had a worker of its own; the drop to 17 and 1 is latest-wins arriving where
 	// #90 always said it should.
-	EXPECT_EQ(result.events, 17u)
+	EXPECT_EQ(first.events + second.events, 17u)
 		<< "the event a trailing slice pushed was dropped rather than walked";
 	// One more, for the accepted line's last frame (#462).
 	EXPECT_EQ(loop.applied_batches(), 2u);
@@ -2443,65 +2445,34 @@ TEST(UiLoopTerminal, FatalRestoreHandlersAreInstalledOnlyOverTheDefault) {
 	EXPECT_EQ(install_fatal_restore_handlers(), 0);
 }
 
-// #396: the keys an accept left go back on the terminal for the command, and a
-// key the user typed on after them - landing on the queue between the drain and
-// the push - is read after them, not before. TIOCSTI appends, so without the
-// count after the push the queue read `Xab`: the flaky popup case's `b`, Tab,
-// Ctrl-Y and Enter ahead of the `cat al` Tab still in hand.
-TEST(UiLoopTerminal, AKeyTypedBetweenTheDrainAndThePushIsReadAfterTheKeysInHand) {
-	if (!input_push_back_permitted())
-		GTEST_SKIP() << "TIOCSTI is refused here";
-	pty_pair pty;
-	ASSERT_TRUE(pty.ok());
-	// Raw, as the editor leaves it until the push is done.
-	struct termios raw{};
-	ASSERT_EQ(::tcgetattr(pty.slave(), &raw), 0);
-	raw.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO | IEXTEN));
-	raw.c_cc[VMIN] = 1;
-	raw.c_cc[VTIME] = 0;
-	ASSERT_EQ(::tcsetattr(pty.slave(), TCSANOW, &raw), 0);
-
-	// TIOCSTI answers only on the caller's CONTROLLING terminal, so the push
-	// runs in a child that makes the pty its own; the queue comes back on a pipe.
-	int result[2];
-	ASSERT_EQ(::pipe(result), 0);
-	const pid_t child = ::fork();
-	ASSERT_GE(child, 0);
-	if (child == 0) {
-		::close(result[0]);
-		if (::setsid() < 0 || ::ioctl(pty.slave(), TIOCSCTTY, 0) != 0)
-			::_exit(2);
-		event_loop loop{loop_fds{pty.slave(), -1}, pipe_options()};
-		lesh::tl::vector<event> keys;
-		keys.push_back(key_event::of(U'a'));
-		keys.push_back(key_event::of(U'b'));
-		int master = pty.master();
-		loop.push_for_command(
-			std::move(keys), [](void* fd) { (void)::write(*static_cast<int*>(fd), "X", 1); },
-			&master);
-		char queued[16];
-		std::size_t got = 0;
-		for (int waited = 0; got < 3 && waited < 100; ++waited) {
-			struct pollfd ready{pty.slave(), POLLIN, 0};
-			if (::poll(&ready, 1, 10) != 1)
-				continue;
-			const ssize_t n = ::read(pty.slave(), queued + got, sizeof queued - got);
-			if (n > 0)
-				got += static_cast<std::size_t>(n);
-		}
-		(void)::write(result[1], queued, got);
-		::_exit(0);
-	}
-	::close(result[1]);
-	std::string queued;
-	char chunk[16];
-	for (ssize_t n; (n = ::read(result[0], chunk, sizeof chunk)) > 0;)
-		queued.append(chunk, static_cast<std::size_t>(n));
-	::close(result[0]);
-	int status = 0;
-	ASSERT_EQ(::waitpid(child, &status, 0), child);
-	ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "the child could not take the pty";
-	EXPECT_EQ(queued, "abX");
+// #500: read a byte at a time, and still one edit and one repaint for what is
+// there - text, a character's bytes, the sequence of a key that only edits -
+// up to the key that may start something, behind which nothing is read.
+TEST(UiLoop, WhatIsTypedUpToAnAcceptIsOneTurnAndOneRepaint) {
+	fake_tty tty;
+	fake_shell shell;
+	event_loop loop{tty.fds(), pipe_options()};
+	loop.attach_shell(shell);
+	loop.enter_read();
+	editing_context& context = context_of(loop.editor());
+	ASSERT_EQ(lesh_action_register(&context.actions(), "ask_accept", &accepting_action, nullptr),
+	          LESH_OK);
+	std::string encoded;
+	ASSERT_TRUE(parse_key_notation("<C-a>", encoded));
+	context.keymaps().find(keymap_registry::emacs)->bind(encoded, "ask_accept");
+	const std::string text = std::string(4096, 'x') + "\xc3\xa9";
+	tty.type(text + "\x1b[D\x1b[C");
+	const turn_result held = loop.turn(50);
+	EXPECT_EQ(held.events, 4099u);
+	EXPECT_TRUE(held.rendered);
+	EXPECT_EQ(buffer_of(loop), text);
+	EXPECT_TRUE(loop.turn(0).timed_out);
+	tty.type("y\x01next\x01");
+	(void)loop.turn(50);
+	EXPECT_EQ(shell.executed, text + "y");
+	EXPECT_EQ(buffer_of(loop), "");
+	(void)loop.turn(50);
+	EXPECT_EQ(shell.executed, "next");
 }
 
 // ===========================================================================

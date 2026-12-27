@@ -957,13 +957,6 @@ loop_options options_for(const provider_bundle& providers, bool manage_terminal)
 	if (const char* how = std::getenv("LESH_EXECUTION");
 	    how != nullptr && std::string_view{how} == "inline")
 		options.execution = execution_mode::inline_;
-	// HOW TYPE-AHEAD REACHES A COMMAND (#264). Unset, the loop reads in chunks
-	// and pushes back what an accept left, where the kernel allows it; `bytes`
-	// reads the terminal a byte at a time instead, which is what a kernel that
-	// refuses TIOCSTI gets anyway - and how the pty tests reach that path here.
-	if (const char* how = std::getenv("LESH_TYPEAHEAD");
-	    how != nullptr && std::string_view{how} == "bytes")
-		options.per_byte_reads = true;
 	return options;
 }
 
@@ -1976,9 +1969,13 @@ std::int32_t session::execute(std::string_view line) {
 		// the Lua subscribers - each a flag check when there is none. zsh's
 		// three arguments are the line as typed, a one-line summary of it and
 		// the full text; lesh passes the line as typed for all three.
+		bool called_off = false;
 		if (_state.has_hook(runtime::shell_state::hook_function::preexec)) [[unlikely]] {
 			const std::string_view args[] = {line, line, line};
+			_executor.begin_line();
 			run_hook(runtime::shell_state::hook_function::preexec, args);
+			// A Ctrl-C in it is meant for the line, as in zsh (#500).
+			called_off = _executor.interrupter() == SIGINT;
 		}
 		if (_state.hooked(LESH_HOOK_PREEXEC)) {
 			lesh_hook_event ev{};
@@ -1990,7 +1987,9 @@ std::int32_t session::execute(std::string_view line) {
 
 		const auto began = tl::steady_clock::now();
 		_executor.begin_line();
-		const int status = _executor.run_input(line);
+		if (called_off) [[unlikely]]
+			_state.set_last_status(128 + SIGINT);
+		const int status = called_off ? 128 + SIGINT : _executor.run_input(line);
 		const auto elapsed = tl::steady_clock::now() - began;
 		runtime::close_line_for_keys();
 

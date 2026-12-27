@@ -1,16 +1,18 @@
 #include "ui/tty.h"
 
 #include "runtime/signals.h"
-#include "substrate/numeric.h"
 
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <cstdlib>
 #include <csignal>
+#include <algorithm>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 namespace lesh::ui {
 namespace {
@@ -272,48 +274,6 @@ bool write_all(int fd, std::string_view bytes) noexcept {
 	return true;
 }
 
-bool input_push_back_permitted() noexcept {
-#if defined(__linux__)
-	// Reads a small /proc file whole; -1 when it is not there.
-	const auto read_file = [](const char* path, char* into, std::size_t capacity) noexcept {
-		const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-		if (fd < 0)
-			return ssize_t{-1};
-		ssize_t total = 0;
-		for (;;) {
-			const ssize_t n = ::read(fd, into + total, capacity - 1 - static_cast<std::size_t>(total));
-			if (n > 0) {
-				total += n;
-				if (static_cast<std::size_t>(total) + 1 < capacity)
-					continue;
-			} else if (n < 0 && errno == EINTR) {
-				continue;
-			}
-			break;
-		}
-		::close(fd);
-		into[total] = '\0';
-		return total;
-	};
-	char text[4096];
-	if (read_file("/proc/sys/dev/tty/legacy_tiocsti", text, sizeof(text)) <= 0 || text[0] != '0')
-		return true;
-	// `CapEff:\t<hex>`; CAP_SYS_ADMIN is bit 21.
-	if (read_file("/proc/self/status", text, sizeof(text)) <= 0)
-		return false;
-	const char* at = std::strstr(text, "CapEff:");
-	if (at == nullptr)
-		return false;
-	std::string_view field{at + 7};
-	while (!field.empty() && (field.front() == '\t' || field.front() == ' '))
-		field.remove_prefix(1);
-	const digit_run effective = scan_digits(field, 16, UINT64_MAX);
-	return (effective.value & (std::uint64_t{1} << 21)) != 0;
-#else
-	return true;
-#endif
-}
-
 // ---------------------------------------------------------------------------
 // terminal
 // ---------------------------------------------------------------------------
@@ -323,26 +283,55 @@ terminal::~terminal() {
 		leave_raw();
 }
 
-terminal::push_back_result terminal::push_back_input(std::string_view bytes) noexcept {
-	push_back_result result;
-	while (result.pushed < bytes.size()) {
-		// `TIOCSTI` takes one byte and nothing else; there is no bulk form.
-		char one = bytes[result.pushed];
-		if (::ioctl(_fd, TIOCSTI, &one) == 0) {
-			++result.pushed;
-			continue;
-		}
-		if (errno == EINTR)
-			continue;
-		result.refused = true;
-		break;
-	}
-	return result;
-}
-
 int terminal::queued_input() const noexcept {
 	int queued = 0;
 	return ::ioctl(_fd, FIONREAD, &queued) == 0 ? queued : -1;
+}
+
+#if defined(__APPLE__)
+namespace {
+
+constexpr std::size_t kInputRing = 1024;  // TTYHOG
+
+struct timespec access_time(int fd) noexcept {
+	struct stat now{};
+	return ::fstat(fd, &now) == 0 ? now.st_atimespec : timespec{};
+}
+
+} // namespace
+#endif
+
+void terminal::note_read([[maybe_unused]] std::size_t bytes) noexcept {
+#if defined(__APPLE__)
+	_read_since_empty = std::min(_read_since_empty + bytes, kUncounted);
+#endif
+}
+
+void terminal::count_queue([[maybe_unused]] bool was_raw) noexcept {
+	_queue_was_empty = queued_input() <= 0;
+#if defined(__APPLE__)
+	if (_queue_was_empty) {
+		_read_since_empty = 0;
+		return;
+	}
+	if (was_raw)
+		return;
+	const struct timespec now = access_time(_fd);
+	if (now.tv_sec != _access_at_leave.tv_sec || now.tv_nsec != _access_at_leave.tv_nsec)
+		_read_since_empty = kUncounted;
+#endif
+}
+
+bool terminal::queue_may_have_wrapped() noexcept {
+#if defined(__APPLE__)
+	const int queued = queued_input();
+	if (queued == 0)
+		_read_since_empty = 0;
+	_access_at_leave = access_time(_fd);
+	return queued != 0 && (queued < 0 || _read_since_empty + static_cast<std::size_t>(queued) > kInputRing);
+#else
+	return false;
+#endif
 }
 
 int terminal::suspend_key() const noexcept {
@@ -423,7 +412,8 @@ bool terminal::enter_raw() noexcept {
 	if (!apply(shell))
 		return false;
 
-	_raw = true;
+	count_queue(std::exchange(_raw, true));
+	_keyboard_paused = false;
 	arm_exit_restore();
 	// THE KITTY QUERY AND PUSH (#278) once the modes are raw - an answer echoed
 	// by a cooked line discipline would land on the screen - and before the
@@ -437,7 +427,10 @@ bool terminal::enter_raw() noexcept {
 		std::memcpy(batch + used, part.data(), part.size());
 		used += part.size();
 	};
-	if (_keyboard_query_wanted && !_keyboard_queried) {
+	// ONLY WITH NOTHING QUEUED (#500): the answers come behind what is typed
+	// ahead, and a command would read them in its input. Then the next prompt
+	// that finds the queue empty asks.
+	if (_queue_was_empty && _keyboard_query_wanted && !_keyboard_queried) {
 		_keyboard_queried = true;
 		put(kColorQuery);
 		if (_palette_wanted) {
@@ -446,7 +439,7 @@ bool terminal::enter_raw() noexcept {
 		}
 		put(_capability_probe ? kStartupProbe : kKeyboardProbe);
 		++_query_writes;
-	} else if (_palette_wanted && !_palette_queried) {
+	} else if (_queue_was_empty && _palette_wanted && !_palette_queried) {
 		_palette_queried = true;
 		put(kPaletteQuery);
 		put(kPrimaryAttributesQuery);
@@ -461,8 +454,9 @@ bool terminal::enter_raw() noexcept {
 	return true;
 }
 
-bool terminal::leave_raw() noexcept {
-	_raw = false;
+bool terminal::leave_raw(bool for_command) noexcept {
+	const bool was_raw = std::exchange(_raw, false);
+	_keyboard_paused = false;
 	if (!_saved)
 		return true;
 
@@ -483,6 +477,12 @@ bool terminal::leave_raw() noexcept {
 	// its prompts.
 	cooked.c_lflag |= static_cast<tcflag_t>(ICANON | ECHO);
 	cooked.c_oflag |= static_cast<tcflag_t>(OPOST | ONLCR);
+	// Twice in a row says the same: the queue is only counted while raw.
+	if (for_command && (was_raw ? queue_may_have_wrapped() : line_editing_withheld())) {
+		cooked.c_lflag &= ~static_cast<tcflag_t>(ICANON);
+		cooked.c_cc[VMIN] = 1;
+		cooked.c_cc[VTIME] = 0;
+	}
 	_for_commands = cooked;
 	return apply(cooked);
 }
@@ -511,6 +511,19 @@ bool terminal::set_mode(terminal_mode mode, bool on) noexcept {
 void terminal::cursor_shape_written(std::uint8_t shape) noexcept {
 	_modes.cursor_shape_written(shape);
 	publish_restore();
+}
+
+void terminal::pause_keyboard() noexcept {
+	if (!keyboard_pushed())
+		return;
+	_keyboard_paused = true;
+	(void)write_modes(_modes.pause(terminal_mode::kitty_keyboard));
+	publish_restore();
+}
+
+void terminal::resume_keyboard() noexcept {
+	if (std::exchange(_keyboard_paused, false))
+		(void)set_mode(terminal_mode::kitty_keyboard, true);
 }
 
 bool terminal::request_keyboard_query() noexcept {

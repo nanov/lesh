@@ -120,6 +120,16 @@ public:
 		return out;
 	}
 
+	// Off now and still wanted: `set` or `enter` puts it back.
+	[[nodiscard]] mode_bytes pause(terminal_mode mode) noexcept {
+		mode_bytes out;
+		if (!on(mode))
+			return out;
+		out.append(kTerminalModeBytes[index(mode)].off);
+		put(_on, mode, false);
+		return out;
+	}
+
 	// The editor takes the terminal: every wanted mode on, in entry order.
 	[[nodiscard]] mode_bytes enter() noexcept {
 		mode_bytes out;

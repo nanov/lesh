@@ -1173,25 +1173,35 @@ on the key only where the legacy encoding lost it: Ctrl-Shift-G is U+0007 with
 to such a chord, the keymap falls back to its **legacy spelling**, so existing
 bindings keep working. Under the protocol Ctrl-C is a key, not a signal, so the
 loop raises SIGINT for it. A line accepted before the answer arrives waits for it
-for at most 50 ms after the query; no other line waits.
+for at most 50 ms after the query; no other line waits. The query goes out only
+with nothing typed ahead, and the wait reads one line at most, which then runs at
+the next prompt (#500).
 _Avoid_: "CSI u mode" for the whole protocol; CSI u is the key encoding,
 and the mode is the pushed flags.
 
 **Type-ahead** _[lesh]_:
 Keys typed before the shell reads them. They mean what they would have meant to
 a shell that was waiting for them, however late it reads them. Keys behind an
-accepted line's Enter go to the command (#264). While the editor reads, VSUSP and
+accepted line's Enter go to the command (#264): the shell never reads past an
+Enter, so they are still in the terminal's queue (#500). When that queue may have
+wrapped around its 1,024 bytes, macOS would spoil it on the way back to line
+editing, so the command runs without `ICANON`: `cat` then ends on Ctrl-C and not on
+Ctrl-D. The first line that finds the queue empty has `ICANON` again.
+While the editor reads, VSUSP and
 VQUIT are off, so Ctrl-Z and Ctrl-\ are keys that lose no input (#483), and a
 Ctrl-Z behind an Enter stops the first job of that line, before it has read
-anything; the other keys stay for the next prompt. Once the line runs the driver
+anything. The driver drops what was typed between the two, as in zsh; what is
+typed behind the Ctrl-Z stays for the next prompt. Once the line runs the driver
 makes signals again: a Ctrl-Z or Ctrl-\ that comes when no job has the terminal
 goes to the line's next job, and is forgotten when there is none. Ctrl-C keeps its signal and
 the driver's flush: what was typed before it is cancelled, and what is typed
 behind it is kept. That includes an Enter the shell had not read yet, whose
 command never runs, with `$?` 130. `NOFLSH` would keep those bytes but not where
 the Ctrl-C stood among them, and the shell could no longer tell `foo^Cbar` Enter
-from `foobar` Enter Ctrl-C. Under the keyboard protocol the order is in the
-keys, so there the command runs and is interrupted.
+from `foobar` Enter Ctrl-C. Under the keyboard protocol the flags go off as soon
+as the Enter is read. A key the terminal encoded before it heard of that is no
+signal for the command: unless the command reads it, it is that key again at the
+next prompt.
 _Avoid_: "input queue" for it; part of it is already read.
 
 **Capability probe** _[lesh]_:
