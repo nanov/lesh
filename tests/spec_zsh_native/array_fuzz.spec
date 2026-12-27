@@ -36,3 +36,7 @@ b=(x); p ${(q)b:#x}; p ${(q)b:1}; p ${(@q)b:#x}; typeset -A h; p ${(kq)h}; p ${(
 p() { print -r -- $#; print -rl -- "$@"; }
 a=; e=(); p "$a$@"; p "$a${e[@]}"; p "${a#x}$a$@"; p $a"$a$@"; b=("$a$@"); p $#b; for x in "$a$@"; do p in; done
 p "$@$a"; p "$a""$@"; p ''"$a$@"; p "$(:)$@"; p "$a$*"; p "x$@"; b=(p ''); p "${b[@]}$@"; x="$a$@"; p "$x"
+
+--- typeset -a empties a scalar and keeps an Array
+s=a; typeset -a s; typeset -p s; s+=(b); typeset -p s; typeset -a s; typeset -p s
+integer i=3; f() { typeset -ga i; i+=(x); local -a i; typeset -p i; }; f; typeset -p i; export e=1; typeset -a e; typeset -p e

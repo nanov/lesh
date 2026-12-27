@@ -1799,10 +1799,11 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				continue;
 			}
 		}
+		// -a on a scalar: bash keeps the value as element 0, and zsh drops it.
 		if (o.array && !state.is_array(name)) {
 			std::string_view previous;
 			const bool there = !created && state.lookup(name, previous);
-			const bool had = there && !previous.empty();
+			const bool had = bash && there;
 			const tl::string kept{previous};
 			const std::string_view one[] = {kept};
 			unassigned = bash && !there && !has_value;
