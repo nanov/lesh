@@ -27,7 +27,6 @@ cause	grammar	ztst A05execution:415, in part	the parser accepts or refuses somet
 cause	printf-range	-	printf: numbers out of range, %q, %( )T
 cause	invocation	-	-oo NAME NAME
 cause	temp-env	-	a variable set only for one command, and local or unset inside it
-cause	int-trap	-	a trap on SIGINT in a shell started with & (SIGINT ignored at the start): zsh sets it, lesh does not
 cause	misc	-	one of a kind
 cause	sh-extension	deliberate	the sh preset keeps more than dash has: [[ ]], (( )), $'...', source, setopt, odd function names
 cause	hash	deliberate	a command found through a relative entry of PATH is not remembered
@@ -123,7 +122,6 @@ builtin-trap-bash:38	zsh	listings
 builtin-trap:134	zsh	listings
 builtin-trap:286	zsh	listings
 builtin-trap:4	sh	subshell-traps
-builtin-trap:529	zsh	int-trap
 builtin-type-bash:179	bash	function-text
 builtin-type-bash:179	sh	sh-extension
 builtin-type-bash:79	sh	sh-extension
