@@ -7,6 +7,7 @@
 #include "leshtl/function_ref.h"
 #include "leshtl/heap.h"
 #include "leshtl/hash.h"
+#include "leshtl/merge_sort.h"
 #include "leshtl/inline_vector.h"
 #include "leshtl/name_table.h"
 #include "leshtl/ordered_name_table.h"
@@ -43,6 +44,22 @@ using lesh::tl::inline_vector;
 // A std::string past SSO owns a heap block, so ASan and LSan see every element
 // the spill path forgets to destroy or destroys twice.
 std::string long_text(int i) { return std::string(40, static_cast<char>('a' + i % 26)); }
+
+TEST(LeshTl, MergeSortTakesAnOrderThatContradictsItself) {
+	// 0 before 1 before 2 before 0. glibc's qsort gives these (#498).
+	const auto round = [](int a, int b) { return a == b ? 0 : b == (a + 1) % 3 ? -1 : 1; };
+	int spare[8];
+	int up[] = {0, 1, 2};
+	lesh::tl::merge_sort(up, 3, spare, round);
+	EXPECT_EQ((std::vector<int>{up, up + 3}), (std::vector<int>{0, 1, 2}));
+	int down[] = {2, 1, 0};
+	lesh::tl::merge_sort(down, 3, spare, round);
+	EXPECT_EQ((std::vector<int>{down, down + 3}), (std::vector<int>{2, 0, 1}));
+	// And is stable: the tens decide.
+	int many[] = {31, 12, 11, 30, 25, 10, 24, 32};
+	lesh::tl::merge_sort(many, 8, spare, [](int a, int b) { return a / 10 - b / 10; });
+	EXPECT_EQ((std::vector<int>{many, many + 8}), (std::vector<int>{12, 11, 10, 25, 24, 31, 30, 32}));
+}
 
 TEST(LeshtlHeap, AllocReallocFreeRoundTrip) {
 	char* const block = static_cast<char*>(lesh::tl::alloc(16));

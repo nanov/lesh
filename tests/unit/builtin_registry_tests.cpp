@@ -954,3 +954,32 @@ TEST(WriteHooks, ThePrecheckAcceptsExactlyTheNamesTheHookListsHold) {
 }
 
 } // namespace
+
+// New Linux systems have libpcre2 only (#498). macOS has both.
+TEST_F(BuiltinRegistryTest, LibpcreAndLibpcre2AnswerAlike) {
+	constexpr const char* scripts[] = {
+		"[[ foobar -pcre-match 'o(o)(b)?(z)?' ]]; echo $? $MATCH $#match $match $MBEGIN $MEND $mbegin $mend",
+		"[[ ab -pcre-match 'a(x)?(b)' ]]; echo \"${(j:|:)match}\" $mbegin $mend; [[ a -pcre-match b ]]; echo $?",
+		"[[ 'aé日b' -pcre-match '(.)b' ]]; echo $match $MBEGIN $MEND; [[ $'\\xff' -pcre-match . ]] 2>/dev/null; echo $?",
+		"pcre_compile '\\d+'; s='ab 12 c 345'; pcre_match -b -- $s; echo $? $MATCH $ZPCRE_OP; pcre_match -b -n 5 $s; echo $MATCH $ZPCRE_OP",
+		"pcre_compile 3; s='ab 12 c 345'; pcre_match -n 11 $s; echo $?; pcre_study; echo $?",
+		"pcre_compile -m '^b(.)'; pcre_match $'a\\nbc'; echo $? $MATCH $match; pcre_compile -s 'a.b'; pcre_match $'a\\nb'; echo $?",
+		"pcre_compile -x 'a b # c'; pcre_match ab; echo $?; pcre_compile -ai B; pcre_match ab; echo $?; pcre_match ba; echo $?",
+		"pcre_compile '(' 2>/dev/null; echo $?; pcre_match a 2>/dev/null; echo $?; [[ a -pcre-match '(' ]] 2>/dev/null; echo $?",
+	};
+	const bool both = use_pcre2(true) && use_pcre2(false);
+	if (!both) {
+		(void)use_pcre2(false);
+		GTEST_SKIP() << "not both libraries on this system";
+	}
+	ASSERT_EQ(run("zmodload zsh/pcre"), 0);
+	std::string answers[2];
+	for (const bool newer : {false, true}) {
+		EXPECT_TRUE(use_pcre2(newer));
+		for (const char* script : scripts)
+			answers[newer] += capture(script);
+	}
+	EXPECT_TRUE(use_pcre2(false));
+	EXPECT_EQ(answers[0], answers[1]);
+	EXPECT_EQ(answers[0].substr(0, answers[0].find('\n')), "0 oob 2 o b 2 4 3 4 3 4");
+}

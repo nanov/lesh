@@ -86,9 +86,13 @@ namespace lesh::collate {
 [[nodiscard]] ::locale_t locale() noexcept;
 
 // One category (`LC_TIME_MASK`) of the locale called `name`, for zsh's
-// $langinfo: C for no name and for one the system does not have. Kept until
-// another is asked for.
+// $langinfo. No name, and one the system does not have, change nothing, as a
+// setlocale that fails (#498): the answer is the last one asked for, at first
+// the one the shell started in, or C.
 [[nodiscard]] ::locale_t category(int mask, std::string_view name) noexcept;
+
+// For a script run in this process: its shell starts with its own locale.
+void forget_categories() noexcept;
 
 // The locale called `name`, held until another is asked for: what the shell's
 // own sorts use (#486), `${(o)...}` and `print -o`, whose name comes from the

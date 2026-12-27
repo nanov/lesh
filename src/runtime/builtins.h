@@ -1313,6 +1313,8 @@ builtin_result builtin_pcre(shell_state& state, char** argv);
 [[nodiscard]] int match_pcre_condition(shell_state& state, std::string_view text,
                                        std::string_view pattern);
 [[nodiscard]] bool has_pcre();
+// For the tests: from now on libpcre2 only, or the usual choice again.
+[[nodiscard]] bool use_pcre2(bool on);
 // zsh/zutil's `zregexparse`. `run` runs code and gives its status; false when
 // the code left - `return`, `exit`, an abandoned command.
 [[nodiscard]] int run_zregexparse(shell_state& state, char** argv,

@@ -20,18 +20,36 @@ namespace lesh::runtime {
 
 namespace {
 
-// pcre.h's, version 8.
+// pcre.h's, version 8. pcre2.h's are in kNewer, in the same order.
 constexpr int kCaseless = 0x1, kMultiline = 0x2, kDotAll = 0x4, kExtended = 0x8, kAnchored = 0x10,
               kUtf8 = 0x800;
-constexpr int kNoMatch = -1;
+constexpr struct { int flag; uint32_t newer; } kNewer[] = {
+	{kCaseless, 0x8}, {kMultiline, 0x400}, {kDotAll, 0x20},
+	{kExtended, 0x80}, {kAnchored, 0x80000000}, {kUtf8, 0x80000},
+};
+constexpr int kNoMatch = -1;  // both
 constexpr int kInfoCaptureCount = 2;
+constexpr uint32_t kNewerInfoCaptureCount = 4;
 
+// The old libpcre, zsh 5.9's own, or else libpcre2, the only one newer systems
+// have (#498).
 struct pcre_library {
-	void* (*compile)(const char*, int, const char**, int*, const unsigned char*) = nullptr;
-	int (*exec)(const void*, const void*, const char*, int, int, int, int*, int) = nullptr;
-	int (*info)(const void*, const void*, int, void*) = nullptr;
-	void (**release)(void*) = nullptr;
+	void* (*compile_old)(const char*, int, const char**, int*, const unsigned char*) = nullptr;
+	int (*exec_old)(const void*, const void*, const char*, int, int, int, int*, int) = nullptr;
+	int (*info_old)(const void*, const void*, int, void*) = nullptr;
+	void (**release_old)(void*) = nullptr;
+
+	void* (*compile_new)(const unsigned char*, size_t, uint32_t, int*, size_t*, void*) = nullptr;
+	int (*match_new)(const void*, const unsigned char*, size_t, size_t, uint32_t, void*, void*) = nullptr;
+	int (*info_new)(const void*, uint32_t, void*) = nullptr;
+	void (*release_new)(void*) = nullptr;
+	void* (*data_new)(const void*, void*) = nullptr;
+	void (*release_data)(void*) = nullptr;
+	size_t* (*offsets_new)(void*) = nullptr;
+	int (*message_new)(int, unsigned char*, size_t) = nullptr;
+
 	bool tried = false;
+	bool skip_old = false;
 	void* compiled = nullptr;  // pcre_compile's
 
 	// The last pattern of a condition: a loop asks with one.
@@ -39,29 +57,104 @@ struct pcre_library {
 	tl::string condition_text;
 	int condition_flags = 0;
 
+	char message[256];
+
+	[[nodiscard]] bool has_old() const {
+		return compile_old != nullptr && exec_old != nullptr && info_old != nullptr &&
+		       release_old != nullptr;
+	}
+	[[nodiscard]] bool has_new() const {
+		return compile_new != nullptr && match_new != nullptr && info_new != nullptr &&
+		       release_new != nullptr && data_new != nullptr && release_data != nullptr &&
+		       offsets_new != nullptr && message_new != nullptr;
+	}
+	static void* open_first(std::initializer_list<const char*> names) {
+		for (const char* name : names)
+			if (void* const library = ::dlopen(name, RTLD_LAZY | RTLD_LOCAL); library != nullptr)
+				return library;
+		return nullptr;
+	}
 	bool open() {
 		if (!std::exchange(tried, true)) {
 			void* library = nullptr;
-			for (const char* name : {"/usr/lib/libpcre.0.dylib", "libpcre.so.3", "libpcre.so.1"})
-				if (library == nullptr)
-					library = ::dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+			const auto bind = [&library](auto& to, const char* name) {
+				to = reinterpret_cast<std::remove_reference_t<decltype(to)>>(::dlsym(library, name));
+			};
+			if (!skip_old)
+				library = open_first({"/usr/lib/libpcre.0.dylib", "libpcre.so.3", "libpcre.so.1"});
 			if (library != nullptr) {
-				const auto bind = [library](auto& to, const char* name) {
-					to = reinterpret_cast<std::remove_reference_t<decltype(to)>>(::dlsym(library, name));
-				};
-				bind(compile, "pcre_compile");
-				bind(exec, "pcre_exec");
-				bind(info, "pcre_fullinfo");
-				bind(release, "pcre_free");
+				bind(compile_old, "pcre_compile");
+				bind(exec_old, "pcre_exec");
+				bind(info_old, "pcre_fullinfo");
+				bind(release_old, "pcre_free");
+			} else if (library = open_first({"/usr/lib/libpcre2-8.dylib", "libpcre2-8.so.0"});
+			           library != nullptr) {
+				bind(compile_new, "pcre2_compile_8");
+				bind(match_new, "pcre2_match_8");
+				bind(info_new, "pcre2_pattern_info_8");
+				bind(release_new, "pcre2_code_free_8");
+				bind(data_new, "pcre2_match_data_create_from_pattern_8");
+				bind(release_data, "pcre2_match_data_free_8");
+				bind(offsets_new, "pcre2_get_ovector_pointer_8");
+				bind(message_new, "pcre2_get_error_message_8");
 			}
 		}
-		return compile != nullptr && exec != nullptr && info != nullptr && release != nullptr;
+		return has_old() || has_new();
 	}
 	void drop(void*& code) const {
 		if (code != nullptr)
-			(*release)(code);
+			has_old() ? (*release_old)(code) : release_new(code);
 		code = nullptr;
 	}
+	void* compile(std::string_view pattern, int flags, const char*& error) {
+		if (has_old()) {
+			int where = 0;
+			const tl::string text{pattern};
+			return compile_old(text.c_str(), flags, &error, &where, nullptr);
+		}
+		uint32_t newer = 0;
+		for (const auto& row : kNewer)
+			newer |= (flags & row.flag) != 0 ? row.newer : 0;
+		int code = 0;
+		size_t where = 0;
+		// Up to a NUL, as the old library reads it.
+		pattern = pattern.substr(0, pattern.find('\0'));
+		void* const out = compile_new(reinterpret_cast<const unsigned char*>(pattern.data()),
+		                              pattern.size(), newer, &code, &where, nullptr);
+		if (out == nullptr) {
+			message[0] = '\0';
+			(void)message_new(code, reinterpret_cast<unsigned char*>(message), sizeof message);
+			error = message;
+		}
+		return out;
+	}
+	// How many of the pairs in `at` are told, or a negative error.
+	int exec(const void* code, std::string_view text, size_t offset, tl::vector<int>& at) const {
+		if (has_old()) {
+			int groups = 0;
+			(void)info_old(code, nullptr, kInfoCaptureCount, &groups);
+			at.resize(static_cast<size_t>(groups + 1) * 3);
+			return exec_old(code, nullptr, text.data(), static_cast<int>(text.size()),
+			                static_cast<int>(offset), 0, at.data(), static_cast<int>(at.size()));
+		}
+		uint32_t groups = 0;
+		(void)info_new(code, kNewerInfoCaptureCount, &groups);
+		at.resize(static_cast<size_t>(groups + 1) * 2);
+		void* const data = data_new(code, nullptr);
+		if (data == nullptr)
+			return kNoMemory;
+		const int found = match_new(code, reinterpret_cast<const unsigned char*>(text.data()),
+		                            text.size(), offset, 0, data, nullptr);
+		if (found > 0) {
+			// A group that took no part is ~0 there and -1 here.
+			const size_t* const offsets = offsets_new(data);
+			for (size_t i = 0; i < static_cast<size_t>(found) * 2; ++i)
+				at[i] = static_cast<int>(offsets[i]);
+		}
+		release_data(data);
+		return found;
+	}
+	static constexpr int kNoMemory = -48;
 };
 constinit pcre_library* g_pcre = nullptr;
 
@@ -91,12 +184,8 @@ int match(shell_state& state, const pcre_library& pcre, const void* code, std::s
           const match_request& ask) {
 	if (ask.offset > text.size())
 		return 1;
-	int groups = 0;
-	(void)pcre.info(code, nullptr, kInfoCaptureCount, &groups);
 	tl::vector<int> at;
-	at.resize(static_cast<size_t>(groups + 1) * 3);
-	const int found = pcre.exec(code, nullptr, text.data(), static_cast<int>(text.size()),
-	                            static_cast<int>(ask.offset), 0, at.data(), static_cast<int>(at.size()));
+	const int found = pcre.exec(code, text, ask.offset, at);
 	if (found == kNoMatch)
 		return 1;
 	if (found <= 0) {
@@ -149,19 +238,28 @@ int match(shell_state& state, const pcre_library& pcre, const void* code, std::s
 	return 0;
 }
 
-void* compile(const shell_state& state, const pcre_library& pcre, std::string_view pattern,
+void* compile(const shell_state& state, pcre_library& pcre, std::string_view pattern,
               int flags, const char*& error) {
 	static constexpr auto multibyte = static_cast<size_t>(zsh_opt::row("multibyte"));
 	if (state.zsh_option_on(multibyte))
 		flags |= kUtf8;
-	int where = 0;
-	const tl::string text{pattern};
-	return pcre.compile(text.c_str(), flags, &error, &where, nullptr);
+	return pcre.compile(pattern, flags, error);
 }
 
 } // namespace
 
 bool has_pcre() { return library() != nullptr; }
+
+bool use_pcre2(bool on) {
+	if (g_pcre != nullptr) {
+		g_pcre->drop(g_pcre->compiled);
+		g_pcre->drop(g_pcre->condition);
+		tl::destroy(g_pcre);
+	}
+	g_pcre = tl::make<pcre_library>();
+	g_pcre->skip_old = on;
+	return g_pcre->open() && g_pcre->has_new() == on;
+}
 
 int match_pcre_condition(shell_state& state, std::string_view text, std::string_view pattern) {
 	pcre_library* const pcre = library();

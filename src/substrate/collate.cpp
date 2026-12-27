@@ -1,6 +1,7 @@
 #include "substrate/collate.h"
 
 #include <cstdlib>
+#include <span>
 #include "leshtl/small_string.h"
 
 namespace lesh::collate {
@@ -69,21 +70,46 @@ template <std::size_t N>
 	return resolve(held, kKeys, LC_COLLATE_MASK | LC_CTYPE_MASK);
 }
 
+namespace {
+struct held_category {
+	int mask = 0;
+	::locale_t resolved = nullptr;
+	lesh::tl::small_string name;
+};
+// CTYPE, NUMERIC, MESSAGES, MONETARY and TIME.
+std::span<held_category, 5> categories() noexcept {
+	static held_category held[5];
+	return held;
+}
+} // namespace
+
+void forget_categories() noexcept {
+	for (held_category& k : categories())
+		k.mask = 0;
+}
+
 ::locale_t category(int mask, std::string_view name) noexcept {
-	static ::locale_t resolved = nullptr;
-	static int held_mask = 0;
-	static lesh::tl::small_string held_name;
-	if (held_mask == mask && held_name == name)
-		return resolved;
-	if (resolved != nullptr)
-		::freelocale(resolved);
-	held_mask = mask;
-	held_name.assign(name);
-	resolved = name.empty() ? nullptr
-	                        : ::newlocale(mask, held_name.c_str(), static_cast<::locale_t>(nullptr));
-	if (resolved == nullptr)
-		resolved = ::newlocale(LC_ALL_MASK, "C", static_cast<::locale_t>(nullptr));
-	return resolved;
+	held_category* k = categories().data();
+	while (k->mask != 0 && k->mask != mask)
+		++k;
+	if (k->mask == 0) {
+		k->mask = mask;
+		k->name.clear();
+		if (k->resolved != nullptr)
+			::freelocale(k->resolved);
+		k->resolved = ::newlocale(mask, "", static_cast<::locale_t>(nullptr));
+		if (k->resolved == nullptr)
+			k->resolved = ::newlocale(LC_ALL_MASK, "C", static_cast<::locale_t>(nullptr));
+	}
+	if (name.empty() || k->name == name)
+		return k->resolved;
+	k->name.assign(name);
+	if (const ::locale_t next = ::newlocale(mask, k->name.c_str(), static_cast<::locale_t>(nullptr));
+	    next != nullptr) {
+		::freelocale(k->resolved);
+		k->resolved = next;
+	}
+	return k->resolved;
 }
 
 ::locale_t matching(std::string_view name) noexcept {
