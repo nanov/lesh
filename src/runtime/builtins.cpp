@@ -49,8 +49,8 @@
 
 namespace lesh::runtime {
 
-bool stat_operand(const char* path, struct stat& into) noexcept {
-	if (std::strncmp(path, "/dev/fd/", 8) == 0) [[unlikely]] {
+bool stat_device_operand(const char* path, struct stat& into) noexcept {
+	if (std::strncmp(path, "/dev/fd/", 8) == 0) {
 		const char* const digits = path + 8;
 		const std::string_view text{digits};
 		int fd = -1;

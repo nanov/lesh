@@ -1790,6 +1790,11 @@ void print_alias(const shell_state& state, std::string_view name, std::string_vi
 // The file a test's operand names: false when there is none. `/dev/fd/N` is
 // asked of the descriptor, as zsh asks it: macOS fails a stat of that
 // name, N open, while another process looks the same one up (#497).
-[[nodiscard]] bool stat_operand(const char* path, struct stat& into) noexcept;
+[[nodiscard]] bool stat_device_operand(const char* path, struct stat& into) noexcept;
+[[nodiscard]] inline bool stat_operand(const char* path, struct stat& into) noexcept {
+	if (path[0] == '/' && path[1] == 'd') [[unlikely]]
+		return stat_device_operand(path, into);
+	return ::stat(path, &into) == 0;
+}
 
 } // namespace lesh::runtime
