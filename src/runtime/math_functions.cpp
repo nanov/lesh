@@ -8,7 +8,7 @@
 #include "runtime/pattern.h"
 #include "runtime/shell_state.h"
 #include "runtime/zsh_tables.h"
-#include "substrate/char_utils.h"
+#include "substrate/shell_name.h"
 
 #include <algorithm>
 #include <charconv>
@@ -75,15 +75,6 @@ bool parse_whole_number(const char* text, int& out) noexcept {
 	return r.ec == std::errc{} && r.ptr == all.data() + all.size();
 }
 
-bool is_math_name(std::string_view name) noexcept {
-	if (name.empty() || (name[0] >= '0' && name[0] <= '9'))
-		return false;
-	for (const char c : name)
-		if (!string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)))
-			return false;
-	return true;
-}
-
 // The line that defines it, with the counts zsh's listmathfunc writes: the
 // maximum only when it is not what the minimum alone would give.
 void put_math(output_sink& out, const math_function& f) {
@@ -134,7 +125,7 @@ int math_functions(shell_state& state, char** operands, bool remove, bool string
 	math_function f;
 	f.name.assign(std::string_view{operands[0]});
 	f.string = string;
-	if (!is_math_name(f.name.view()))
+	if (!shell_name::is(f.name.view()))
 		return refuse("-M %s: bad math function name", operands[0]);
 	if (string)
 		f.min = f.max = 1;

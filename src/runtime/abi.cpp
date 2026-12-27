@@ -2,6 +2,7 @@
 
 #include "runtime/builtins.h"
 #include "runtime/shell_state.h"
+#include "substrate/shell_name.h"
 
 #include <cstring>
 #include <iterator>
@@ -21,17 +22,6 @@ uint64_t g_crossings = 0;
 
 std::string_view view(const char* data, size_t length) noexcept {
 	return length == 0 ? std::string_view{} : std::string_view{data, length};
-}
-
-// A shell NAME (XCU 3.235): a letter or underscore, then letters, digits and
-// underscores. ASCII only, whatever the locale says.
-bool is_name(std::string_view name) noexcept {
-	if (name.empty() || (name[0] >= '0' && name[0] <= '9'))
-		return false;
-	for (const char c : name)
-		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
-			return false;
-	return true;
 }
 
 // `alias NAME=value` takes a name up to its first `=`, so a name holding one
@@ -90,7 +80,7 @@ int32_t set_variables(lesh_shell* shell, const char* const* names, const size_t*
 	for (size_t i = 0; i < count; ++i) {
 		const std::string_view name = entry(names, name_lens, i);
 		int32_t result = LESH_OK;
-		if (!is_name(name)) {
+		if (!shell_name::is(name)) {
 			result = LESH_ERR_INVAL;
 		} else if (values[i] == nullptr) {
 			if (!state.unset(name))

@@ -80,3 +80,13 @@ re='a+'; [[ xaay =~ $re ]]; echo $?
 
 --- errexit sees a false conditional
 set -e; [[ a == b ]] || echo tested; [[ a == b ]]; echo not reached
+
+--- [[ -v ]] of what is no name is false
+[[ -v 'a b' ]]; echo $?; [[ -v 1a ]]; echo $?
+
+--- [[ -v ]] of signs, numbers and the empty text (#499)
+for x in '' @ '*' '?' '$' - '!' '#' _ % ' ' . = '~' '^' + : 0 1 1a '#a' '${a}' a=b; do [[ -v $x ]]; echo "$x $?"; done
+set -- x y; for x in @ '*' 1 2 3 '1[1]' '@[2]' '*[1]'; do [[ -v $x ]]; echo "$x $?"; done
+
+--- [[ -v ]] of an element, and of brackets that do not close (#499)
+a=(1 2); s=x; for x in 'a[' 'a[1' 'a[]' 'a[1]' 'a[9]' 'a[1]x' 'a[1][1]' 'a[@]' 's[0]' 's[1]' 's['; do [[ -v $x ]]; echo "$x $?"; done

@@ -1234,7 +1234,6 @@ void restore_bash_set_options(shell_state& state, uint32_t on);
 enum class builtin_choice : uint8_t { all, enabled, disabled };
 void list_bash_builtins(const shell_state& state, builtin_choice which,
                         lesh::tl::vector<std::string_view>& into);
-[[nodiscard]] bool names_a_variable(std::string_view text) noexcept;
 // $SHELLOPTS or $BASHOPTS as the environment brought it: each name turned on.
 void take_bash_option_list(shell_state& state, bool set_names, std::string_view list);
 // One shopt option (a row of shopt::kTable), and the listing of all.

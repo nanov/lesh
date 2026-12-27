@@ -4,7 +4,7 @@
 # value to be a pattern. Doubled, `${==x}` and `${~~x}` turn the option off
 # for the one expansion. Everything inside the expansion sees the switch: a
 # default word, a subscript, an operator's result. Unbraced, the forms are
-# text under posixidentifiers - the sh, ksh and bash presets - as in dash and
+# text in the sh, ksh and bash presets (no zshexpansion), as in dash and
 # bash; zsh reads them in every emulation.
 
 --- `=` splits one expansion on IFS

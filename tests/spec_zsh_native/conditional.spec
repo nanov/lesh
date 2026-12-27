@@ -153,3 +153,10 @@ done
 
 --- test ! -a !; echo $?; test ! -o !; echo $?; test ! -a ! -a !; echo $?;
 test ! -a !; echo $?; test ! -o !; echo $?; test ! -a ! -a !; echo $?; test ! -a ''; echo $?; test '' -o !; echo $?; [ ! = ! ]; echo $?; [ ! ! ]; echo $?; [ ! '' -a ! '' ]; echo $?; [ ! -a -f ]; echo $?; [ ! -f ]; echo $?
+
+--- [[ -v ]] of what is no name is false
+[[ -v 'a b' ]]; print $?; [[ -v 1a ]]; print $?; a=1; [[ -v a% ]]; print $?
+
+--- [[ -v ]] of signs, numbers and the empty text (#499)
+for x in '' @ '*' '?' '$' - '!' '#' _ % ' ' . = '~' '^' + 0 1 2 01 1a '${a}' a=b '(P)a'; do [[ -v $x ]]; print -r -- "$x $?"; done
+set -- x y; for x in @ '*' 1 2 3 '1[1]' '@[2]' '@[3]' '@[-1]' '@[1,2]' '*[1]' 'argv[2]'; do [[ -v $x ]]; print -r -- "$x $?"; done

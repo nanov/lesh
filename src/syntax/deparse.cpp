@@ -1,6 +1,7 @@
 #include "syntax/deparse.h"
 
 #include "leshtl/vector.h"
+#include "substrate/shell_name.h"
 #include "substrate/stack_room.h"
 #include "syntax/token.h"
 
@@ -70,21 +71,12 @@ void put_unquoted(tl::string& out, std::string_view text) {
 	}
 }
 
-[[nodiscard]] constexpr bool is_name_start(char c) noexcept {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-[[nodiscard]] constexpr bool is_name_char(char c) noexcept {
-	return is_name_start(c) || (c >= '0' && c <= '9');
-}
-
 // `name=...`, `name+=...` or `name[sub]=...`, the shape an operand of
 // `typeset` takes when it assigns.
 [[nodiscard]] bool assigns(std::string_view text) noexcept {
-	if (text.empty() || !is_name_start(text[0]))
+	if (!shell_name::starts(text))
 		return false;
-	size_t i = 1;
-	while (i < text.size() && is_name_char(text[i]))
-		++i;
+	size_t i = shell_name::end(text);
 	if (i < text.size() && text[i] == '[') {
 		const size_t close = text.find(']', i);
 		if (close == std::string_view::npos)

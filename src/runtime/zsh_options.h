@@ -18,7 +18,7 @@
 // shell_state (ADR-0015). zsh's alternative spellings (`dotglob`, ...) are
 // not rows: setopt resolves them first.
 //
-// lesh adds two presets to zsh's four, bash and lesh, and eight options of its
+// lesh adds two presets to zsh's four, bash and lesh, and nine options of its
 // own (kLeshTable): every behavioural difference between the presets is an
 // option, and a preset only sets options (ADR-0018).
 //
@@ -188,11 +188,14 @@ static_assert(std::all_of(kTable.begin(), kTable.end(), [](const zsh_option& o) 
 //   rematchquoteliteral  a quoted byte in a `=~` operand matches itself
 //   zsharithmetic        floating point, `#c` and `[#16]`: zsh's arithmetic
 //   zshdiagnostics       diagnostics in zsh's form, `(eval):1: ...`
-inline constexpr std::array<zsh_option, 8> kLeshTable = {{
+//   zshexpansion         zsh's expansion: `${x:t}`, `$=x`, `$~x`, `$+x`, `$[1+1]`,
+//                        a NUL kept in `$( )`, an empty last field when a value
+//                        ends at a separator
+inline constexpr std::array<zsh_option, 9> kLeshTable = {{
 	{"basharrays", B|E}, {"errorabort", Z|K|C|B|L|E}, {"lastpipe", Z|K|C|L|E},
 	{"newerthanmissing", S|K|B|E}, {"rematcherrorstatus", B|E},
 	{"rematchquoteliteral", B|E}, {"zsharithmetic", Z|K|C|L|E},
-	{"zshdiagnostics", Z|K|C|L|E},
+	{"zshdiagnostics", Z|K|C|L|E}, {"zshexpansion", Z|C|L|E},
 }};
 static_assert(std::is_sorted(kLeshTable.begin(), kLeshTable.end(),
                              [](const zsh_option& a, const zsh_option& b) { return a.name < b.name; }));
@@ -283,7 +286,7 @@ enum class opt : uint8_t {
 	shwordsplit,          // an unquoted expansion splits on IFS (#336)
 	globsubst,            // an expansion's value is a pattern (#337)
 	ksharrays,            // 0-based subscripts, `$f` is `${f[0]}`, `$f[1]` is `$f` then `[1]`
-	posixidentifiers,     // `$#f` is `$#` then `f`
+	posixidentifiers,     // names are ASCII, and `$#f` is `$#` then `f`
 	posixbuiltins,        // `readonly` is the POSIX special builtin
 	bashrematch,          // `=~` fills BASH_REMATCH, not MATCH/match
 	casematch,            // `=~` is case-sensitive
@@ -329,7 +332,6 @@ enum class opt : uint8_t {
 	chaselinks,           // `cd` is `cd -P` unless -L is given
 	pushdignoredups,      // pushing a directory removes an older copy of it
 	pushdminus,           // pushd's and popd's `+N` and `-N` trade meanings
-	pushdsilent,          // pushd and popd never print the stack
 	pushdtohome,          // `pushd` without an operand is `pushd $HOME`
 	posixcd,              // `cd +N` and `cd -N` are not stack entries (#415)
 	// Pathname expansion's, read once a word has proved to be a pattern.
@@ -357,6 +359,7 @@ enum class opt : uint8_t {
 	kshzerosubscript,     // subscript 0 is the first element, not nothing
 	globassign,           // an assignment's value is globbed (#395)
 	caseglob,             // pathname expansion is case-sensitive (#469)
+	zshexpansion,         // `${x:t}`, `$=x`, `$~x`, `$+x`, `$[1+1]` (#499)
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
@@ -367,11 +370,11 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"bsdecho", "octalzeroes", "cprecedences", "nomatch", "nullglob",
 	"cshnullglob", "equals", "shortloops", "shortrepeat", "basharrays", "zsharithmetic",
 	"autocd", "autopushd", "cdablevars", "chasedots", "chaselinks", "pushdignoredups",
-	"pushdminus", "pushdsilent", "pushdtohome", "posixcd", "globdots", "markdirs", "numericglobsort",
+	"pushdminus", "pushdtohome", "posixcd", "globdots", "markdirs", "numericglobsort",
 	"errreturn", "printexitvalue", "appendcreate", "braceccl", "rcexpandparam", "rcquotes",
 	"aliases", "localloops", "posixtraps", "extendedglob", "kshglob", "bareglobqual",
 	"badpattern", "clobberempty", "shnullcmd", "kshzerosubscript", "globassign",
-	"caseglob",
+	"caseglob", "zshexpansion",
 };
 static_assert(kOptNames.size() <= 63);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),

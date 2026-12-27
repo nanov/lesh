@@ -35,6 +35,7 @@
 #include "runtime/shell_state.h"
 #include "runtime/shopt.h"
 #include "substrate/numeric.h"
+#include "substrate/shell_name.h"
 #include "leshtl/decimal.h"
 
 #include <algorithm>
@@ -50,16 +51,6 @@
 namespace lesh::runtime {
 
 namespace {
-
-// A POSIX name, as `export` and `getopts` test it.
-bool is_name(std::string_view text) noexcept {
-	if (text.empty() || (text[0] >= '0' && text[0] <= '9'))
-		return false;
-	for (const char c : text)
-		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
-			return false;
-	return true;
-}
 
 using attr = shell_state::attribute;
 
@@ -894,7 +885,7 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 				one.has_value = true;
 			}
 		}
-		if (!is_name(one.name) || (one.op != nullptr && one.op->subscripted)) {
+		if (!shell_name::is(one.name) || (one.op != nullptr && one.op->subscripted)) {
 			complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()), arg.data());
 			return 1;
 		}
@@ -1201,7 +1192,7 @@ void list_bash_variables(const shell_state& state, output_sink& out) {
 	const char* format = in_bash ? "`%.*s': not a valid identifier" : "%.*s: bad variable name";
 	// zsh's `{X}` is a redirection's fd variable, which a declaration cannot hold.
 	if (name.size() > 2 && name.front() == '{' && name.back() == '}' &&
-	    is_name(name.substr(1, name.size() - 2)))
+	    shell_name::is(name.substr(1, name.size() - 2)))
 		format = "not valid in this context: %.*s";
 	complain(state, who, format, static_cast<int>(arg.size()), arg.data());
 	return false;
@@ -1527,7 +1518,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			         name.data());
 			return kAborts;
 		}
-		if (!is_name(name) && op == nullptr && name.size() > 2 && name.back() == ']')
+		if (!shell_name::is(name) && op == nullptr && name.size() > 2 && name.back() == ']')
 			[[unlikely]] {
 			// `typeset "h[key]=v"`, quoted so no assignment was parsed: the
 			// text between the brackets is the key as it stands (#394), or a
@@ -1538,7 +1529,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				bracket == std::string_view::npos
 					? std::string_view{}
 					: name.substr(bracket + 1, name.size() - bracket - 2);
-			if (bracket != std::string_view::npos && is_name(base) && !state.is_hash(base) &&
+			if (bracket != std::string_view::npos && shell_name::is(base) && !state.is_hash(base) &&
 			    state.opts().on(zsh_opt::opt::basharrays)) {
 				// bash: arithmetic, and without a value the array alone.
 				const tl::string text = has_value ? state.subscript_text(sub) : tl::string{};
@@ -1555,7 +1546,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				                            make_local, o));
 				continue;
 			}
-			if (bracket != std::string_view::npos && is_name(base)) {
+			if (bracket != std::string_view::npos && shell_name::is(base)) {
 				int64_t index = 0;
 				const auto parsed = std::from_chars(sub.data(), sub.data() + sub.size(), index);
 				bool numeric = parsed.ec == std::errc{} && parsed.ptr == sub.data() + sub.size();
@@ -1598,12 +1589,12 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				}
 			}
 		}
-		if (!is_name(name)) {
+		if (!shell_name::is(name)) {
 			if (state.like_zsh() && arg == "-")
 				continue;  // zsh ends the options at it, as at `--`
 			if (state.like_zsh() && !(name.size() > 2 && name.front() == '{' &&
 			                          name.back() == '}' &&
-			                          is_name(name.substr(1, name.size() - 2))))
+			                          shell_name::is(name.substr(1, name.size() - 2))))
 				return refuse_name(state, who, name);
 			if (takes_or_refuses_word(state, who, name, arg))
 				continue;

@@ -9,8 +9,8 @@
 #include "runtime/diagnostic.h"
 #include "runtime/shell_state.h"
 #include "runtime/signals.h"
-#include "substrate/char_utils.h"
 #include "substrate/numeric.h"
+#include "substrate/shell_name.h"
 
 #include <algorithm>
 #include <array>
@@ -33,13 +33,6 @@ std::int64_t leading_number(const char*& text) {
 		return -1;
 	text += digits.size();
 	return std::min<std::int64_t>(parse_integer(digits, numeric_site::module_number).value, INT32_MAX);
-}
-
-bool is_name(std::string_view text) noexcept {
-	return !text.empty() && (text[0] < '0' || text[0] > '9') &&
-	       std::all_of(text.begin(), text.end(), [](char c) {
-		       return string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
-	       });
 }
 
 builtin_result wrong(const char* what, const char* text) {
@@ -102,7 +95,7 @@ builtin_result builtin_zselect(shell_state& state, char** argv) {
 				if (*value != '\0')
 					return wrong("garbage after -t argument: ", value);
 			} else {
-				if (!is_name(value))
+				if (!shell_name::is(value))
 					return wrong("invalid array name: ", value);
 				(letter == 'a' ? array : hash) = value;
 			}

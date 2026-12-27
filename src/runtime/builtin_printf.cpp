@@ -74,9 +74,9 @@
 #include "runtime/print_engine.h"
 #include "runtime/shell_state.h"
 #include "substrate/args.h"
-#include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
+#include "substrate/shell_name.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -101,16 +101,6 @@ struct printf_opts {
 constexpr auto kPrintf = args::spec<printf_opts>(
 	args::option{'v', args::field<&printf_opts::var>, args::value("VAR")}
 		.help("assign the output to VAR instead of writing it"));
-
-bool is_variable_name(std::string_view text) {
-	if (text.empty() ||
-	    !string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[0])))
-		return false;
-	for (const char c : text.substr(1))
-		if (!string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)))
-			return false;
-	return true;
-}
 
 // WHERE THE BYTES GO: standard output, the capture buffer of a `$( )` running
 // in the shell (#291), or the string `-v` assigns from.
@@ -964,7 +954,7 @@ pass run_format(engine& e, const char* format, sink& out) {
 					const char* name = argument();
 					if (name == nullptr)
 						break;
-					if (!is_variable_name(name)) {
+					if (!shell_name::is(name)) {
 						warn(e, false, "not an identifier: %s", name);
 						e.status = 1;
 						break;
@@ -1061,7 +1051,7 @@ bool assign_printed(shell_state& state, std::string_view who, std::string_view n
 	if (tl::memory_limit::passed()) [[unlikely]]
 		return false;  // the text is not whole, and the boundary reports it
 	note_value(text.view());
-	if (!is_variable_name(name)) {
+	if (!shell_name::is(name)) {
 		if (state.opts().on(zsh_opt::opt::zshdiagnostics))
 			report_zsh({}, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
 		else
@@ -1128,10 +1118,10 @@ builtin_result builtin_printf(shell_state& state, char** argv) {
 	// bash's `printf -v 'a[1]'` and `-v 'h[key]'` (#469).
 	const bool element = assigning && var.ends_with(']') &&
 	                     state.current_emulation().shell == emulation::bash;
-	const bool place = assigning && !element && state.like_zsh() && !is_variable_name(var);
+	const bool place = assigning && !element && state.like_zsh() && !shell_name::is(var);
 	if (place && !names_parameter({}, var.data()))
 		return {1, control_flow::exit_shell, 1, failure_kind::aborts};
-	if (assigning && !element && !place && !is_variable_name(var)) {
+	if (assigning && !element && !place && !shell_name::is(var)) {
 		report("printf: %.*s: bad variable name", static_cast<int>(var.size()), var.data());
 		return {kUsage};
 	}

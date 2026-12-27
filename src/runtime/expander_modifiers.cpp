@@ -19,9 +19,9 @@
 #include "runtime/diagnostic.h"
 #include "runtime/modifiers.h"
 
-#include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
+#include "substrate/shell_name.h"
 
 #include "syntax/lexer.h"
 
@@ -75,16 +75,6 @@ size_t operand_end(std::string_view text, size_t at, std::string_view delimiter)
 		}
 	}
 	return std::string_view::npos;
-}
-
-bool is_variable_name(std::string_view name) noexcept {
-	if (name.empty() ||
-	    !string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(name[0])))
-		return false;
-	for (const char c : name)
-		if (!string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)))
-			return false;
-	return true;
 }
 
 constexpr bool is_blank(char c) noexcept { return c == ' ' || c == '\t' || c == '\n'; }
@@ -471,11 +461,11 @@ size_t expander::modifiers_end(std::string_view text, size_t at) const noexcept 
 [[gnu::noinline]] size_t expander::expand_unbraced_modified(
 	std::string_view text, size_t end, std::string_view name, expand_context ctx,
 	tl::arena_array<std::string_view>& out, expansion_status& status) noexcept {
-	if (_options.on(zsh_opt::opt::ksharrays) || !modifiers_on())
+	if (_options.on(zsh_opt::opt::ksharrays) || !zsh_expansion())
 		return 0;
 	size_t at = end;
 	if (text[at] == '[') {
-		if (!is_variable_name(name))
+		if (!shell_name::is(name))
 			return 0;
 		const uint32_t close =
 			syntax::subscript_end(text, static_cast<uint32_t>(at), ctx.double_quoted);

@@ -6,6 +6,7 @@
 #include "runtime/pattern.h"
 #include "runtime/zpattern.h"
 #include "substrate/numeric.h"
+#include "substrate/shell_name.h"
 
 #include <algorithm>
 #include <cstring>
@@ -1032,10 +1033,7 @@ const char* parse_glob_qualifiers(tl::arena_blocks& blocks, std::string_view tex
 		if (c == 'e')
 			return delimited(out);
 		const size_t start = i;
-		while (i < text.size() && ((text[i] >= '0' && text[i] <= '9') || text[i] == '_' ||
-		                           ((text[i] | 0x20) >= 'a' && (text[i] | 0x20) <= 'z') ||
-		                           static_cast<unsigned char>(text[i]) >= 0x80))
-			++i;
+		i = shell_name::end(text, i);
 		out = text.substr(start, i - start);
 		return !out.empty();
 	};

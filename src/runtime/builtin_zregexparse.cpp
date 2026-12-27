@@ -13,11 +13,10 @@
 #include "runtime/expander.h"
 #include "runtime/shell_state.h"
 #include "runtime/zpattern.h"
-#include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
+#include "substrate/shell_name.h"
 #include "substrate/stack_room.h"
 
-#include <algorithm>
 #include <cstring>
 
 namespace lesh::runtime {
@@ -209,13 +208,6 @@ private:
 	tl::vector<regex_state>& _states;
 };
 
-bool is_name(std::string_view text) noexcept {
-	return !text.empty() && (text[0] < '0' || text[0] > '9') &&
-	       std::all_of(text.begin(), text.end(), [](char c) {
-		       return string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
-	       });
-}
-
 } // namespace
 
 int run_zregexparse(shell_state& state, char** argv, bool (*run)(void*, std::string_view, int&),
@@ -242,7 +234,7 @@ int run_zregexparse(shell_state& state, char** argv, bool (*run)(void*, std::str
 	const std::string_view from_name{args[0]};
 	const std::string_view to_name{args[1]};
 	for (const std::string_view name : {from_name, to_name})
-		if (!is_name(name)) {
+		if (!shell_name::is(name)) {
 			report_zsh({}, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
 			return 1;
 		}

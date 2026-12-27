@@ -9,7 +9,7 @@
 #include "runtime/pattern.h"
 #include "runtime/shell_state.h"
 #include "runtime/zsh_tables.h"
-#include "substrate/char_utils.h"
+#include "substrate/shell_name.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -43,15 +43,6 @@ void put_in(zsh_tables& tables, std::string_view name, std::string_view path,
 		return;
 	}
 	(void)tables.directories.insert(at, named_directory{name, path, source});
-}
-
-bool is_parameter_name(std::string_view text) noexcept {
-	if (text.empty() || !string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[0])))
-		return false;
-	for (const char c : text)
-		if (!string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)))
-			return false;
-	return true;
 }
 
 // zsh keeps a parameter's or a user's directory without its final slashes.
@@ -103,7 +94,7 @@ void shell_state::clear_named_directories() {
 // begins with a slash.
 bool shell_state::absolute_parameter(std::string_view name, std::string_view& path) const {
 	parameter_value v;
-	if (!is_parameter_name(name) || !lookup_value(name, v) || v.is_array || v.scalar.empty() ||
+	if (!shell_name::is(name) || !lookup_value(name, v) || v.is_array || v.scalar.empty() ||
 	    v.scalar[0] != '/')
 		return false;
 	path = v.scalar;

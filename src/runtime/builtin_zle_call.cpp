@@ -13,6 +13,7 @@
 #include "runtime/zle.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
+#include "substrate/shell_name.h"
 
 #include <algorithm>
 #include <charconv>
@@ -571,12 +572,7 @@ builtin_result builtin_vared(shell_state& state, char** argv) {
 	const std::string_view name{*at};
 	const std::string_view bare = name.substr(0, name.find('['));
 	const bool element = bare.size() != name.size();
-	bool legal = !bare.empty() && !(bare[0] >= '0' && bare[0] <= '9') &&
-	             (!element || name.ends_with(']'));
-	for (const char c : bare)
-		legal = legal && (c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-		                  (c >= 'A' && c <= 'Z'));
-	if (!legal) {
+	if (!shell_name::is(bare) || (element && !name.ends_with(']'))) {
 		report_zsh(kVared, "invalid parameter name: %s", *at);
 		return {1};
 	}

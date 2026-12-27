@@ -7,8 +7,8 @@
 #include "runtime/shell_state.h"
 #include "runtime/zsh_modules.h"
 #include "runtime/zsh_tables.h"
-#include "substrate/char_utils.h"
 #include "substrate/numeric.h"
+#include "substrate/shell_name.h"
 
 #include <algorithm>
 #include <cmath>
@@ -109,10 +109,7 @@ bool shell_state::random_48(std::string_view name, double& out) {
 		seed = writable_zsh_tables().random_seed;
 		seeded = (seed[0] | seed[1] | seed[2]) != 0;
 	} else {
-		bool ok = string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(name[0]));
-		for (const char c : name)
-			ok = ok && string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
-		if (!ok) {
+		if (!shell_name::is(name)) {
 			report_zsh({}, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
 			return false;
 		}

@@ -7,7 +7,7 @@
 #include "runtime/shell_state.h"
 #include "runtime/zsh_modules.h"
 #include "runtime/zsh_tables.h"
-#include "substrate/char_utils.h"
+#include "substrate/shell_name.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -65,14 +65,6 @@ builtin_result refused(std::string_view name) {
 	return {1};
 }
 
-bool is_plain_name(std::string_view name) noexcept {
-	bool ok = !name.empty() &&
-	          string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(name[0]));
-	for (const char c : name)
-		ok = ok && string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
-	return ok;
-}
-
 bool is_positional(std::string_view name) noexcept {
 	return !name.empty() && name.find_first_not_of("0123456789") == std::string_view::npos;
 }
@@ -80,12 +72,12 @@ bool is_positional(std::string_view name) noexcept {
 // Where the `[` of `name[subscript]` is, or npos.
 std::size_t subscript_start(std::string_view name) noexcept {
 	const std::size_t at = name.ends_with(']') ? name.find('[') : std::string_view::npos;
-	return at != std::string_view::npos && at + 2 < name.size() && is_plain_name(name.substr(0, at))
+	return at != std::string_view::npos && at + 2 < name.size() && shell_name::is(name.substr(0, at))
 	           ? at : std::string_view::npos;
 }
 
 bool named_well(std::string_view name, std::string_view who = {}) {
-	if (is_plain_name(name))
+	if (shell_name::is(name))
 		return true;
 	report_zsh(who, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
 	return false;
@@ -94,7 +86,7 @@ bool named_well(std::string_view name, std::string_view who = {}) {
 } // namespace
 
 bool is_parameter_place(std::string_view name) noexcept {
-	return is_positional(name) || is_plain_name(name.substr(0, subscript_start(name)));
+	return is_positional(name) || shell_name::is(name.substr(0, subscript_start(name)));
 }
 
 bool names_parameter(std::string_view who, const char* name) {

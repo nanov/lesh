@@ -11,9 +11,9 @@
 #include "runtime/pattern.h"
 #include "runtime/zle.h"
 #include "substrate/args.h"
-#include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
+#include "substrate/shell_name.h"
 #include "substrate/stack_room.h"
 #include "leshtl/clock.h"
 #include "leshtl/decimal.h"
@@ -70,11 +70,9 @@ size_t argc_of(char** argv) noexcept {
 	return n;
 }
 
-// Both are defined further down, beside the builtin that first needed them: the
-// quoting grew with `trap`'s re-inputtable listing and the name test with
-// `getopts`. `export` and `readonly` need both, and they come first in the file.
+// Defined further down, beside `trap`'s re-inputtable listing. `export` and
+// `readonly` need it, and they come first in the file.
 void print_single_quoted(std::string_view text);
-bool is_name(std::string_view text);
 
 // --- regular builtins --------------------------------------------------------
 
@@ -898,7 +896,7 @@ bool test_variable(const shell_state& state, std::string_view text) {
 		if (array && !t_test_zsh)
 			return state.is_hash(name) ? state.lookup_key(name, "0", ignored)
 			                           : state.has_element(name, 0);
-		return array || state.lookup(name, ignored) || (name.size() == 1 && !is_name(name));
+		return array || state.lookup(name, ignored) || (name.size() == 1 && !shell_name::is(name));
 	}
 	// The key as the subscript spells it: a parameter, or the text.
 	const auto key = [&state](std::string_view raw) {
@@ -908,7 +906,7 @@ bool test_variable(const shell_state& state, std::string_view text) {
 		if (inner.size() > 2 && inner.front() == '{' && inner.back() == '}')
 			inner = inner.substr(1, inner.size() - 2);
 		std::string_view value;
-		return is_name(inner) && state.lookup(inner, value) ? value : raw;
+		return shell_name::is(inner) && state.lookup(inner, value) ? value : raw;
 	};
 	if (state.is_hash(name))
 		return state.lookup_key(name, key(subscript), ignored);
@@ -1446,7 +1444,8 @@ stack_options read_stack_options(char** argv, size_t& at) {
 // Whether pushd and popd print the stack after a move: interactively, unless
 // pushdsilent.
 bool stack_announced(const shell_state& state) noexcept {
-	return state.interactive() && !state.opts().on(zsh_opt::opt::pushdsilent);
+	static constexpr auto silent = static_cast<size_t>(zsh_opt::row("pushdsilent"));
+	return state.interactive() && !state.zsh_option_on(silent);
 }
 
 // The status pushd and popd answer once they moved: 0, or the status the
@@ -2254,7 +2253,7 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 		const std::string_view arg = state.argument(argv[i]);
 		const size_t eq = arg.find('=');
 		const std::string_view name = arg.substr(0, eq);
-		if (!is_name(name))
+		if (!shell_name::is(name))
 			return refuse_name(state, keyword, name);
 		state.keep_temporary(name);
 		if (eq != std::string_view::npos) {
@@ -2548,7 +2547,7 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 		// diagnose it too.
 		//
 		// THE RULE WAS ALREADY WRITTEN TWO FUNCTIONS ABOVE. run_declaration refuses
-		// exactly this word for `export` and `readonly`, with is_name and this
+		// exactly this word for `export` and `readonly`, with shell_name::is and this
 		// wording, and `unset` is the third utility whose operand POSIX spells NAME.
 		// Sharing the predicate is the whole of the fix; a second spelling of "is
 		// this a name" is what #63 was opened to end.
@@ -2564,13 +2563,13 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			const std::string_view operand{argv[i]};
 			const auto open = static_cast<size_t>(bracket - argv[i]);
 			const std::string_view name = operand.substr(0, open);
-			if (operand.back() == ']' && is_name(name) && state.like_zsh() && !state.is_hash(name)) {
+			if (operand.back() == ']' && shell_name::is(name) && state.like_zsh() && !state.is_hash(name)) {
 				if (!zsh_unset_element(state, name, operand.substr(open + 1, operand.size() - open - 2)))
 					status = 1;
 				continue;
 			}
 			// A hash's subscript is its key, as written (#365): `unset 'h[a b]'`.
-			if (operand.back() == ']' && is_name(name) && state.is_hash(name)) [[unlikely]] {
+			if (operand.back() == ']' && shell_name::is(name) && state.is_hash(name)) [[unlikely]] {
 				const std::string_view key = operand.substr(open + 1, operand.size() - open - 2);
 				// bash expands it once more: `unset 'h["$k"]'`.
 				if (state.current_emulation().shell == emulation::bash
@@ -2581,7 +2580,7 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 				}
 				continue;
 			}
-			if (operand.back() == ']' && is_name(name) &&
+			if (operand.back() == ']' && shell_name::is(name) &&
 			    state.opts().on(zsh_opt::opt::basharrays)) {
 				const tl::string sub =
 					state.subscript_text(operand.substr(open + 1, operand.size() - open - 2));
@@ -2593,7 +2592,7 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 				status = std::max(status, one);
 				continue;
 			}
-			if (operand.back() == ']' && is_name(name) && state.is_array(name)) {
+			if (operand.back() == ']' && shell_name::is(name) && state.is_array(name)) {
 				const arithmetic_result r =
 					evaluate(operand.substr(open + 1, operand.size() - open - 2), state);
 				if (!r.ok) {
@@ -2608,7 +2607,7 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 				continue;
 			}
 		}
-		if (!is_name(argv[i]))
+		if (!shell_name::is(argv[i]))
 			return refuse_name(state, "unset", argv[i]);
 		// POSIX: unsetting a readonly variable is an error, and `unset` is a special
 		// builtin, so it takes a non-interactive shell down with it. Two cases in
@@ -2838,7 +2837,7 @@ void print_variables(const shell_state& state) {
 // the old elements is the plain way to keep the ones `+A` does not replace.
 builtin_result set_array_operand(shell_state& state, char** argv) {
 	const std::string_view name{argv[2]};
-	if (!is_name(name)) {
+	if (!shell_name::is(name)) {
 		report("set: %s: not an identifier", argv[2]);
 		return {1};
 	}
@@ -4844,7 +4843,7 @@ builtin_result bash_read(shell_state& state, char** argv) {
 	if (o.fd.data() != nullptr && (fd = descriptor_of("read", o.fd)) < 0)
 		return {1};
 	if (o.array.data() != nullptr) {
-		if (!is_name(o.array))
+		if (!shell_name::is(o.array))
 			return refuse_name(state, "read", o.array);
 		if (state.is_hash(o.array))
 			return refuse(o.array, "not an indexed array");
@@ -5113,7 +5112,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		const bool yes = got.view() == "y" || got.view() == "Y";
 		const std::string_view value = !parsed.opts.query ? got.view() : yes ? "y" : "n";
 		note_value(value);
-		if (like_zsh && !is_name(target))
+		if (like_zsh && !shell_name::is(target))
 			return give_scalar(state, target, value,
 			                   parsed.opts.query ? (yes ? 0 : 1) : (read == want ? 0 : 1));
 		if (!state.set(target, value)) {
@@ -5255,7 +5254,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		echo_value(value);
 		if (assign_none && like_zsh) [[unlikely]]
 			continue;
-		if (!is_name(name)) {
+		if (!shell_name::is(name)) {
 			if (!like_zsh)
 				return refuse_name(state, "read", name);
 			// zsh's `read 2`, `read 'a[3]'` and `read 'h[key]'`.
@@ -5271,20 +5270,6 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	return {status};
 }
 
-// True for a POSIX name: `[A-Za-z_][A-Za-z0-9_]*`. `getopts` writes through this
-// operand, so a name the shell could never assign has to be refused rather than
-// stored under a key no expansion can reach.
-bool is_name(std::string_view text) {
-	if (text.empty())
-		return false;
-	if (!lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[0])))
-		return false;
-	for (const char c : text.substr(1))
-		if (!lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)))
-			return false;
-	return true;
-}
-
 } // namespace
 
 int assign_reference(shell_state& state, std::string_view who, std::string_view target,
@@ -5293,11 +5278,11 @@ int assign_reference(shell_state& state, std::string_view who, std::string_view 
 	const std::string_view name = target.substr(0, bracket);
 	bool ok = false;
 	if (bracket == std::string_view::npos) {
-		if (!is_name(name))
+		if (!shell_name::is(name))
 			return refuse_name(state, who, target).status;
 		ok = state.set(name, value);
 	} else {
-		if (!is_name(name) || !target.ends_with(']') || target.size() == bracket + 2)
+		if (!shell_name::is(name) || !target.ends_with(']') || target.size() == bracket + 2)
 			return refuse_name(state, who, target).status;
 		const std::string_view subscript =
 			target.substr(bracket + 1, target.size() - bracket - 2);
@@ -5356,7 +5341,7 @@ int run_mapfile(shell_state& state, char** argv, int (*run)(void*, std::string_v
 		report("%s: empty array variable name", who);
 		return 2;
 	}
-	if (!is_name(name))
+	if (!shell_name::is(name))
 		return refuse_name(state, who, name).status;
 	if (state.is_hash(name))
 		return refuse(name, "not an indexed array");
@@ -5542,7 +5527,7 @@ constexpr int kGetoptsAborts = -1;  // a name zsh's error abort refused
 
 int getopts_step(shell_state& state, char** argv, bool& refused) {
 	const auto write = [&state, &refused](std::string_view name, std::string_view value) {
-		const bool named = is_name(name);
+		const bool named = shell_name::is(name);
 		if (!named && state.like_zsh()) {
 			refused = give_scalar(state, name, value).status != 0 || refused;
 			return;
@@ -5577,7 +5562,7 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 		return 2;
 	}
 	const std::string_view name{argv[2]};
-	if (!is_name(name) && !(state.like_zsh() && is_parameter_place(name))) {
+	if (!shell_name::is(name) && !(state.like_zsh() && is_parameter_place(name))) {
 		if (state.like_zsh()) {
 			// zsh minds the name when it has an option to put there.
 			const getopts_arguments args{state, argv};
@@ -8354,8 +8339,6 @@ bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
 	}
 	return false;
 }
-
-bool names_a_variable(std::string_view text) noexcept { return is_name(text); }
 
 void list_bash_builtins(const shell_state& state, builtin_choice which,
                         tl::vector<std::string_view>& into) {

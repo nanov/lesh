@@ -7,9 +7,9 @@
 #include "leshtl/decimal.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
-#include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
+#include "substrate/shell_name.h"
 
 #include <cmath>
 #include <cstdio>
@@ -269,12 +269,6 @@ struct assignment_token {
 
 [[nodiscard]] inline bool is_blank_byte(char c) noexcept {
 	return c == ' ' || c == '\t' || c == '\n';
-}
-[[nodiscard]] inline bool is_name_first(char c) noexcept {
-	return lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(c));
-}
-[[nodiscard]] inline bool is_name_rest(char c) noexcept {
-	return lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
 }
 [[nodiscard]] inline bool is_digit(char c) noexcept { return c >= '0' && c <= '9'; }
 
@@ -803,8 +797,7 @@ private:
 
 	// Whether a value's text is one variable's name and nothing else.
 	[[nodiscard]] bool is_plain_name(std::string_view text) const noexcept {
-		if (text.empty() || !is_name_first(text[0]) ||
-		    !std::all_of(text.begin(), text.end(), [](char c) { return is_name_rest(c); }))
+		if (!shell_name::is(text))
 			return false;
 		arith_value constant;
 		return !zsh() || !constant_named(text, constant);
@@ -884,7 +877,7 @@ private:
 		else if (classify_assignment(_p, _end).length != 0 ||
 		         ((c == '+' || c == '-') && next == c))
 			fail_words("unexpected character", "bad math expression: lvalue required");
-		else if (is_digit(c) || is_name_first(c) || c == '(' || c == '.' || c == '#' ||
+		else if (is_digit(c) || shell_name::starts(_p, _end) || c == '(' || c == '.' || c == '#' ||
 		         c == '[' || c == '!' || c == '~')
 			fail_expected("unexpected character", "operator");
 		else
@@ -970,10 +963,9 @@ private:
 		return true;
 	}
 
+	// Past the name that begins at `at`, or `at` when none does.
 	[[nodiscard, gnu::always_inline]] const char* name_end(const char* at) const noexcept {
-		while (at != _end && is_name_rest(*at))
-			++at;
-		return at;
+		return shell_name::take(at, _end);
 	}
 
 	[[nodiscard]] std::string_view rest() const noexcept {
@@ -1074,14 +1066,14 @@ private:
 		if (level.too_deep)
 			return {};
 		skip_blanks();
-		if (_p == _end || !is_name_first(*_p))
+		const char* const start = _p;
+		const char* const stop = name_end(start);
+		if (stop == start)
 			return parse_conditional();
 
 		// An assignment needs a NAME on the left, so the name is read first and the
 		// operator after it decides. A name that is not assigned to is the operand
 		// it would have been anyway, read once rather than re-lexed.
-		const char* const start = _p;
-		const char* const stop = name_end(start + 1);
 		const std::string_view name{start, static_cast<size_t>(stop - start)};
 		if constexpr (Wide) {
 			if (stop != _end && *stop == '(' && zsh()) [[unlikely]] {
@@ -1402,8 +1394,7 @@ private:
 		// The two operands nearly every expression is made of, before the switch.
 		if (is_digit(c))
 			return parse_number();
-		if (is_name_first(c)) {
-			const char* const stop = name_end(_p + 1);
+		if (const char* const stop = name_end(_p); stop != _p) {
 			const std::string_view name{_p, static_cast<size_t>(stop - _p)};
 			_p = stop;
 			if constexpr (Wide) {
@@ -1428,8 +1419,7 @@ private:
 					const char* at = _p + 2;
 					while (at != _end && is_blank_byte(*at))
 						++at;
-					if (at != _end && is_name_first(*at)) {
-						const char* const stop = name_end(at + 1);
+					if (const char* const stop = name_end(at); stop != at) {
 						lvalue lv{std::string_view{at, static_cast<size_t>(stop - at)}};
 						_p = stop;
 						if (_p != _end && *_p == '[' && (++_p, !subscript(lv)))
@@ -1826,9 +1816,9 @@ private:
 			}
 			return V{read_key()};
 		}
-		if (_p == _end || !is_name_first(*_p))
+		const char* const stop = name_end(_p);
+		if (stop == _p)
 			return {};
-		const char* const stop = name_end(_p + 1);
 		const std::string_view name{_p, static_cast<size_t>(stop - _p)};
 		_p = stop;
 		// `#name[sub]` is 0 in zsh: it looks for a parameter of that whole name.
