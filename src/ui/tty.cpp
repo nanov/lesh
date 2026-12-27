@@ -293,7 +293,7 @@ namespace {
 
 // Of the ring's 1,024 bytes (TTYHOG); the rest is room for what still comes.
 constexpr std::size_t kMostRetyped = 256;
-constexpr useconds_t kQuiet = 10'000;
+constexpr int kQuietMs = 10;
 constexpr int kMostWaits = 5;
 
 struct timespec access_time(int fd) noexcept {
@@ -339,7 +339,7 @@ bool terminal::queue_may_wrap() noexcept {
 			return true;
 		// Nothing between the last look and the caller's switch: what is written
 		// there is what this cannot see.
-		::usleep(kQuiet);
+		(void)::poll(nullptr, 0, kQuietMs);
 		if (const int before = std::exchange(queued, queued_input()); queued == before)
 			return false;
 	}
