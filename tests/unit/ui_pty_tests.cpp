@@ -9702,7 +9702,11 @@ TEST(UiPtyExecution, ATrapRunsWhileThePromptWaitsAndHasTheTerminalInBothModes) {
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
 		const pid_t pid = shell.child();
 		shell.type("ab");
+		// A trap that finds a hook running belongs to the hook: it has no terminal
+		// and what it returns ends the hook and not the line, as in zsh. So each
+		// signal here waits until the hook is over.
 		(void)log_until(shell, home, "hook <ab>");
+		::usleep(200'000);
 		::kill(pid, SIGUSR1);
 		EXPECT_TRUE(in_order(log_until(shell, home, "usr1"), {"usr1 none <ab> main tty\n"})) << mode_name(execution);
 		::kill(pid, SIGUSR2);
@@ -9713,6 +9717,8 @@ TEST(UiPtyExecution, ATrapRunsWhileThePromptWaitsAndHasTheTerminalInBothModes) {
 		::usleep(300'000);
 		shell.type("c\x14");
 		EXPECT_TRUE(in_order(log_until(shell, home, "line"), {"line <abc>\n"})) << mode_name(execution);
+		(void)log_until(shell, home, "line <abc>\nhook <abc>\n");
+		::usleep(200'000);
 		::kill(pid, SIGWINCH);
 		(void)log_until(shell, home, "winch");
 		::usleep(200'000);
