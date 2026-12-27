@@ -28,12 +28,17 @@
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
+#include <langinfo.h>
+#include <locale.h>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <xlocale.h>  // newlocale, nl_langinfo_l
+#endif
 
 using namespace lesh::runtime;
 using namespace lesh::syntax;
@@ -1516,9 +1521,19 @@ TEST_F(ExecutorSpawnEquivalence, OneFunctionsText) {
 // $langinfo's locale is kept between questions, and made again for a script
 // that runs in this process with another environment (#417).
 TEST_F(ExecutorSpawnEquivalence, LanginfoFollowsTheEnvironment) {
+	for (const char* name : {"de_DE.UTF-8", "fr_FR.UTF-8"}) {
+		const locale_t there = ::newlocale(LC_ALL_MASK, name, nullptr);
+		if (there == nullptr)
+			GTEST_SKIP() << "no locale " << name << " on this system";
+		::freelocale(there);
+	}
+	// US-ASCII, or glibc's ANSI_X3.4-1968.
+	const locale_t c = ::newlocale(LC_ALL_MASK, "C", nullptr);
+	const std::string ascii = ::nl_langinfo_l(CODESET, c);
+	::freelocale(c);
 	EXPECT_EQ(run("echo 'zmodload zsh/langinfo; echo $langinfo[CODESET] $langinfo[DAY_1] $langinfo[DAY_1]' >day; chmod +x day\n"
 	              ". ./day; LC_TIME=de_DE.UTF-8 ./day; LC_ALL=C ./day; (LANG=fr_FR.UTF-8 ./day); ./day\n",
 	              "unset LC_ALL LC_TIME LC_CTYPE; export LANG=en_US.UTF-8;")
 	              .out,
-	          "UTF-8 Sunday Sunday\nUTF-8 Sonntag Sonntag\nUS-ASCII Sunday Sunday\nUTF-8 dimanche dimanche\nUTF-8 Sunday Sunday\n");
+	          "UTF-8 Sunday Sunday\nUTF-8 Sonntag Sonntag\n" + ascii + " Sunday Sunday\nUTF-8 dimanche dimanche\nUTF-8 Sunday Sunday\n");
 }

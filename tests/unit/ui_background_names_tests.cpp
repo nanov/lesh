@@ -11,6 +11,9 @@
 #include <sys/wait.h>
 
 #include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <thread>
 
 extern char** environ;
 
@@ -64,6 +67,18 @@ public:
 			argv.push_back(one.data());
 		argv.push_back(nullptr);
 		EXPECT_EQ(::posix_spawn(&pid, path.c_str(), nullptr, nullptr, argv.data(), environ), 0);
+#ifndef __APPLE__
+		// Linux lets the parent go on in the middle of the exec, before the
+		// process has its new name and arguments.
+		const std::string about = "/proc/" + std::to_string(pid) + "/cmdline";
+		for (int tries = 0; tries < 1000; ++tries) {
+			std::ifstream in{about};
+			std::string first;
+			if (std::getline(in, first, '\0') && first == path)
+				break;
+			std::this_thread::sleep_for(std::chrono::milliseconds{1});
+		}
+#endif
 	}
 	~sleeper() {
 		::kill(pid, SIGKILL);

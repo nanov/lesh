@@ -1,6 +1,7 @@
 #include "runtime/executor.h"
 
 #include "runtime/shell_state.h"
+#include "substrate/stack_room.h"
 #include "syntax/parser.h"
 
 #include "interactive_signal_guard.h"
@@ -1832,7 +1833,11 @@ static void on_a_big_stack(const std::function<void()>& body) {
 	ASSERT_EQ(pthread_attr_setstacksize(&attr, size_t{64} * 1024 * 1024), 0);
 	pthread_t thread;
 	auto run = [](void* p) -> void* {
+		// The floor is the main stack's, and Linux puts a thread's below that.
+		constexpr size_t kRoom = size_t{60} * 1024 * 1024;
+		lesh::stack_room::enter(static_cast<char*>(__builtin_frame_address(0)) - kRoom);
 		(*static_cast<const std::function<void()>*>(p))();
+		lesh::stack_room::leave();
 		return nullptr;
 	};
 	ASSERT_EQ(pthread_create(&thread, &attr, run, const_cast<std::function<void()>*>(&body)), 0);

@@ -49,7 +49,8 @@ protected:
 			else
 				quoted += c;
 		}
-		const std::string command = "cd '" + scratch.dir() + "' && " +
+		// `exec`: a dash that waits for it says `Terminated` in the output itself.
+		const std::string command = "cd '" + scratch.dir() + "' && exec env " +
 		                            (wait ? "LESH_LAST=wait " : "") + "'" LESH_BINARY "' " +
 		                            options + " -c '" + quoted + "' 2>&1 </dev/null";
 		outcome result;
@@ -225,7 +226,8 @@ TEST_F(LastInPlaceEquivalence, ASubshellsExitTrapRunsInsideItsRedirections) {
 // or not; a fork is not. As zsh -f 5.9 and bash 5.3 count.
 TEST_F(LastInPlace, TheShellLevelGoesDownWithTheShell) {
 	const auto level = [&](const std::string& text, const char* preset) {
-		return run_in("SHLVL=5; " + text, false, preset).out;
+		// Exported, for the test may have been started without one.
+		return run_in("export SHLVL=5; " + text, false, preset).out;
 	};
 	const std::string env = "/usr/bin/printenv SHLVL";
 	for (const char* preset : {"", "--emulate bash"}) {
