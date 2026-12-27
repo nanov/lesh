@@ -3978,7 +3978,7 @@ bool shell_state::fill_gaps(array_storage& a) {
 }
 
 bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
-                         std::span<const std::string_view> with) {
+                         std::span<const std::string_view> with, bool list) {
 	if (first != last) {
 		first = zsh_opt::range_side(first);
 		last = zsh_opt::range_side(last);
@@ -3989,10 +3989,10 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 	if (v == nullptr) {
 		if (t_refusal == kDeriveFirst)
 			return write_derived(name, with,
-			                     [&](auto list) { return splice(name, first, last, list); });
+			                     [&](auto values) { return splice(name, first, last, values); });
 		if (t_refusal == kScalarRefusal && with.size() == 1 && _options.on(zsh_opt::opt::basharrays))
 			return splice_by_index(name, nullptr, first, with[0]);
-		return write_scalar_characters(name, first, last, with, false);
+		return !list && write_scalar_characters(name, first, last, with, false);
 	}
 	const auto undo = [&] {
 		if (made == element_home::was_there)

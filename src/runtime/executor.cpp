@@ -10116,7 +10116,7 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 		       static_cast<int>(name.size() + subscript.size() + 2), head.data());
 		return false;
 	}
-	if ((append || list) && !refuse_element_list(name, list)) [[unlikely]]
+	if (append && !refuse_element_list(name, list)) [[unlikely]]
 		return false;
 	tl::arena_array<std::string_view> values{_pool, 8};
 	if (list) {
@@ -10149,10 +10149,13 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 		// zsh's `f[a,b]+=v` appends to the element the range ends at.
 		ok = _state.append_element(name, range ? last : first, values[0]);
 	else if (list || range)
-		ok = _state.splice(name, first, range ? last : first, with);
+		ok = _state.splice(name, first, range ? last : first, with, list);
 	else
 		ok = _state.set_element(name, first, values[0]);
 	if (!ok) {
+		// Asked after the write, which knew it: an Array's costs no lookup.
+		if (list && !append && !refuse_element_list(name, true))
+			return false;
 		// bash words a bad subscript with the element: `a[-9]: bad array subscript`.
 		shell_state::report_readonly(
 			{}, _state.opts().on(zsh_opt::opt::basharrays) && !_state.is_readonly(name)

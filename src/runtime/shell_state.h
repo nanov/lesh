@@ -350,8 +350,9 @@ public:
 	                              std::string_view value, bool append, uint64_t& next);
 	// `f[a,b]=(...)`, `f[i]=(...)` and `f[a,b]=v`: elements a..b replaced by
 	// `with`. `a > b` inserts before `a`, so `f[2]=()` deletes the second.
+	// A scalar's characters take one value, and no `list`.
 	[[nodiscard]] bool splice(std::string_view name, int64_t first, int64_t last,
-	                          std::span<const std::string_view> with);
+	                          std::span<const std::string_view> with, bool list = false);
 	// The gaps of an Array filled with empty elements, for a writer that knows
 	// none. False when that would be too large, and nothing has changed.
 	[[nodiscard]] bool close_gaps(std::string_view name) {
