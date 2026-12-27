@@ -1325,7 +1325,7 @@ private:
 	                                  const tl::arena_array<std::string_view>& words) noexcept;
 	[[gnu::noinline]] void apply_flagged_group(const subscript_flags* fa,
 	                                           const subscript_flags* fb, bool range, int64_t a,
-	                                           int64_t b, array_view elements,
+	                                           int64_t b, array_view& elements,
 	                                           subscript_state& now, std::string_view& value,
 	                                           uint32_t& first, uint32_t& last,
 	                                           const array_indices& gapped) noexcept;

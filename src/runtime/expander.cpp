@@ -1898,10 +1898,32 @@ int64_t expander::word_search(const subscript_flags& f,
 	return 0;
 }
 
+// zsh's range of an Array, `a` and `b` 1-based and negative from the end,
+// narrowing `first` and `last`. One that starts outside the elements is a single
+// empty element (getarrvalue's nular), so `${#a[-5,-1]}` of three is 1; one that
+// ends before it starts has none, wherever it is.
+void select_range(int64_t a, int64_t b, array_view& elements, uint32_t& first,
+                  uint32_t& last) noexcept {
+	static constexpr uint32_t kEmptyEnds[1] = {0};
+	const int64_t n = last - first;
+	a = a == 0 ? 1 : a < 0 ? n + 1 + a : a;
+	b = b < 0 ? n + 1 + b : b;
+	if (a > b) {
+		last = first;
+	} else if (a < 1 || a > n) [[unlikely]] {
+		elements = {"", kEmptyEnds, 1};
+		first = 0;
+		last = 1;
+	} else {
+		last = first + static_cast<uint32_t>(b > n ? n : b);
+		first += static_cast<uint32_t>(a) - 1;
+	}
+}
+
 // One group with a flagged side (#368, #394), applied to what the groups
 // before it selected. Out of line: `$a[1]` never comes here.
 void expander::apply_flagged_group(const subscript_flags* fa, const subscript_flags* fb,
-                                   bool range, int64_t a, int64_t b, array_view elements,
+                                   bool range, int64_t a, int64_t b, array_view& elements,
                                    subscript_state& now, std::string_view& value,
                                    uint32_t& first, uint32_t& last,
                                    const array_indices& gapped) noexcept {
@@ -2005,16 +2027,7 @@ void expander::apply_flagged_group(const subscript_flags* fa, const subscript_fl
 	int64_t lo = fa == nullptr ? a : flagged_position(*fa, a, false, list, elements, first, n, value);
 	int64_t hi = fb == nullptr ? b : flagged_position(*fb, b, true, list, elements, first, n, value);
 	if (list) {
-		lo = from_end(lo, n);
-		hi = from_end(hi, n);
-		lo = lo < 1 ? 1 : lo;
-		hi = hi > n ? n : hi;
-		if (lo > hi) {
-			last = first;
-		} else {
-			last = first + static_cast<uint32_t>(hi);
-			first = first + static_cast<uint32_t>(lo) - 1;
-		}
+		select_range(lo, hi, elements, first, last);
 		return;
 	}
 	lo = from_end(lo, n);
@@ -2167,8 +2180,8 @@ expansion_status expander::flagged_write_subscript(std::string_view name,
 // assignment may have moved - and the name is read after, once.
 //
 // zsh's rules: an Array's element index is 1-based, a negative one counts from
-// the end, and one outside 1..count is UNSET; a range clamps to the elements
-// there are and is empty when it runs backwards. A scalar's subscripts select
+// the end, and one outside 1..count is UNSET; a range ends at the last element
+// there is, and select_range says what one that starts outside them is. A scalar's subscripts select
 // characters, and one out of range is empty but SET.
 bool expander::select_if_hash(std::string_view name, std::string_view subscripts,
                               bool inside_double_quotes, selection& out,
@@ -2354,7 +2367,7 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		}
 	}
 	std::string_view value = v.scalar;
-	const array_view elements = v.elements;
+	array_view elements = v.elements;
 	const bool is_array = v.is_array;
 
 	// A 1-based position from a subscript, negatives counted back from `n`.
@@ -2401,16 +2414,7 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 				}
 				continue;
 			}
-			int64_t a = from_end(g.a, n);
-			int64_t b = from_end(g.b, n);
-			a = a < 1 ? 1 : a;
-			b = b > n ? n : b;
-			if (a > b) {
-				last = first;
-			} else {
-				last = first + static_cast<uint32_t>(b);
-				first = first + static_cast<uint32_t>(a) - 1;
-			}
+			select_range(g.a, g.b, elements, first, last);
 			continue;
 		}
 		// Characters of a scalar, in the unit `${#x}` counts.
