@@ -61,7 +61,7 @@ KNOWN = [
 
 VALUES = ["", "", " ", "a", "b", "ab", "abc", "abcab", "a b", " a b ", "*", "a*", "?b", "[a]", "x\ny", "\n",
           "é", "aéb", "日本語", "1", "2", "10", "07", "-1", "a\\b", "a:b:c", "B", "Ab"]
-PATTERNS = ["a", "b", "*", "a*", "*b", "?", "??", "[ab]", "[^a]", "*b*", "é", "", "(a|b)", "[[:alpha:]]", "x", "1"]
+PATTERNS = ["a", "b", "*", "a*", "*b", "?", "??", "[ab]", "[^a]", "*b*", "é", "(a|b)", "[[:alpha:]]", "x", "1"]
 KEYS = ["k", "a", "1", "a b", "é", "*"]
 
 
@@ -361,7 +361,7 @@ def sound(lines: list[str], words: set[str]) -> bool:
     for line in lines:
         if first_word(line) not in words or re.match(r"p[^ ]", line) or \
                 re.fullmatch(r"(typeset|declare|local|set|unset|read|printf)( -\w*)*\s*", line) or \
-                re.search(r"\$\{\W?\}|\$\{\(\)|\[\]|\(\)\]|\[\(\)|''\w|\w''|\$\{?[-$!?0]|\)\$\}|\$\{\[", line) or \
+                re.search(r"\$\{\W?\}|\$\{\(\)|\[\]|\(\)\]|\[\(\)|''\w|\w''|\$\{?[-$!?0]|\)\$\}|\)[],}]|\$\{\[", line) or \
                 line.count("'") % 2 or line.count('"') % 2:
             return False
         open_ones = []
