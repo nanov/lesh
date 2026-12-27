@@ -79,3 +79,7 @@ a=(q); f() { local 'a[2]=x'; print in; }; eval f; print $?; typeset -p a; f; pri
 
 --- (q) is given four times at most, and - or + once
 a='x y'; for f in q-q qqqqq qq- q-+ bq; do eval 'print -r -- ${('$f')a}'; print $?; done; print -r -- ${(q-)a} ${(q+)a} ${(qqqq)a}
+
+--- a split of no text is one word inside quotes
+p() { print -r -- $#; print -rl -- "$@"; }
+e=; a=(); p "${(s::)e}"; p "${(z)e}"; p "${(@s::)e}"; p "${(@z)e}"; p "${(@f)a}"; p "${(s::)a[@]}"; p "${(s:,:)a}"; p ${(s::)e}; p ${(f)a}

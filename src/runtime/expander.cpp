@@ -6912,6 +6912,8 @@ operated:
 			if (v < 0x80) {
 				utf8[n++] = static_cast<char>(v);
 			} else if (v < 0x800) {
+		if (f.has_split && ctx.double_quoted && words.size() == 0)
+			words.push(std::string_view{});  // quoted, no text is one word, `(@)` or not
 				utf8[n++] = static_cast<char>(0xc0 | (v >> 6));
 				utf8[n++] = static_cast<char>(0x80 | (v & 0x3f));
 			} else if (v < 0x10000) {
@@ -7069,6 +7071,8 @@ operated:
 		words.truncate(kept);
 	}
 	// 19: ordering. The locale's order (#486), which is byte order without one
+		if (ctx.double_quoted && words.size() == 0)
+			words.push(std::string_view{});
 	// and under C, and words that compare
 	// equal keep their order, as zsh's do: std::sort over (word, index)
 	// pairs, the index breaking ties, so the order is total and nothing
