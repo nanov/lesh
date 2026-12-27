@@ -96,6 +96,10 @@ namespace lesh::collate {
 // `C.UTF-8`, or a name the system does not have.
 [[nodiscard]] ::locale_t named(std::string_view name) noexcept;
 
+// The locale called `name` for `=~`, as `named`: null is the C locale, but
+// `C.UTF-8` is one of its own here. Another name gives another address.
+[[nodiscard]] ::locale_t matching(std::string_view name) noexcept;
+
 // The name `named` wants, by POSIX's order. `lookup(name, value)` is false for a
 // variable that is not set.
 template <class Lookup>

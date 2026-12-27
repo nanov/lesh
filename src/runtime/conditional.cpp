@@ -37,10 +37,14 @@ using syntax::tree;
 
 // --- regex_cache ---------------------------------------------------------------
 
-regex_cache::~regex_cache() {
-	for (entry& e : _entries)
+regex_cache::~regex_cache() { clear(); }
+
+void regex_cache::clear() noexcept {
+	for (entry& e : _entries) {
 		if (e.live)
 			regfree(&e.compiled);
+		e.live = false;
+	}
 }
 
 namespace {
@@ -66,10 +70,14 @@ private:
 
 [[gnu::always_inline]] const regex_t* regex_cache::get(std::string_view pattern, int flags, ::locale_t locale,
                                 char* error, size_t error_size) {
+	if (locale != _locale) [[unlikely]] {
+		clear();
+		_locale = locale;
+	}
 	++_clock;
 	entry* victim = &_entries[0];
 	for (entry& e : _entries) {
-		if (e.live && e.flags == flags && e.locale == locale && e.pattern == pattern) {
+		if (e.live && e.flags == flags && e.pattern == pattern) {
 			e.used = _clock;
 			return &e.compiled;
 		}
@@ -92,7 +100,6 @@ private:
 		return nullptr;
 	}
 	victim->flags = flags;
-	victim->locale = locale;
 	victim->used = _clock;
 	victim->live = true;
 	return &victim->compiled;
@@ -452,7 +459,10 @@ int tree_walking_executor::condition_files(cond_op op, std::string_view left,
 	int flags = REG_EXTENDED;
 	if (!_state.opts().on(zsh_opt::opt::casematch))
 		flags |= REG_ICASE;
-	const ::locale_t locale = collate::locale();
+	// The shell's variables, as they are now: a script may set LANG.
+	const ::locale_t locale = collate::matching(collate::sorting_name(
+		[this](std::string_view name, std::string_view& value) { return _state.lookup(name, value); },
+		"LC_CTYPE"));
 	char error[256];
 	const regex_t* re = _regex_cache.get(pattern, flags, locale, error, sizeof error);
 	if (re == nullptr) {

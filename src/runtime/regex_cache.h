@@ -18,8 +18,8 @@ namespace lesh::runtime {
 // least recently used one replaced: a script cycling through more patterns than
 // that pays a compile per miss, which is what it paid before.
 //
-// The locale the patterns were compiled under is part of the key: a cached
-// pattern compiled for the C locale must not answer for a UTF-8 one.
+// All of one locale: a pattern compiled for the C locale must not answer for a
+// UTF-8 one, so another locale empties the cache.
 class regex_cache {
 public:
 	regex_cache() = default;
@@ -39,13 +39,14 @@ private:
 	struct entry {
 		lesh::tl::small_string pattern;
 		int flags = 0;
-		::locale_t locale = nullptr;
 		uint64_t used = 0;
 		bool live = false;
 		regex_t compiled{};
 	};
 	static constexpr size_t kSlots = 16;
+	void clear() noexcept;
 	std::array<entry, kSlots> _entries{};
+	::locale_t _locale = nullptr;
 	uint64_t _clock = 0;
 	uint64_t _compiles = 0;
 };
