@@ -40,3 +40,13 @@ p "$@$a"; p "$a""$@"; p ''"$a$@"; p "$(:)$@"; p "$a$*"; p "x$@"; b=(p ''); p "${
 --- typeset -a empties a scalar and keeps an Array
 s=a; typeset -a s; typeset -p s; s+=(b); typeset -p s; typeset -a s; typeset -p s
 integer i=3; f() { typeset -ga i; i+=(x); local -a i; typeset -p i; }; f; typeset -p i; export e=1; typeset -a e; typeset -p e
+
+--- under ksharrays a[*]+=v appends to element 0, as a+=v does
+setopt ksharrays; a=(a b); a[*]+=q; typeset -p a; a[@]+=(r); typeset -p a; a[@]=x; typeset -p a; b[@]+=q; typeset -p b
+
+--- a list is no whole of a scalar
+s=ab; eval 's[@]=(x y)'; print $? $s; eval 's[*]+=(x)'; print $? $s
+
+--- under ksharrays braces subscript $@ and $*, from 0, and an unbraced one takes none
+p() { print -r -- $#; print -rl -- "$@"; }
+setopt ksharrays; set -- x y; p ${*[1]} ${@[0,1]} ${@[-1]} "${@[1]}"; p "$@[1]"; print ${#@[1]}

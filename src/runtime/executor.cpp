@@ -10045,6 +10045,8 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	const node& self = t[n];
 	const bool append = (self.aux & syntax::extended_append) != 0;
 	const bool list = (self.aux & syntax::extended_list) != 0;
+	if (list && !refuse_element_list(name, true))
+		return false;
 	tl::arena_array<std::string_view> values{_pool, 8};
 	if (list) {
 		for (uint32_t i = 0; i < self.children_count; ++i)
@@ -10060,6 +10062,8 @@ bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, ex
 	bool ok = false;
 	if (scalar && !list)
 		ok = append ? _state.append_scalar(name, values[0]) : _state.set(name, values[0]);
+	else if (append && !list && now.is_array && _state.opts().on(zsh_opt::opt::ksharrays))
+		ok = _state.append_element(name, 1, values[0]);  // as `f+=v` is there
 	else
 		ok = append ? _state.append_array(name, with) : _state.set_array(name, with);
 	if (!ok) {
