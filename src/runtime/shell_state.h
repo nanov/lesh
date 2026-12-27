@@ -846,9 +846,17 @@ public:
 	}
 	// `cd`, `pushd`, `popd`, before the chdir. True as note_unscoped's is:
 	// the layer could not hold the directory and this is the abandoned parent.
-	[[nodiscard]] bool note_cwd_change() {
-		if (layer_depth() != 0) [[unlikely]]
+	[[nodiscard]] bool note_cwd_change([[maybe_unused]] std::string_view to) {
+		if (layer_depth() != 0) [[unlikely]] {
+#if defined(__linux__)
+			// These lead to the process that asks. A child the body forks later
+			// would stand in this one's /proc entry, with this one's fd 1.
+			if (to.starts_with("/proc/self") || to.starts_with("/proc/thread-self") ||
+			    to.starts_with("/dev/fd"))
+				return leave_layer_for(unscoped::cwd);
+#endif
 			return save_cwd();
+		}
 		return false;
 	}
 	// `hash` with an operand or -r.
