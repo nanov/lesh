@@ -31,3 +31,8 @@ p() { print -r -- $#; print -rl -- "$@"; }
 a=(); p ${(q)a}; p x${(qq)a}y; p ${(q-)a[1,2]}; p ${(q)${a}}; p ${(l:3:)a}; p ${(r:2::-:)a}; p ${(qj:,:)a}
 p ${(q)a[@]}; p ${(@q)a}; p ${(l:3:)a[@]}; p ${(q)^a}x; p ${(U)a}; p ${(q)@}; p ${(q)*}; p ${(q)argv}
 b=(x); p ${(q)b:#x}; p ${(q)b:1}; p ${(@q)b:#x}; typeset -A h; p ${(kq)h}; p ${(@kvq)h}; p ${(q)a+d} ${(q)a:-d}
+
+--- empty text before an empty "$@" in the same quotes is no word
+p() { print -r -- $#; print -rl -- "$@"; }
+a=; e=(); p "$a$@"; p "$a${e[@]}"; p "${a#x}$a$@"; p $a"$a$@"; b=("$a$@"); p $#b; for x in "$a$@"; do p in; done
+p "$@$a"; p "$a""$@"; p ''"$a$@"; p "$(:)$@"; p "$a$*"; p "x$@"; b=(p ''); p "${b[@]}$@"; x="$a$@"; p "$x"

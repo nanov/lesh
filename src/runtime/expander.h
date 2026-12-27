@@ -1579,7 +1579,14 @@ private:
 	// prints one empty field, because the empty VARIABLE is content and the `$@` is
 	// not. Two flags rather than one, because `""` must still start a field.
 	bool _saw_empty_at = false;
-	bool _saw_other_content = false;
+	// kContent, with kContentLast's second bit while no empty `"$@"` came after it.
+	uint8_t _saw_other_content = 0;
+	static constexpr uint8_t kContent = 1;
+	static constexpr uint8_t kContentLast = 3;
+	// Whether quotes that hold an empty `"$@"` and expansions that gave no text are
+	// no field: in bash always, in zsh when the `"$@"` comes last - after a command
+	// substitution they are one - and in sh never, as in dash. `body` is the quotes'.
+	[[nodiscard, gnu::cold, gnu::noinline]] bool at_drops_empty_text(std::string_view body) const noexcept;
 	// A pattern here was given the group, which a message leaves out.
 	bool _grouped = false;
 	bool _refused = false;  // refuse_pattern spoke

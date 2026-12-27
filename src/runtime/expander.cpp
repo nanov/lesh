@@ -1696,7 +1696,7 @@ expansion_status expander::subscript_pattern(std::string_view text, search_text 
 	const bool was_fatal = _fatal_error;
 	// The pattern is not content of the quotes around the expansion: a
 	// search that finds nothing in `"${(@)h[(I)x]}"` is no field at all.
-	const bool outer_other = _saw_other_content;
+	const uint8_t outer_other = _saw_other_content;
 	if (_quoted_subscript && kind != search_text::key &&
 	    text.find("\\\"") != std::string_view::npos) [[unlikely]] {
 		char* const bytes = _blocks.take(text.size(), 1);
@@ -2988,7 +2988,7 @@ expander::array_step expander::expand_array_parameter(
 std::string_view expander::filter_pattern(std::string_view argument) noexcept {
 	// Not content of the word: "${(@)a:#*}" is no field.
 	const bool outer_empty_at = _saw_empty_at;
-	const bool outer_other = _saw_other_content;
+	const uint8_t outer_other = _saw_other_content;
 	const std::string_view pattern =
 		expand_to_value(argument,
 	                    expand_context{.split = false,
@@ -3953,7 +3953,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 			publish_captures(*_assign, value, caps, _options.on(zsh_opt::opt::ksharrays) ? 0 : 1);
 		}
 		const bool outer_empty_at = _saw_empty_at;
-		const bool outer_other = _saw_other_content;
+		const uint8_t outer_other = _saw_other_content;
 		put(expand_to_value(replacement, ctx));
 		_saw_empty_at = outer_empty_at;
 		_saw_other_content = outer_other;
@@ -4064,7 +4064,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 	const bool longest = op == param_op::trim_prefix_long || op == param_op::trim_suffix_long;
 	ctx.fields = ctx.fields && !(name == '*' && ctx.double_quoted);
 	const bool outer_empty_at = _saw_empty_at;
-	const bool outer_other = _saw_other_content;
+	const uint8_t outer_other = _saw_other_content;
 	const std::string_view pat = expand_to_value(
 		pattern, expand_context{.split = false,
 		                        .fields = false,
@@ -4106,7 +4106,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 	// most of what scripts write - `${x//-/_}`, `${x/.txt/.md}` - so it skips the
 	// lexer and the copy (measured: a third of a literal substitution's cost).
 	const bool outer_empty_at = _saw_empty_at;
-	const bool outer_other = _saw_other_content;
+	const uint8_t outer_other = _saw_other_content;
 	// Either word may assign the variable being substituted into; see pin_value.
 	value = pin_value(value, is_plain_text(pattern) ? replacement : pattern);
 	const std::string_view pat = is_plain_text(pattern)
@@ -4820,7 +4820,7 @@ expansion_status expander::expand_to_list(std::string_view text, expand_context 
 	const split_run outer_run = _run;
 	const bool outer_run_closed = _run_closed_a_field;
 	const bool outer_empty_at = _saw_empty_at;
-	const bool outer_other = _saw_other_content;
+	const uint8_t outer_other = _saw_other_content;
 	const bool outer_keep = _keep_elements;
 	const bool outer_is_array = _list_is_array;
 
@@ -4834,7 +4834,7 @@ expansion_status expander::expand_to_list(std::string_view text, expand_context 
 	_run = split_run::none;
 	_run_closed_a_field = false;
 	_saw_empty_at = false;
-	_saw_other_content = false;
+	_saw_other_content = 0;
 	_keep_elements = true;
 	_list_is_array = false;
 
@@ -5140,7 +5140,7 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
 		}
 		std::ignore = span_match(pattern, word, s, e, true);
 		const bool outer_empty_at = _saw_empty_at;
-		const bool outer_other = _saw_other_content;
+		const uint8_t outer_other = _saw_other_content;
 		put(expand_to_value(lazy->text, lazy->ctx));
 		_saw_empty_at = outer_empty_at;
 		_saw_other_content = outer_other;
@@ -7301,7 +7301,7 @@ std::string_view expander::case_changed(std::string_view value, std::string_view
 	}
 	// The pattern is not content of the word, and may assign the variable.
 	const bool outer_empty_at = _saw_empty_at;
-	const bool outer_other = _saw_other_content;
+	const uint8_t outer_other = _saw_other_content;
 	value = pin_value(value, argument);
 	const std::string_view pat = argument.empty() ? argument : filter_pattern(argument);
 	_saw_empty_at = outer_empty_at;
@@ -7649,7 +7649,7 @@ bool expander::expand_indirect(std::string_view spec, expand_context ctx,
 	}
 	// The name is what the parameter expands to, read before the rest is.
 	const bool outer_empty_at = _saw_empty_at;
-	const bool outer_other = _saw_other_content;
+	const uint8_t outer_other = _saw_other_content;
 	const bool unset_was_error = _unset_is_error;
 	_unset_is_error = false;
 	tl::arena_array<char> source{_pool, at + 3};
@@ -7821,7 +7821,7 @@ expansion_status expander::expand_switched(std::string_view spec, bool braced,
 			status = expansion_status::expansion_error;
 		else
 			split_quoted(value, ctx, out);
-		_saw_other_content = true;
+		_saw_other_content = kContentLast;
 	} else {
 		status = expand_text(inner, ctx, out);
 	}
@@ -8026,7 +8026,7 @@ expander::refused_step expander::expand_refused_body(std::string_view text, size
 	if (ctx.fields && pbody.starts_with('(') && expand_flagged_rc(text, end, pbody, ctx, out, status)) {
 		if (ctx.double_quoted) {
 			_saw_empty_at = true;
-			_saw_other_content = false;  // each field is finished
+			_saw_other_content = 0;  // each field is finished
 		}
 		return refused_step::took_the_rest;
 	}
@@ -8049,7 +8049,7 @@ expander::refused_step expander::expand_refused_body(std::string_view text, size
 			          status);
 			if (ctx.double_quoted) {
 				_saw_empty_at = true;
-				_saw_other_content = false;
+				_saw_other_content = 0;
 			}
 			return refused_step::took_the_rest;
 		}
@@ -8086,6 +8086,15 @@ expander::refused_step expander::expand_refused_body(std::string_view text, size
 }
 
 // `${argv:1}`, `body`, as the slice of `$@` it is.
+bool expander::at_drops_empty_text(std::string_view body) const noexcept {
+	if (_current->size() != 0)
+		return false;
+	if (_options.on(zsh_opt::opt::basharrays))
+		return true;
+	return _options.on(zsh_opt::opt::zshdiagnostics) && _saw_other_content == kContent &&
+	       body.find("$(") == std::string_view::npos && body.find('`') == std::string_view::npos;
+}
+
 bool expander::expand_argv_slice(std::string_view subscripts, std::string_view body,
                                  bool as_fields, expand_context ctx,
                                  tl::arena_array<std::string_view>& out,
@@ -8276,11 +8285,14 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// and all, so `set --; bracket "$@"` prints nothing. Forcing the field
 				// here unconditionally printed one empty one (param-p.tst:560), while
 				// `bracket "$null$@"` must still print it - an empty variable is
-				// content and an absent `$@` is not.
+				// content and an absent `$@` is not. zsh and bash print none there
+				// either (at_drops_empty_text).
 				const bool outer_empty_at = _saw_empty_at;
-				const bool outer_other = _saw_other_content;
+				const uint8_t outer_other = _saw_other_content;
 				_saw_empty_at = false;
-				_saw_other_content = false;
+				_saw_other_content = 0;
+				const size_t fields_before = out.size();
+				const bool started = _field_started;
 				if (body.size() >= 2) {
 					// The interior is lexed as the inside of double quotes: a single
 					// quote there is an ordinary byte, not the start of a quoted run.
@@ -8298,12 +8310,15 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						status = inner;
 				}
 				const bool quotes_hold_only_an_absent_at =
-					_saw_empty_at && !_saw_other_content;
+					_saw_empty_at &&
+					(_saw_other_content == 0 || (out.size() == fields_before && at_drops_empty_text(body)));
 				_saw_empty_at = outer_empty_at;
 				_saw_other_content = outer_other;
 				if (!quotes_hold_only_an_absent_at) {
 					_field_started = true;
 				} else {
+					if (out.size() == fields_before)
+						_field_started = started;  // an empty "$a" beside the "$@" set it
 					segment_is_content = false;
 					if (_rc_quoted != kNoRc) [[unlikely]] {
 						join_after_quotes(text.substr(seg.offset + seg.length), ctx, out, status);
@@ -8322,7 +8337,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						segment_is_content = false;
 						if (ctx.double_quoted) {
 							_saw_empty_at = true;
-							_saw_other_content = false;  // each field is finished
+							_saw_other_content = 0;  // each field is finished
 						}
 						break;
 					}
@@ -9030,7 +9045,9 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				break;
 		}
 		if (segment_is_content)
-			_saw_other_content = true;
+			_saw_other_content = kContentLast;
+		else if (_saw_empty_at)
+			_saw_other_content &= kContent;
 	}
 	--_depth;
 	return status;
