@@ -1502,16 +1502,17 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 			_field_started = true;
 		}
 		if (!any)
-			_saw_empty_at = true;
+			saw_empty_at();
 		return any;
 	}
 	if (ctx.double_quoted && ctx.fields && as_fields) {
 		// "$f[@]": "$@"'s layout. No elements is no field at all, not even the
 		// one the quotes would start - the enclosing seg_double_quoted reads this.
 		if (first >= last) {
-			_saw_empty_at = true;
+			saw_empty_at();
 			return false;
 		}
+		_saw_other_content |= kElement;
 		for (uint32_t i = first; i < last; ++i) {
 			if (i > first)
 				finish_field(out);
@@ -2846,7 +2847,7 @@ expander::array_step expander::expand_array_parameter(
 		    op != param_op::length && op != param_op::use_default &&
 		    op != param_op::assign_default && op != param_op::error_if_unset) [[unlikely]] {
 			// bash's `"${a[@]}"` with no `a` is no field, as with an empty one.
-			_saw_empty_at = true;
+			saw_empty_at();
 			step.handled = step.no_content = true;
 			return step;
 		}
@@ -3868,7 +3869,7 @@ void expander::each_argument(std::optional<char> joiner, expand_context ctx, tl:
 	const size_t count = _params.positional_count();
 	if (ctx.double_quoted && ctx.fields && count == 0) {
 		nothing = true;
-		_saw_empty_at = true;
+		saw_empty_at();
 		return;
 	}
 	// A value, so quoted it is DATA: `"${@#q}"*` must not let the parameter's own
@@ -5270,7 +5271,7 @@ void expander::emit_positional_elements(size_t first, size_t last, expand_contex
                                         tl::arena_array<std::string_view>& out) noexcept {
 	_list_is_array = true;
 	if (first >= last) {
-		_saw_empty_at = true;
+		saw_empty_at();
 		return;
 	}
 	const bool split = !ctx.double_quoted && _options.on(zsh_opt::opt::shwordsplit);
@@ -5311,7 +5312,7 @@ void expander::emit_flag_words(const word_list& words, bool is_array, bool separ
 			_field_started = true;
 		}
 		if (emitted == 0) {
-			_saw_empty_at = true;
+			saw_empty_at();
 			no_content = true;
 		}
 		return;
@@ -5336,7 +5337,7 @@ void expander::emit_flag_words(const word_list& words, bool is_array, bool separ
 	if (ctx.double_quoted) {
 		// "$@"'s layout.
 		if (words.size() == 0) {
-			_saw_empty_at = true;
+			saw_empty_at();
 			no_content = true;
 			return;
 		}
@@ -8074,7 +8075,7 @@ expander::refused_step expander::expand_refused_body(std::string_view text, size
 	// `${(o)^a}`, and in quotes `"${(@)^a}"`, is a field each too.
 	if (ctx.fields && pbody.starts_with('(') && expand_flagged_rc(text, end, pbody, ctx, out, status)) {
 		if (ctx.double_quoted) {
-			_saw_empty_at = true;
+			saw_empty_at();
 			_saw_other_content = 0;  // each field is finished
 		}
 		return refused_step::took_the_rest;
@@ -8097,7 +8098,7 @@ expander::refused_step expander::expand_refused_body(std::string_view text, size
 			expand_rc(text, end, pbody.substr(1), ctx, out,
 			          status);
 			if (ctx.double_quoted) {
-				_saw_empty_at = true;
+				saw_empty_at();
 				_saw_other_content = 0;
 			}
 			return refused_step::took_the_rest;
@@ -8139,9 +8140,13 @@ bool expander::at_drops_empty_text(std::string_view body) const noexcept {
 	if (_current->size() != 0)
 		return false;
 	if (_options.on(zsh_opt::opt::basharrays))
-		return true;
-	return _options.on(zsh_opt::opt::zshdiagnostics) && _saw_other_content == kContent &&
-	       body.find("$(") == std::string_view::npos && body.find('`') == std::string_view::npos;
+		return (_saw_other_content & kElement) == 0;
+	if ((_saw_other_content & kContentLast) != kContent || !_options.on(zsh_opt::opt::zshdiagnostics))
+		return false;
+	for (size_t i = 0; i < body.size(); ++i)
+		if (body[i] == '`' || (body[i] == '(' && i != 0 && body[i - 1] == '$'))
+			return false;
+	return true;
 }
 
 bool expander::expand_argv_slice(std::string_view subscripts, std::string_view body,
@@ -8385,7 +8390,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						lx.seek(static_cast<uint32_t>(text.size()));
 						segment_is_content = false;
 						if (ctx.double_quoted) {
-							_saw_empty_at = true;
+							saw_empty_at();
 							_saw_other_content = 0;  // each field is finished
 						}
 						break;
@@ -8476,7 +8481,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						// Nothing at all - not even the field the quotes would start.
 						// The enclosing seg_double_quoted reads this.
 						segment_is_content = false;
-						_saw_empty_at = true;
+						saw_empty_at();
 						break;
 					}
 					if (ctx.double_quoted && ctx.fields && p.name == "@") {
@@ -9094,9 +9099,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				break;
 		}
 		if (segment_is_content)
-			_saw_other_content = kContentLast;
-		else if (_saw_empty_at)
-			_saw_other_content &= kContent;
+			_saw_other_content |= kContentLast;
 	}
 	--_depth;
 	return status;

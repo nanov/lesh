@@ -1585,6 +1585,11 @@ private:
 	uint8_t _saw_other_content = 0;
 	static constexpr uint8_t kContent = 1;
 	static constexpr uint8_t kContentLast = 3;
+	static constexpr uint8_t kElement = 4;  // an element of `"${a[@]}"`, a field in bash if empty too
+	void saw_empty_at() noexcept {
+		_saw_empty_at = true;
+		_saw_other_content &= kContent | kElement;
+	}
 	// Whether quotes that hold an empty `"$@"` and expansions that gave no text are
 	// no field: in bash always, in zsh when the `"$@"` comes last - after a command
 	// substitution they are one - and in sh never, as in dash. `body` is the quotes'.
