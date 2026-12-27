@@ -945,6 +945,10 @@ private:
 	                    bool blank_is_zero = false, arith_modes extra_mode = 0,
 	                    arithmetic_format* format = nullptr) noexcept;
 
+	// bash's subscript: one that expands to nothing is 0, one written empty is refused.
+	[[nodiscard, gnu::cold, gnu::noinline]] expansion_status bash_index(std::string_view text,
+	                                                                    int64_t& value) noexcept;
+
 	// `${x:offset:length}` (#239), its operands evaluated.
 	struct substring_bounds {
 		int64_t offset = 0;

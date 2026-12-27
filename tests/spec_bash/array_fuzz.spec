@@ -27,3 +27,6 @@ a=(p q); i=; echo "${a[$i]}" "${a[ ]}" ${#a[$j]}; a[$i]=z; echo "${a[@]}"; a[$j]
 
 --- a quoted declare operand has its subscript expanded
 i=1; declare 'a[$i]=x' 'a[$((i+2))]=z' 'a[i+1]=y'; declare -p a; f() { local i=2; local 'c[$i]=v'; declare -p c; }; f
+
+--- $(( )) with nothing in it is 0
+echo $(( )) "$((  $u ))" $[ ]
