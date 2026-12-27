@@ -17,6 +17,7 @@
 #include "runtime/zsh_options.h"
 #include "substrate/collate.h"
 #include "substrate/numeric.h"
+#include "substrate/shell_name.h"
 #include "substrate/stack_room.h"
 
 #include <algorithm>
@@ -356,6 +357,12 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 			if (!_state.opts().on(zsh_opt::opt::basharrays) && operand.find('[') != std::string_view::npos)
 				if (const int answer = condition_subscript_set(operand, ex); answer >= 0)
 					return answer;
+			// What names no parameter is not set, rather than a bad substitution.
+			if (operand.size() > 1 && operand.find_first_not_of("0123456789") != std::string_view::npos) {
+				const size_t end = shell_name::end(operand);
+				if (!shell_name::starts(operand) || (end != operand.size() && operand[end] != '['))
+					return 1;
+			}
 			// `${NAME+1}`, which knows Arrays, elements and the special parameters.
 			tl::string text;
 			text.reserve(operand.size() + 5);

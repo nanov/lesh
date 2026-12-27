@@ -153,3 +153,6 @@ done
 
 --- test ! -a !; echo $?; test ! -o !; echo $?; test ! -a ! -a !; echo $?;
 test ! -a !; echo $?; test ! -o !; echo $?; test ! -a ! -a !; echo $?; test ! -a ''; echo $?; test '' -o !; echo $?; [ ! = ! ]; echo $?; [ ! ! ]; echo $?; [ ! '' -a ! '' ]; echo $?; [ ! -a -f ]; echo $?; [ ! -f ]; echo $?
+
+--- [[ -v ]] of what is no name is false
+[[ -v 'a b' ]]; print $?; [[ -v 1a ]]; print $?; a=1; [[ -v a% ]]; print $?

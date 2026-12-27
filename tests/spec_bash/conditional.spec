@@ -80,3 +80,6 @@ re='a+'; [[ xaay =~ $re ]]; echo $?
 
 --- errexit sees a false conditional
 set -e; [[ a == b ]] || echo tested; [[ a == b ]]; echo not reached
+
+--- [[ -v ]] of what is no name is false
+[[ -v 'a b' ]]; echo $?; [[ -v 1a ]]; echo $?
