@@ -4354,10 +4354,11 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 
 // `${+spec}` (#368): `1` when the parameter - or the element a subscript
 // selects - is set, `0` when not. False when `spec` is neither a parameter's
-// name nor a variable with subscripts, which stays a bad substitution.
+// name nor a variable with subscripts, which stays a bad substitution, as is a
+// parameter named by a sign, `${+@}`.
 bool expander::expand_is_set(std::string_view spec) noexcept {
 	const size_t n = parameter_name_length(spec);
-	if (n == 0)
+	if (n == 0 || std::string_view{"@*#?-$!"}.find(spec[0]) != std::string_view::npos)
 		return false;
 	const std::string_view name = spec.substr(0, n);
 	bool set = false;
@@ -6311,6 +6312,9 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 		}
 	}
 	rest.remove_prefix(at);
+	if (set_test && !rest.empty() && std::string_view{"@*#?-$!"}.find(rest[0]) != std::string_view::npos &&
+	    !rest.starts_with("${") && !rest.starts_with("$("))
+		return false;
 	if (!rest.empty() && (rest[0] == '@' || rest[0] == '*' || (rest[0] >= '0' && rest[0] <= '9')))
 		[[unlikely]] {
 		bool fields = false;
