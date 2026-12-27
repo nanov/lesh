@@ -3788,7 +3788,7 @@ void event_loop::quiesce(bool runs, bool typed_line) {
 			// A CTRL-Z TYPED BEHIND THE ENTER IS THE COMMAND'S, AS A SIGNAL
 			// (#483), and the runtime delivers it: one read with the answer above,
 			// or one the cooked terminal finds in its queue when it is asked. Not
-			// a queue that may have wrapped, which asking would spoil.
+			// a queue that may wrap, which asking would spoil.
 			if (runs && typed_line)
 				note_stop_among(_typeahead, 0);
 			// Before the driver makes signals again.

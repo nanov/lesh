@@ -320,12 +320,18 @@ public:
 	// still reads from: once it has wrapped, unread bytes are overwritten, and a
 	// later line runs with pieces of others in it. zsh and bash have that too.
 	//
-	// So a queue that may have wrapped - more than a ring of bytes since it was
-	// last empty, and some still there - keeps ICANON off for the command, and
-	// ICANON comes back with the first line that finds the queue empty. THE
-	// PRICE, in that state only: a command that reads the terminal gets no line
-	// editing from it, and Ctrl-D is not the end of input - `cat` does not end on
-	// it, Ctrl-C ends it. Everything else is as always.
+	// WHAT ARRIVES AFTER THE LAST LOOK COUNTS TOO: one write can fill the ring
+	// between a FIONREAD and the switch. So ICANON goes on over an empty queue,
+	// whose ring starts afresh, or over one of at most 256 bytes since it was
+	// last empty to which 10 ms have added nothing: what a person types ahead.
+	// Anything else keeps ICANON off for the command, and it comes back with the
+	// first line that finds the queue empty. What is left is a writer that pauses
+	// for more than those 10 ms and then sends 768 bytes within the few
+	// microseconds between look and switch.
+	//
+	// THE PRICE, without ICANON only: a command that reads the terminal gets no
+	// line editing from it, and Ctrl-D is not the end of input - `cat` does not
+	// end on it, Ctrl-C ends it. Everything else is as always.
 	//
 	// The shell counts what it read (`note_read`). What a command read it cannot
 	// count, only see that it did: a terminal's access time moves with a read and
@@ -464,7 +470,7 @@ private:
 	bool apply(const struct termios& modes) noexcept;
 	bool write_modes(const mode_bytes& bytes) noexcept;
 	void count_queue(bool was_raw) noexcept;
-	[[nodiscard]] bool queue_may_have_wrapped() noexcept;
+	[[nodiscard]] bool queue_may_wrap() noexcept;
 	// The stack's restore, copied to the exit path's POD after every change.
 	void publish_restore() const noexcept;
 

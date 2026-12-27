@@ -291,7 +291,10 @@ int terminal::queued_input() const noexcept {
 #if defined(__APPLE__)
 namespace {
 
-constexpr std::size_t kInputRing = 1024;  // TTYHOG
+// Of the ring's 1,024 bytes (TTYHOG); the rest is room for what still comes.
+constexpr std::size_t kMostRetyped = 256;
+constexpr useconds_t kQuiet = 10'000;
+constexpr int kMostWaits = 5;
 
 struct timespec access_time(int fd) noexcept {
 	struct stat now{};
@@ -322,13 +325,24 @@ void terminal::count_queue([[maybe_unused]] bool was_raw) noexcept {
 #endif
 }
 
-bool terminal::queue_may_have_wrapped() noexcept {
+bool terminal::queue_may_wrap() noexcept {
 #if defined(__APPLE__)
-	const int queued = queued_input();
-	if (queued == 0)
-		_read_since_empty = 0;
 	_access_at_leave = access_time(_fd);
-	return queued != 0 && (queued < 0 || _read_since_empty + static_cast<std::size_t>(queued) > kInputRing);
+	int queued = queued_input();
+	for (int waits = 0;; ++waits) {
+		if (queued == 0) {
+			_read_since_empty = 0;
+			return false;
+		}
+		if (queued < 0 || waits == kMostWaits
+		    || _read_since_empty + static_cast<std::size_t>(queued) > kMostRetyped)
+			return true;
+		// Nothing between the last look and the caller's switch: what is written
+		// there is what this cannot see.
+		::usleep(kQuiet);
+		if (const int before = std::exchange(queued, queued_input()); queued == before)
+			return false;
+	}
 #else
 	return false;
 #endif
@@ -478,7 +492,7 @@ bool terminal::leave_raw(bool for_command) noexcept {
 	cooked.c_lflag |= static_cast<tcflag_t>(ICANON | ECHO);
 	cooked.c_oflag |= static_cast<tcflag_t>(OPOST | ONLCR);
 	// Twice in a row says the same: the queue is only counted while raw.
-	if (for_command && (was_raw ? queue_may_have_wrapped() : line_editing_withheld())) {
+	if (for_command && (was_raw ? queue_may_wrap() : line_editing_withheld())) {
 		cooked.c_lflag &= ~static_cast<tcflag_t>(ICANON);
 		cooked.c_cc[VMIN] = 1;
 		cooked.c_cc[VTIME] = 0;

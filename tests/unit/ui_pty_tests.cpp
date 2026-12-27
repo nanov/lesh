@@ -27,6 +27,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>
@@ -4532,6 +4533,38 @@ TEST_P(UiPtyUnmarkedPaste, EveryReadTakesTheLineBehindIt) {
 	every_line_runs("read", "read x; echo \"got $x\" >>~/out\rtext %04d\r", "got text %04d\n");
 }
 
+TEST_P(UiPtyUnmarkedPaste, EveryLineRunsAtAnyPace) {
+	// What spoils a queue is a write between the shell's look at it and its
+	// switch, so the writer has no one speed: everything at once, or pieces of
+	// any size with pauses of any length.
+	const std::string out = home.path() + "/out";
+	std::random_device entropy;
+	for (int round = 0; round < 6; ++round) {
+		const unsigned seed = entropy();
+		SCOPED_TRACE("round " + std::to_string(round) + ", seed " + std::to_string(seed));
+		std::mt19937 pick{seed};
+		std::string typed, wanted;
+		for (int i = 0; i < 60; ++i) {
+			typed += numbered(i, pick() % 2 == 0 ? "echo row-%04d >>~/out\r" : "/bin/echo row-%04d >>~/out\r");
+			wanted += numbered(i, "row-%04d\n");
+		}
+		const std::string done = "done" + std::to_string(round);
+		typed += "echo " + done + "-$((1 + 1))\r";
+		::unlink(out.c_str());
+		ASSERT_TRUE(shell->wait_until_editing()) << seen();
+		for (std::string_view rest = typed; !rest.empty();) {
+			const std::size_t sizes[] = {1 + pick() % 80, 1 + pick() % 1100, 26, rest.size()};
+			const std::size_t size = round % 2 == 0 ? rest.size() : std::min(rest.size(), sizes[pick() % 4]);
+			shell->type(rest.substr(0, size), std::chrono::milliseconds{1});
+			rest.remove_prefix(size);
+			const unsigned longest[] = {1, 300, 4000, 30'000};
+			std::this_thread::sleep_for(std::chrono::microseconds{pick() % longest[pick() % 4]});
+		}
+		ASSERT_TRUE(shell->wait_for(done + "-2", 1, std::chrono::seconds{60}) && prompt()) << seen();
+		ASSERT_EQ(file_text(out), wanted);
+	}
+}
+
 TEST_P(UiPtyTypedAhead, WhatIsTypedBeforeTheFirstPromptAndDuringACommandRuns) {
 	// Below what a cooked terminal takes: past 1,024 bytes the kernel drops.
 	std::string typed, wanted;
@@ -4551,9 +4584,10 @@ TEST_P(UiPtyTypedAhead, WhatIsTypedBeforeTheFirstPromptAndDuringACommandRuns) {
 }
 
 TEST_P(UiPtyTypedAhead, ACommandReadsWhatWasTypedForIt) {
-	// Below a ring of bytes the terminal is as always: Ctrl-D ends the input.
+	// Behind the little a person types ahead the terminal is as always: Ctrl-D
+	// ends the input.
 	std::string text;
-	for (int i = 0; i < 40; ++i)
+	for (int i = 0; i < 20; ++i)
 		text += numbered(i, "line %04d\n");
 	ASSERT_TRUE(answered()) << seen();
 	ASSERT_TRUE(shell->type_while_held({"/bin/cat >~/out\r", text}));
@@ -4564,16 +4598,17 @@ TEST_P(UiPtyTypedAhead, ACommandReadsWhatWasTypedForIt) {
 }
 
 #if defined(__APPLE__)
-// `line` starts with more than a ring of bytes since the queue was last empty
-// and `text` still in it: the state in which ICANON stays off.
+// `line` starts with more behind it than a person types ahead, more than a ring
+// of bytes since the queue was last empty: the state in which ICANON stays off.
 class UiPtyWrappedQueue : public UiPtyTypedAhead {
 protected:
+	// Not a fifo: macOS does not always tell its reader that the writer has gone.
+	static constexpr const char* kGate = "/bin/sh -c 'until [ -e ~/gate ]; do sleep 0.02; done'\r";
 	void run_wrapped(const std::string& line, std::string_view text, bool answers = true) {
-		ASSERT_EQ(::mkfifo((home.path() + "/gate").c_str(), 0600), 0);
 		if (answers)
 			ASSERT_TRUE(answered()) << seen();
 		ASSERT_TRUE(shell->type_while_held(
-			{": " + std::string(600, 'x') + "; " + std::string{kSayUp} + "/bin/cat ~/gate\r", line + "\r"}));
+			{": " + std::string(600, 'x') + "; " + std::string{kSayUp} + kGate, line + "\r"}));
 		ASSERT_TRUE(shell->wait_until_up()) << seen();
 		shell->type(text.substr(0, 600));
 		std::ofstream{home.path() + "/gate"} << "\n";

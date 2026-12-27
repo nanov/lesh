@@ -2223,6 +2223,30 @@ TEST(UiLoopTerminal, BracketedPasteIsTurnedOnWithRawAndOffWithCooked) {
 	EXPECT_NE(pty.drain().find(kBracketedPasteOff), std::string::npos);
 }
 
+#if defined(__APPLE__)
+TEST(UiLoopTerminal, LineEditingComesBackOnlyOverAQueueThatCannotWrap) {
+	// #500: with 1,024 bytes since the queue was last empty macOS spoils it, and
+	// one write can bring it there between the shell's look and its switch.
+	for (const auto& [behind, editing] : {std::pair{0, true}, {100, true}, {300, false}}) {
+		SCOPED_TRACE(behind);
+		pty_pair pty;
+		ASSERT_TRUE(pty.ok());
+		terminal tty{pty.slave()};
+		ASSERT_TRUE(tty.enter_raw());
+		const std::string typed(static_cast<std::size_t>(behind) + 1, 'x');
+		ASSERT_EQ(::write(pty.master(), typed.data(), typed.size()), static_cast<ssize_t>(typed.size()));
+		char key = 0;
+		ASSERT_EQ(::read(pty.slave(), &key, 1), 1);
+		tty.note_read(1);
+		ASSERT_TRUE(tty.leave_raw(true));
+		EXPECT_EQ(tty.line_editing_withheld(), !editing);
+		struct termios now{};
+		ASSERT_EQ(::tcgetattr(pty.slave(), &now), 0);
+		EXPECT_EQ((now.c_lflag & ICANON) != 0, editing);
+	}
+}
+#endif
+
 TEST(UiLoopTerminal, SetForegroundPgrpOnSomethingThatIsNotATtyAnswersNoTty) {
 	// fish #6573's case: job control without a controlling terminal. Not a
 	// failure - the editor runs, it just has nobody to hand to.

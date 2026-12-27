@@ -1183,10 +1183,10 @@ and the mode is the pushed flags.
 Keys typed before the shell reads them. They mean what they would have meant to
 a shell that was waiting for them, however late it reads them. Keys behind an
 accepted line's Enter go to the command (#264): the shell never reads past an
-Enter, so they are still in the terminal's queue (#500). When that queue may have
-wrapped around its 1,024 bytes, macOS would spoil it on the way back to line
-editing, so the command runs without `ICANON`: `cat` then ends on Ctrl-C and not on
-Ctrl-D. The first line that finds the queue empty has `ICANON` again.
+Enter, so they are still in the terminal's queue (#500). Once that queue has wrapped
+around its 1,024 bytes, macOS spoils it on the way back to line editing. So with more
+than 256 bytes there, or while more keep coming, the command runs without `ICANON`:
+`cat` then ends on Ctrl-C and not on Ctrl-D. The first line that finds the queue empty has `ICANON` again.
 While the editor reads, VSUSP and
 VQUIT are off, so Ctrl-Z and Ctrl-\ are keys that lose no input (#483), and a
 Ctrl-Z behind an Enter stops the first job of that line, before it has read
