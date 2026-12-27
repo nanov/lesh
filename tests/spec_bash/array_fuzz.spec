@@ -45,3 +45,9 @@ for w in '${@:1:-1}' '${@::-1}' '${*: -1:-1}' '${a[@]:1:-1}' '${a[@]:9:-1}' '${@
 --- a slice of a hash counts from 1, and 0 is the first
 declare -A h=([k]=v); for w in :0 :1 :2 ': -1' ': -2' ': -3' ::1 :1:1 :2:-1; do eval 'printf "<%s>" "${h[@]'"$w"'}"'; echo " $w"; done
 declare -A h=([a]=1 [b]=2 [c]=3); a=("${h[@]:1}"); echo ${#a[@]}; a=("${h[@]:2}"); echo ${#a[@]}; a=("${h[@]: -1}"); echo ${#a[@]}; a=("${h[@]:3:5}"); echo ${#a[@]}
+
+--- @A of a whole Array or of "$@" is a field for each word, of a scalar the plain form
+p() { echo $#; printf '<%s>\n' "$@"; }
+s=x; p "${s[@]@A}" ${s[*]@A}; a=(x 'y z'); p "${a[@]@A}"; p "${a[*]@A}"; x="${a[@]@A}"; p "$x"; e=(); p "${e[@]@A}"; declare -A h=([k]='v w'); p "${h[@]@A}"
+declare -i i=3; p "${i[@]@A}"; set -- a 'b c'; p "${@@A}"; p "${*@A}"; set --; p "${@@A}"; unset u; p "${u[@]@A}"; (IFS=,; p "${a[@]@A}")
+p "${s[@]@a}"; p "${s[*]@a}"; p "${a[@]@a}"; set -- a b; p "${@@a}"; eval "${a[@]@A}"; p "${a[@]}"

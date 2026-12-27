@@ -7693,6 +7693,7 @@ bool expander::expand_transformed(std::string_view pbody, expand_context ctx,
 				words.push(v.elements[i]);
 		} else if (found) {
 			words.push(v.scalar);
+			whole = letter != 'A';  // `${s[@]@A}` is `${s@A}`
 		}
 	} else {
 		selection sel;
@@ -7731,22 +7732,49 @@ bool expander::expand_transformed(std::string_view pbody, expand_context ctx,
 				const std::string_view letters = pin(text.view());
 				for (std::string_view& w : words)
 					w = letters;
+				if (letters.empty() && as_fields && !arguments)
+					words.truncate(0);  // a scalar's: no field
 			}
 		} else if (whole) {
+			// `"${a[@]@A}"` is a field for each word of the declaration when IFS
+			// has a space, and any other form of it one text.
 			text.clear();
+			size_t starts[2] = {};
 			if (arguments && words.size() != 0) {
 				text.append("set --");
-				for (const std::string_view w : words) {
+				for (std::string_view& w : words) {
+					w = pin(transformed('Q', w));
 					text.push_back(' ');
-					text.append(transformed('Q', w));
+					text.append(w);
 				}
+				starts[0] = 4;
 			} else if (declared) {
 				_params.declaration_of(name, text);
+				words.truncate(0);
+				starts[0] = text.view().find(' ') + 1;
+				starts[1] = starts[0] == 0 ? 0 : text.view().find(' ', starts[0]) + 1;
 			}
-			const bool any = !text.empty();
-			words.truncate(0);
-			if (any)
-				words.push(pin(text.view()));
+			const std::string_view all = pin(text.view());
+			const std::string_view ifs = _params.ifs();
+			if ((!ifs.empty() && ifs.find(' ') == std::string_view::npos) || !as_fields || !ctx.double_quoted || !ctx.fields || starts[0] == 0) {
+				words.truncate(0);
+				if (!all.empty())
+					words.push(all);
+			} else if (arguments) {
+				word_list with_set{_pool, words.size() + 2};
+				with_set.push("set");
+				with_set.push("--");
+				for (const std::string_view w : words)
+					with_set.push(w);
+				words.truncate(0);
+				for (const std::string_view w : with_set)
+					words.push(w);
+			} else {
+				words.push(all.substr(0, starts[0] - 1));
+				if (starts[1] != 0)
+					words.push(all.substr(starts[0], starts[1] - starts[0] - 1));
+				words.push(all.substr(std::max(starts[0], starts[1])));
+			}
 		} else {
 			const std::string_view letters = pin(text.view());
 			text.clear();
