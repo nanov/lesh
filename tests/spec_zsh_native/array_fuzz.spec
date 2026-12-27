@@ -19,3 +19,9 @@ f() { local t; t[1]=(q); print in; }; f; print not reached
 
 --- into an unset name it makes an Array
 s[2]=(b c); typeset -p s
+
+--- under ksharrays flags and operators on a name without a subscript read element 0
+p() { print -r -- $#; print -rl -- "$@"; }
+setopt ksharrays; a=(x/y z q); b=a
+p ${(U)a}; p "${(U)a}"; p ${(@)a}; p ${(j:-:)a}; p ${(o)a}; p ${(P)b}; p ${a:h}; p "${a:u}"; p ${(q)a}; p ${^a}1
+p ${(U)a[@]}; p "${(@U)a[@]}"; p ${${a}}; p ${(M)a:#x*}; p ${(c)#a}; e=(); p "${(U)e}"; b=(z); p ${a[@]:|b}

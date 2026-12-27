@@ -4943,6 +4943,12 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 		if (v.is_hash() && half != hash_half::natural && half != hash_half::values) [[unlikely]] {
 			is_array = true;
 			entries(keys_of(name, v), v.elements, 0, v.elements.count);
+		} else if (v.is_array && !v.is_hash() && _options.on(zsh_opt::opt::ksharrays)) [[unlikely]] {
+			// Its first element, as it is without flags.
+			found = v.elements.count != 0 &&
+			        (v.shape != array_shape::gapped || _params.lookup_indices(name).at[0] == 0);
+			if (found)
+				words.push(pin(v.elements[0]));
 		} else if (v.is_array) {
 			is_array = true;
 			for (uint32_t i = 0; i < v.elements.count; ++i)
@@ -5428,7 +5434,9 @@ bool expander::combine_arrays(std::string_view spec, std::string_view name, bool
 	bool other_array = false;
 	bool other_found = false;
 	bool as_fields = false;
-	if (!fetch_parameter(other_name, {}, false, other, other_array, other_found, as_fields, status))
+	// The whole of it, under ksharrays too.
+	const std::string_view all = _options.on(zsh_opt::opt::ksharrays) ? "[@]" : "";
+	if (!fetch_parameter(other_name, all, false, other, other_array, other_found, as_fields, status))
 		return false;
 	if (!other_found && op == '^' && report_unset(other_name)) {
 		status = expansion_status::parameter_unset;
