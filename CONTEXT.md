@@ -192,9 +192,10 @@ substring.
 **Pattern substitution** _[curated]_:
 `${x/pat/rep}` (first match), `${x//pat/rep}` (every match), `${x/#pat/rep}` and
 `${x/%pat/rep}` (anchored at the start or the end), and zsh's `${x/#%pat/rep}` and
-`${x:/pat/rep}` (the whole value). The longest match at the leftmost position
-wins and the replacement is never rescanned; matching is by **character**, as for
-the trims. Follows zsh where it and bash differ: `&` in the replacement is an
+`${x:/pat/rep}` (the whole value). The match at the leftmost position wins:
+the longest one, but of zsh's `(a|b)` and its repeats the first that matches,
+alternatives from left to right (#347), as for `##`. The replacement is never
+rescanned; matching is by **character**, as for the trims. Follows zsh where it and bash differ: `&` in the replacement is an
 ordinary byte, an empty pattern matches before every character, an unset
 parameter is substituted into as empty, `//#` and `//%` anchor, and `"${*/a/b}"`
 substitutes once into the joined value while `"${@/a/b}"` and unquoted

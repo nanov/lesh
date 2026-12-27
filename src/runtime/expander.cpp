@@ -643,10 +643,11 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 // copy every byte twice. `sink` is called at least once, so an empty result
 // still reaches it.
 //
-// At each position the LONGEST match wins, and the search resumes after it: the
-// replacement is never rescanned, so `${x//a/aa}` terminates. An empty match
-// (`${x///X}`, `${x//$empty/X}`) inserts the replacement and steps over one
-// character, and the end of a non-empty value is never a match position - so
+// At each position the LONGEST match wins - in zsh, where the pattern has
+// `(a|b)` or a repeat, the first one found (first_end) - and the search resumes
+// after it: the replacement is never rescanned, so `${x//a/aa}` terminates. An
+// empty match (`${x///X}`, `${x//$empty/X}`) inserts the replacement and steps
+// over one character, and the end of a non-empty value is never a match position - so
 // zsh's `XaXbXc` for `abc`, and its `X` for an empty value. bash substitutes
 // nothing for an empty pattern; zsh is the parity target.
 template <class Sink>
@@ -655,10 +656,7 @@ void substitute(std::string_view value, const search_pattern& pattern, replace_k
 	const bool ascii = pattern.is_literal || is_ascii_text(value);
 	switch (kind) {
 		case replace_kind::whole:
-			if (pattern.extended) [[unlikely]]
-				sink(match_longest_at(pattern, value, 0, ascii) == value.size() ? replacement : value);
-			else
-				sink(pattern_match(pattern.text, value) ? replacement : value);
+			sink(matches_whole(pattern, value) ? replacement : value);
 			return;
 		case replace_kind::prefix: {
 			const size_t n = match_longest_at(pattern, value, 0, ascii);
@@ -1824,6 +1822,13 @@ int64_t expander::subscript_search(const subscript_flags& f, bool list, array_vi
 			bytes = trim_match(f.pattern, rest, true, backwards);
 			if (bytes == no_match)
 				continue;
+			// `(R)` takes the longest match here, whatever a trim takes.
+			if (backwards && f.pattern.find_first_of("(#^~") != std::string_view::npos)
+				for (size_t e = rest.size(); e > bytes; e = grapheme::character_before(rest, e))
+					if (pmatch(f.pattern, rest.substr(0, e))) {
+						bytes = e;
+						break;
+					}
 		}
 		if (--wanted != 0)
 			continue;
@@ -4167,7 +4172,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 	const bool ascii = is_ascii_text(value);
 	switch (kind) {
 		case replace_kind::whole:
-			if (match_longest_at(pattern, value, 0, ascii) == value.size())
+			if (matches_whole(pattern, value))
 				replace(0, value.size());
 			else
 				put(value);
@@ -5322,6 +5327,8 @@ std::string_view expander::match_operator(std::string_view word, std::string_vie
 				stop = best;
 			}
 		}
+		if (start != no_match && longest && may_end_early(pattern)) [[unlikely]]
+			stop = first_end(pattern, word, start, stop, dialect_of(pattern));
 		if (start != no_match)
 			std::ignore = span_match(pattern, word, start, stop, true);
 	}
@@ -5405,7 +5412,9 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
 			if (e >= word.size())
 				break;
 		}
-		return best;
+		return best == no_match || f.substring || !may_end_early(pattern)
+		           ? best
+		           : first_end(pattern, word, s, best, dialect_of(pattern));
 	};
 	switch (kind) {
 		case replace_kind::whole:
