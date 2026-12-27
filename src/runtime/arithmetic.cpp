@@ -580,8 +580,8 @@ private:
 		std::string_view name;
 		int64_t index = 0;
 		bool indexed = false;
-		std::string_view key{};  // an associative array's; no data otherwise
 		bool searched = false;   // `key` is `[(I)x]`, flags and all
+		std::string_view key{};  // an associative array's; no data otherwise
 	};
 
 	[[nodiscard]] bool zsh() const noexcept { return (_mode & arith_zsh) != 0; }
@@ -687,7 +687,7 @@ private:
 		if (!_live)
 			return {};
 		if constexpr (Wide) {
-			if (lv.searched) [[unlikely]]
+			if (lv.key.data() != nullptr && lv.searched) [[unlikely]]
 				return read_searched(lv);
 		}
 		bool is_set = true;
@@ -1213,9 +1213,9 @@ private:
 			need_wide();
 			return;
 		} else {
-			switch (lv.searched ? _vars.set_searched(lv.name, lv.key, value)
-			        : lv.key.data() != nullptr
-			            ? _vars.set_keyed(lv.name, lv.key, value)
+			switch (lv.key.data() != nullptr
+			            ? lv.searched ? _vars.set_searched(lv.name, lv.key, value)
+			                          : _vars.set_keyed(lv.name, lv.key, value)
 			            : _vars.set_element_value(lv.name, lv.index, value)) {
 				case element_write::ok: return;
 				case element_write::refused:

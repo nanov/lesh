@@ -2619,12 +2619,18 @@ expansion_status expander::select_hash(std::string_view name, std::string_view s
 		return exact ? subject == pattern : pmatch(pattern, subject);
 	};
 	if (!every) {
+		// An Array of the one element, where it is.
+		const auto alone = [&](std::string_view element) {
+			auto* const end = reinterpret_cast<uint32_t*>(_blocks.take(sizeof(uint32_t), alignof(uint32_t)));
+			*end = static_cast<uint32_t>(element.size());
+			return array_view{element.data(), end, 1};
+		};
 		for (uint32_t i = 0; i < v.elements.count; ++i) {
 			if (!matches(i))
 				continue;
 			const std::string_view chosen = by_key ? all_keys[i] : v.elements[i];
 			// The value `(r)` or `(k)` found is an Array of one: `$#h[(r)a*]` is 1.
-			const array_view one = by_key ? array_view{} : pack_views(&chosen, 1);
+			const array_view one = by_key ? array_view{} : alone(chosen);
 			if (!rest.empty()) {
 				parameter_value given;
 				given.is_array = !by_key;
@@ -2634,8 +2640,7 @@ expansion_status expander::select_hash(std::string_view name, std::string_view s
 			}
 			out.found = true;
 			if (!by_key) {
-				const std::string_view key = all_keys[i];
-				picked.keys = pack_views(&key, 1);
+				picked.keys = alone(all_keys[i]);
 				picked.values = out.elements = one;
 				out.is_array = true;
 				out.last = 1;
@@ -3773,23 +3778,40 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& v
 	return s;
 }
 
-expansion_status expander::evaluate_substring(std::string_view offset,
-                                              std::string_view length, bool has_length,
-                                              std::string_view name, std::string_view subscripts,
-                                              substring_bounds& out) noexcept {
+// Whether reading a slice's bound can neither fail nor change anything: `n`,
+// ` -2`, `n-1`.
+static bool plain_bound(std::string_view text) noexcept {
+	for (const char c : text)
+		if (!lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)) &&
+		    c != '-' && c != ' ')
+			return false;
+	return !text.empty() && text.back() != '-' && text.back() != ' ';
+}
+
+[[gnu::always_inline]] inline expansion_status expander::evaluate_substring(
+	std::string_view offset, std::string_view length, bool has_length, std::string_view name,
+	std::string_view subscripts, substring_bounds& out) noexcept {
 	out.has_length = has_length;
 	const bool plain = plain_integer(offset, out.offset);
-	if (!plain || (has_length && (!plain_integer(length, out.length) || out.length < 0))) {
-		if (_options.on(zsh_opt::opt::basharrays) && !name.empty()) [[unlikely]]
+	if (!plain) {
+		if (_options.on(zsh_opt::opt::basharrays) && !plain_bound(offset) && !name.empty()) [[unlikely]]
 			return bash_substring(offset, length, name, subscripts, out);
-		if (!plain) {
-			const expansion_status s = evaluate_arithmetic(offset, out.offset, true);
-			if (s != expansion_status::ok)
-				return s;
-		}
-		if (has_length && !plain_integer(length, out.length))
-			return evaluate_arithmetic(length, out.length, true);
+		const expansion_status s = evaluate_arithmetic(offset, out.offset, true);
+		if (s != expansion_status::ok)
+			return s;
 	}
+	if (!has_length)
+		return expansion_status::ok;
+	if (!plain_integer(length, out.length)) {
+		if (_options.on(zsh_opt::opt::basharrays) && !plain_bound(length) && !name.empty()) [[unlikely]]
+			return bash_substring(offset, length, name, subscripts, out);
+		const expansion_status s = evaluate_arithmetic(length, out.length, true);
+		if (s != expansion_status::ok)
+			return s;
+	}
+	// A list takes no length below 0 in bash.
+	if (out.length < 0 && _options.on(zsh_opt::opt::basharrays) && !name.empty()) [[unlikely]]
+		return bash_substring(offset, length, name, subscripts, out);
 	return expansion_status::ok;
 }
 
@@ -4483,7 +4505,9 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 // parameter named by a sign, `${+@}`.
 bool expander::expand_is_set(std::string_view spec) noexcept {
 	const size_t n = parameter_name_length(spec);
-	if (n == 0 || std::string_view{"@*#?-$!"}.find(spec[0]) != std::string_view::npos)
+	// `$+@` and its like are no test.
+	if (n == 0 || !lesh::string_utils::is_valid_var_name_non_first_char(
+	                  static_cast<unsigned char>(spec[0])))
 		return false;
 	const std::string_view name = spec.substr(0, n);
 	bool set = false;
