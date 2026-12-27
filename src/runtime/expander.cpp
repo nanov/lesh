@@ -2085,6 +2085,14 @@ expansion_status expander::read_subscript_side(std::string_view text, subscript_
 	return s;
 }
 
+// zsh's `(i)` and `(I)` give an index, which can end a range and not start one.
+bool expander::starts_no_range(const subscript_flags& f) noexcept {
+	if (f.how != 'i' && f.how != 'I')
+		return false;
+	fail("invalid subscript");
+	return true;
+}
+
 bool expander::assign_subscripted(std::string_view name, std::string_view subscripts,
                                   std::string_view value, bool double_quoted) noexcept {
 	if (_assign == nullptr)
@@ -2142,6 +2150,8 @@ expansion_status expander::flagged_write_subscript(std::string_view name,
 		return s;
 	range = end < interior.size();
 	if (range) {
+		if (fa.present && starts_no_range(fa))
+			return expansion_status::expansion_error;
 		const std::string_view second = interior.substr(end + 1);
 		size_t second_end = 0;
 		s = read_subscript_side(second, !second.empty() && second[0] == '(' ? &fb : nullptr, b,
@@ -2336,6 +2346,8 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 			return first;
 		g.kind = end >= inner.size() ? group_kind::index : group_kind::range;
 		if (g.kind == group_kind::range) {
+			if (g.fa != kPlain && starts_no_range(flags[g.fa])) [[unlikely]]
+				return expansion_status::expansion_error;
 			size_t second_end = 0;
 			const expansion_status second = read_side(inner.substr(end + 1), g.fb, g.b, second_end);
 			if (second != expansion_status::ok)

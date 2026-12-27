@@ -64,3 +64,8 @@ s=x; print -r -- ${s[0]-a} ${+s[0]} ${s[2]-a} ${+s[2]} ${+s[-2]} ${s[0]:-b}; s=;
 --- a refused ${name=word} is an error that eval contains, status 1
 eval ': ${a[0]=x}'; print $?; readonly r; eval ': ${r:=x}'; print $?; s=ab; eval ': ${s[0]=x}'; print $? $s
 f() { : ${r:=x}; print in; }; f; print not reached
+
+--- (i) and (I) start no range, and end one
+a=(a b c); s=abc
+for w in '${a[(i)b,3]}' '$a[(Ie)b,-1]' '${#a[(i)b,(r)c]}' '${s[(i)b,3]}'; do eval "print $w"; print $?; done
+print ${a[1,(i)b]} ${s[1,(I)b]} ${a[(r)b,3]}

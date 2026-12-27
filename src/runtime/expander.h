@@ -1324,6 +1324,7 @@ private:
 	                                       int64_t n, std::string_view value) noexcept;
 	[[nodiscard]] int64_t word_search(const subscript_flags& f,
 	                                  const tl::arena_array<std::string_view>& words) noexcept;
+	[[nodiscard, gnu::cold, gnu::noinline]] bool starts_no_range(const subscript_flags& f) noexcept;
 	[[gnu::noinline]] void apply_flagged_group(const subscript_flags* fa,
 	                                           const subscript_flags* fb, bool range, int64_t a,
 	                                           int64_t b, array_view& elements,
