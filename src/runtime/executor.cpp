@@ -683,6 +683,45 @@ int report_exec_failure(const char* name, int failure) {
 	_exit(report_exec_failure(argv[0], failure));
 }
 
+// What a capture holds takes `more` bytes: false past the memory limit (#493),
+// and then nobody reads on. `into` is an arena array or a string.
+template <class Text>
+[[nodiscard]] bool capture_takes(Text& into, const char* bytes, size_t more) {
+	if (into.size() + more > into.capacity() &&
+	    !tl::memory_limit::has_room(std::max(into.capacity() * 2, into.size() + more))) [[unlikely]] {
+		tl::memory_limit::pass();
+		return false;
+	}
+	if constexpr (std::is_same_v<Text, tl::string>)
+		into.append(std::string_view{bytes, more});
+	else
+		std::memcpy(into.extend(more), bytes, more);
+	return true;
+}
+
+// The text of a sink into the word. A sink that met the limit has lost some of
+// it, and its substitution fails (runner_adapter).
+void take_text(tl::string& text, tl::arena_array<char>& out) {
+	if (text.size() - 1 < tl::memory_limit::kCounted - 1) [[likely]]
+		copy_bytes(out.extend(text.size()), text.data(), text.size());
+	else if (!text.empty() && !tl::memory_limit::passed())
+		(void)capture_takes(out, text.data(), text.size());
+	// The sinks keep their storage between substitutions, but not that of a
+	// large one.
+	if (text.capacity() >= size_t{1} << 20) [[unlikely]]
+		text = tl::string{};
+}
+
+// Nobody reads what these write any more: they end as at a closed pipe, also
+// one that would not write again for a while.
+void end_writers(const pid_t* pids, size_t count) noexcept {
+	if (!tl::memory_limit::passed()) [[likely]]
+		return;
+	for (size_t i = 0; i < count; ++i)
+		if (pids[i] > 0)
+			(void)::kill(pids[i], SIGPIPE);
+}
+
 // The status a command reports when one of its redirections failed.
 //
 // POSIX only requires "greater than zero", so this follows dash, which answers 2
@@ -2835,9 +2874,8 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 				const ssize_t got = ::read(ends[0], buffer, sizeof(buffer));
 				if (got < 0 && errno == EINTR)
 					continue;
-				if (got <= 0)
+				if (got <= 0 || !capture_takes(*entry.sink, buffer, static_cast<size_t>(got)))
 					break;
-				entry.sink->append(std::string_view{buffer, static_cast<size_t>(got)});
 				continue;
 			}
 			if (watched[1].fd >= 0 && watched[1].revents != 0) {
@@ -2865,6 +2903,7 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 			_pending_captures.push_back({ends[0], entry.sink});
 		else
 			::close(ends[0]);
+		end_writers(&pid, reaped ? 0 : 1);
 		if (!reaped)
 			(void)reap(pid, 0, &wait_status);
 	}
@@ -2926,9 +2965,8 @@ void tree_walking_executor::drain_pending_captures(const tl::string* sink) noexc
 			const ssize_t got = read_unless(pending.fd, buffer, sizeof(buffer), &hung_up);
 			if (got < 0 && errno == EINTR && !hung_up())
 				continue;
-			if (got <= 0)
+			if (got <= 0 || !capture_takes(*pending.sink, buffer, static_cast<size_t>(got)))
 				break;
-			pending.sink->append(std::string_view{buffer, static_cast<size_t>(got)});
 		}
 		::close(pending.fd);
 	}
@@ -4550,6 +4588,8 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 void tree_walking_executor::run_pending_traps() {
 	if (!_state.signals().any_pending())
 		return;  // the common case, kept cheap
+	if (tl::memory_limit::passed()) [[unlikely]]
+		memory_limit_passed();
 	// zsh's DEBUG after the command that set it (#428): see take_debug_set.
 	if (_state.signals().take_debug_set()) [[unlikely]]
 		debug_after_set();
@@ -4709,6 +4749,10 @@ void tree_walking_executor::run_pending_traps() {
 //                          and the loop hears of it afterwards (end_wait).
 shell_state::trap_in_wait tree_walking_executor::run_traps_in_wait() {
 	using trap_in_wait = shell_state::trap_in_wait;
+	if (tl::memory_limit::passed()) [[unlikely]] {
+		memory_limit_passed("input: ");
+		return trap_in_wait::leaves;  // nothing is assigned
+	}
 	run_pending_traps();
 	if (_exit_requested)
 		return trap_in_wait::leaves;
@@ -5992,10 +6036,18 @@ private:
 
 // What `fd` holds, and closes it: straight into the string, in one read for a
 // regular file and one more that finds its end.
-static void read_whole(int fd, const struct stat* st, tl::string& out) {
+// False when it is more than the shell may hold (#493).
+[[nodiscard]] static bool read_whole(int fd, const struct stat* st, tl::string& out) {
 	const ended_by_a_child wakes{st != nullptr && S_ISFIFO(st->st_mode)};
 	size_t have = 0;
-	out.resize(st != nullptr && S_ISREG(st->st_mode) ? static_cast<size_t>(st->st_size) + 1 : 4096);
+	const size_t room =
+		st != nullptr && S_ISREG(st->st_mode) ? static_cast<size_t>(st->st_size) + 1 : 4096;
+	if (!tl::memory_limit::has_room(room)) [[unlikely]] {
+		tl::memory_limit::pass();
+		::close(fd);
+		return false;
+	}
+	out.resize(room);
 	for (;;) {
 		const ssize_t got = ::read(fd, out.data() + have, out.size() - have);
 		if (got < 0 && errno == EINTR)
@@ -6005,9 +6057,12 @@ static void read_whole(int fd, const struct stat* st, tl::string& out) {
 		have += static_cast<size_t>(got);
 		if (have == out.size())
 			out.resize(have + have / 2 + 4096);
+		if (tl::memory_limit::passed()) [[unlikely]]
+			break;
 	}
 	out.resize(have);
 	::close(fd);
+	return !tl::memory_limit::passed();
 }
 
 static bool read_function_file(const char* file, tl::string& text) {
@@ -6015,8 +6070,7 @@ static bool read_function_file(const char* file, tl::string& text) {
 	if (fd < 0)
 		return false;
 	struct stat st {};
-	read_whole(fd, ::fstat(fd, &st) == 0 ? &st : nullptr, text);
-	return true;
+	return read_whole(fd, ::fstat(fd, &st) == 0 ? &st : nullptr, text);
 }
 
 int tree_walking_executor::load_function(std::string_view name, const tl::string& file,
@@ -6665,7 +6719,11 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		return true;
 	}
 	tl::string source;
-	read_whole(fd, known ? &st : nullptr, source);
+	if (!read_whole(fd, known ? &st : nullptr, source)) [[unlikely]] {
+		memory_limit_passed(".: ");
+		status = _state.last_status();
+		return true;
+	}
 	if (!_state.like_zsh())
 		drop_nul_bytes(source);
 	// A diagnostic inside the script names the SCRIPT, not `$0`, because the line
@@ -10048,6 +10106,35 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 	return 1;
 }
 
+// The shell holds more than its share of memory (#493), and nothing refused it
+// on the way: the command that did it fails as an expansion error of this
+// preset does. The text of a layered `$( )` that did is the substitution's to
+// fail for: the body ends here, and `capture`'s caller finds the limit passed.
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::memory_limit_passed(const char* what) {
+	if (_state.layer_depth() != 0 && _state.captured_output() != nullptr) {
+		_exit_requested = true;
+		_state.set_last_status(128 + SIGPIPE);
+		return;
+	}
+	(void)tl::memory_limit::take();
+	if (_expansion_error)
+		return;  // the command failed of it, or of something else, and said so
+	constexpr const char* kWords = "%stoo large: the shell may hold %llu MiB of memory";
+	if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+		report_zsh({}, kWords, what, tl::memory_limit::mebibytes());
+	else
+		report(kWords, what, tl::memory_limit::mebibytes());
+	if (_state.opts().on(zsh_opt::opt::errorabort)) {
+		(void)abort_to_eval();
+		return;
+	}
+	_state.set_last_status(kExpansionError);
+	if (!_state.interactive() || _state.is_command_string())
+		_exit_requested = true;
+	else
+		abandon_line(kExpansionError);
+}
+
 [[gnu::cold]] int tree_walking_executor::discard_to_top() {
 	if (_state.in_subshell() || _state.is_command_string()) {
 		_exit_requested = true;
@@ -12817,8 +12904,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 			statuses.push(result.status);
 			if (is_last) {
 				if (capture != nullptr)
-					for (const char c : _capture_text)
-						capture->push(c);
+					take_text(_capture_text, *capture);
 				break;
 			}
 			const std::string_view text{_capture_text.data(), _capture_text.size()};
@@ -12929,6 +13015,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		if (!launch_failed)
 			drain_capture(capture_pipe[0], *capture);
 		close_if_open(capture_pipe[0]);
+		end_writers(pids.data(), pids.size());
 	}
 
 	if (launch_failed) {
@@ -13482,10 +13569,8 @@ void tree_walking_executor::drain_capture(int fd, tl::arena_array<char>& out) {
 		const ssize_t got = read_unless(fd, buffer, sizeof(buffer), &hung_up);
 		if (got < 0 && errno == EINTR)
 			continue;
-		if (got <= 0)
+		if (got <= 0 || !capture_takes(out, buffer, static_cast<size_t>(got)))
 			break;
-		for (ssize_t i = 0; i < got; ++i)
-			out.push(buffer[i]);
 	}
 }
 
@@ -13629,8 +13714,8 @@ int tree_walking_executor::read_capture_file(const tree& inner, node_index redir
 			break;
 		}
 		if (out != nullptr) {
-			for (ssize_t i = 0; i < got; ++i)
-				out->push(buffer[i]);
+			if (!capture_takes(*out, buffer, static_cast<size_t>(got)))
+				break;
 			continue;
 		}
 		for (ssize_t done = 0; done < got;) {
@@ -13864,8 +13949,7 @@ void tree_walking_executor::capture_in_process(char** argv, tl::arena_array<char
 		result.status = 127;
 	}
 	_state.set_captured_output(outer);
-	for (const char c : _capture_text)
-		out.push(c);
+	take_text(_capture_text, out);
 	_state.set_last_status(result.status);
 	++_substitutions;
 }
@@ -13919,6 +14003,7 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
 	// Drained even when nothing ran: `$(nosuch 2>&1)` put its diagnostic here.
 	drain_capture(pipe_fds[0], out);
 	close(pipe_fds[0]);
+	end_writers(&child.pid, 1);
 
 	// 127, 126 or a redirection's 2 when nothing ran, reported already.
 	int status = child.status;
@@ -14109,8 +14194,7 @@ bool tree_walking_executor::capture_in_layer(const tree& inner, std::string_view
 	if (!_pending_captures.empty()) [[unlikely]]
 		drain_pending_captures(&text);
 	--_capture_layers;
-	for (const char c : text)
-		out.push(c);
+	take_text(text, out);
 	++_substitutions;
 	return true;
 }
@@ -14124,9 +14208,8 @@ void read_to_end(int fd, tl::string& sink) noexcept {
 		const ssize_t got = read_unless(fd, buffer, sizeof(buffer), &hung_up);
 		if (got < 0 && errno == EINTR)
 			continue;
-		if (got <= 0)
+		if (got <= 0 || !capture_takes(sink, buffer, static_cast<size_t>(got)))
 			return;
-		sink.append(std::string_view{buffer, static_cast<size_t>(got)});
 	}
 }
 
@@ -14136,10 +14219,7 @@ bool read_once(int fd, tl::string& sink) noexcept {
 	const ssize_t got = ::read(fd, buffer, sizeof(buffer));
 	if (got < 0)
 		return errno == EINTR || errno == EAGAIN;
-	if (got == 0)
-		return false;
-	sink.append(std::string_view{buffer, static_cast<size_t>(got)});
-	return true;
+	return got != 0 && capture_takes(sink, buffer, static_cast<size_t>(got));
 }
 
 // How reading a spawned command's capture ended: at the pipe's end (`eof`),
@@ -14392,8 +14472,10 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 			// did once its wait returned.
 			_pending_captures.push_back({ends[0], sink});
 		} else {
-			read_to_end(ends[0], *sink);
+			if (!tl::memory_limit::passed()) [[likely]]
+				read_to_end(ends[0], *sink);
 			::close(ends[0]);
+			end_writers(&child.pid, 1);
 		}
 	}
 	// 1 when it could not start, and 127, 126 or a redirection's 2 when
@@ -14973,6 +15055,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	pass_missed_interrupt(&pid, 1);
 	drain_capture(pipe_fds[0], out);
 	close(pipe_fds[0]);
+	end_writers(&pid, 1);
 
 	int wait_status = 0;
 	// NO WUNTRACED (#161). There is no prompt to return to: the substitution's

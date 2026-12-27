@@ -1058,6 +1058,8 @@ printf_status run_printf(shell_state& state, std::string_view who, bool zsh, con
 
 bool assign_printed(shell_state& state, std::string_view who, std::string_view name,
                     const tl::string& text, const tl::vector<size_t>* pass_ends, bool zsh) {
+	if (tl::memory_limit::passed()) [[unlikely]]
+		return false;  // the text is not whole, and the boundary reports it
 	note_value(text.view());
 	if (!is_variable_name(name)) {
 		if (state.opts().on(zsh_opt::opt::zshdiagnostics))

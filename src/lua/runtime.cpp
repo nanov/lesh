@@ -68,11 +68,14 @@ bool g_jit_engine = true;
 // below 2^47, so neither branch is expected to run.
 constexpr std::uint64_t kGc64Limit = std::uint64_t{1} << 47;
 
-void* lua_system_alloc(void*, void* ptr, size_t, size_t nsize) noexcept {
+void* lua_system_alloc(void*, void* ptr, size_t osize, size_t nsize) noexcept {
 	if (nsize == 0) {
 		tl::free(ptr);
 		return nullptr;
 	}
+	// Lua's own "not enough memory" (#493). A block that shrinks is never refused.
+	if (nsize >= tl::memory_limit::kCounted && nsize > osize && !tl::memory_limit::ask(nsize)) [[unlikely]]
+		return nullptr;
 	void* const block = tl::realloc(ptr, nsize);
 	if (block == nullptr)
 		return nullptr;

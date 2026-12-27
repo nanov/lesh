@@ -365,9 +365,9 @@ bool read_whole(const char* path, tl::string& out) {
 	if (in == nullptr)
 		return false;
 	char chunk[4096];
-	for (size_t got; (got = std::fread(chunk, 1, sizeof chunk, in)) > 0;)
+	for (size_t got; !tl::memory_limit::passed() && (got = std::fread(chunk, 1, sizeof chunk, in)) > 0;)
 		out.append(chunk, got);
-	const bool good = std::ferror(in) == 0;
+	const bool good = std::ferror(in) == 0 && !tl::memory_limit::passed();
 	std::fclose(in);
 	return good;
 }

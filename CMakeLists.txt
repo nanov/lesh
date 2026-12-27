@@ -217,7 +217,8 @@ enable_testing()
 
 # leshtl: lesh's own template library (#350, ADR-0019) - the arena, the arena
 # containers and `inline_vector`, namespace `lesh::tl`, and the one allocation
-# entry point. Header-only, so INTERFACE. Below the substrate: `fork_guard.h`
+# entry point. INTERFACE: headers, and one source, memory_limit.cpp, which is
+# compiled into the substrate. Below the substrate: `fork_guard.h`
 # counts the arena's allocations. The one header it takes from the substrate is
 # `substrate/assert.h`, a macro with no object code.
 add_library(lesh_leshtl INTERFACE
@@ -234,6 +235,7 @@ add_library(lesh_leshtl INTERFACE
 	src/leshtl/inline_vector.h
 	src/leshtl/insertion_map.h
 	src/leshtl/libcpp_config.h
+	src/leshtl/memory_limit.h
 	src/leshtl/name_table.h
 	src/leshtl/nul_terminated.h
 	src/leshtl/small_string.h
@@ -263,6 +265,7 @@ target_link_libraries(lesh_leshtl INTERFACE lesh_options)
 # owned by one translation unit, or `ls` and the completion pager each parse
 # and cache their own.
 add_library(lesh_substrate STATIC
+	src/leshtl/memory_limit.cpp
 	src/substrate/abi_status.h
 	src/substrate/args.cpp
 	src/substrate/args.h
@@ -1104,6 +1107,7 @@ add_executable(lesh_tests
 	tests/unit/gapped_array_tests.cpp
 	tests/unit/typeset_tests.cpp
 	tests/unit/layer_tests.cpp
+	tests/unit/memory_limit_tests.cpp
 	tests/unit/subshell_layer_tests.cpp
 	tests/unit/debug_trap_tests.cpp
 	tests/unit/emulate_tests.cpp
@@ -1287,7 +1291,7 @@ target_compile_definitions(lesh_tests PRIVATE
 # ankerl is a test-time comparator under tests/third_party/, SYSTEM so its
 # warnings are not ours; nothing in src/ sees it. Release numbers only.
 add_executable(lesh_name_table_bench tests/bench/name_table_bench.cpp)
-target_link_libraries(lesh_name_table_bench PRIVATE lesh_leshtl)
+target_link_libraries(lesh_name_table_bench PRIVATE lesh_substrate)
 target_include_directories(lesh_name_table_bench SYSTEM PRIVATE
 	"${PROJECT_SOURCE_DIR}/tests/third_party")
 # The pty test drives the REAL binary rather than a session forked out of the

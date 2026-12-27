@@ -726,6 +726,8 @@ bool process_is_exiting(pid_t pid) noexcept {
 }
 
 signal_state::signal_state() {
+	// A passed memory limit is looked at where a signal is (#493).
+	tl::memory_limit::g_wake = &g_any_pending;
 	_entries.resize(kTrapConditions);
 	// ISSUE #37. Which signals arrived already ignored has to be captured HERE, and
 	// nowhere later: install() is the only thing that changes a disposition, and it

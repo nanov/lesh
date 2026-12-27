@@ -6702,6 +6702,67 @@ TEST(UiPtyExecution, ControlCInACommandSubstitutionFiresTheIntTrapAndTheLineGoes
 	}
 }
 
+// #493: what has no end meets the memory limit. The line fails, its producer is
+// ended and reaped, and the prompt goes on with the memory it had. The producers
+// here write 40 MB against 8.
+TEST(UiPtyExecution, AValuePastTheMemoryLimitFailsItsLineAndThePromptGoesOn) {
+	for (const char* execution : kExecutionModes) {
+		for (const char* subshell : {"", "fork"}) {
+			SCOPED_TRACE(std::string{mode_name(execution)} + " LESH_SUBSHELL=" + subshell);
+			const scratch_home home{kRc};
+			::setenv("LESH_MEMORY_LIMIT", "8388608", 1);
+			if (*subshell != '\0')
+				::setenv("LESH_SUBSHELL", subshell, 1);
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			::unsetenv("LESH_SUBSHELL");
+			::unsetenv("LESH_MEMORY_LIMIT");
+			ASSERT_TRUE(shell.alive());
+			ASSERT_TRUE(shell.wait_for(kPrompt));
+			std::size_t prompts = 1;
+			std::size_t said = 0;
+			for (const char* line :
+			     {"x=$(head -c 40000000 /dev/zero)", "x=$(echo a; head -c 40000000 /dev/zero)",
+			      "x=aaaaaaaaaaaaaaaa; while :; do x+=$x; done"}) {
+				SCOPED_TRACE(line);
+				shell.type(std::string{line} + "; echo $((1 + 1))-ran-anyway\r");
+				ASSERT_TRUE(shell.wait_for("too large: the shell may hold 8 MiB", ++said))
+					<< shell.seen();
+				ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
+			}
+			// `read` in a pipeline is a child of the prompt's, and only it fails.
+			shell.type("head -c 40000000 /dev/zero | tr '\\0' a | read x\r");
+			ASSERT_TRUE(shell.wait_for("input: too large", 1)) << shell.seen();
+			ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
+			// The editor is in order: a key in the middle of the line, and no child.
+			shell.type("x=$(head -c 1000000 /dev/zero | tr '\\0' a); jobs; echo ${#}-fine\x1b[D");
+			shell.type("\x1b[D\x1b[D\x1b[D\x1b[D\x1b[Dx\r");
+			EXPECT_TRUE(shell.wait_for("1000000-fine")) << shell.seen();
+			EXPECT_EQ(shell.count_of("2-ran-anyway"), 0u) << shell.seen();
+		}
+	}
+}
+
+TEST(UiPtyExecution, ControlCEndsALargeCapture) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{kRc};
+		::setenv("LESH_MEMORY_LIMIT", "33554432", 1);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		::unsetenv("LESH_MEMORY_LIMIT");
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		// Large blocks are held, and more is awaited.
+		shell.type("x=$(/bin/sh -c 'head -c 5000000 /dev/zero; echo up-$((1 + 1)) >&2; "
+		           "exec sleep 60'); echo $((1 + 1))-ran-anyway\r");
+		ASSERT_TRUE(shell.wait_until_up()) << shell.seen();
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+		shell.type("echo status=$?\r");
+		EXPECT_TRUE(shell.wait_for("status=130")) << shell.seen();
+		EXPECT_EQ(shell.count_of("2-ran-anyway"), 0u) << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ControlCInALayeredCommandSubstitutionActsAsInAForkedOneInBothModes) {
 	// #331 phase 3: a body of shell code runs in a layer of the shell itself,
 	// so no child is there to die of the SIGINT. The layer ends the body as

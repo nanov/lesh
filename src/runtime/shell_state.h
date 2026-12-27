@@ -1120,6 +1120,9 @@ public:
 	// Under zshdiagnostics the wording is zsh's, `(eval):3: read-only variable: r`,
 	// for every `who`: zsh names no builtin in it (#285 follow-up).
 	static void report_readonly(std::string_view who, std::string_view name);
+	// Refuses a write past the memory limit (#493), for report_readonly to word.
+	// Always false.
+	[[gnu::cold, gnu::noinline]] static bool refuse_large();
 	// Whether the last report_readonly was a readonly refusal, cleared by asking.
 	// The executor's assignment error and try_run_builtin ask it: under `set -o
 	// zsh` a readonly refusal is zsh's error abort, any other refusal keeps
@@ -2433,6 +2436,7 @@ public:
 		// A FIFTH (#368): the child is not the main shell, whose exit is the one
 		// that runs `zshexit`.
 		_in_subshell = true;
+		tl::memory_limit::forked();
 		// A SIXTH (#316): the parent's own write ends - a Lua job's stdin pipe -
 		// are closed, or a subshell that never execs would keep them open and
 		// the job's program would see no EOF until it ended.
@@ -3433,6 +3437,10 @@ private:
 	// The entry an array write lands in: refused (null) when readonly, created
 	// when absent. The hooks every write runs - PATH, OPTIND, FUNCNEST - run here.
 	[[nodiscard]] variable* array_target(std::string_view name, bool& created);
+	// Whether the string `now`, or a new one, may come to `size` bytes. Refuses.
+	[[gnu::cold, gnu::noinline]] static bool takes_large(const tl::small_string* now, size_t size);
+	[[nodiscard]] static bool has_room_for(const array_storage* now, size_t bytes,
+	                                       size_t entries) noexcept;
 	[[nodiscard]] bool fill_array(variable& v, std::span<const std::string_view> elements,
 	                              bool append);
 	// The entry an element write lands in, an Array whatever it was: null, with

@@ -1000,6 +1000,7 @@ private:
 	int abort_to_eval();
 	// bash's too many operands (failure_kind::discards).
 	int discard_to_top();
+	void memory_limit_passed(const char* what = "");
 	// zsh's nomatch (#338), already reported: zsh's error abort under
 	// errorabort, as for a refused readonly write, and otherwise the fatal
 	// expansion error POSIX makes of any other. `_no_match` makes the command's
@@ -1965,7 +1966,8 @@ private:
 		explicit runner_adapter(tree_walking_executor& owner) noexcept : _owner(owner) {}
 		substitution_result run_and_capture(std::string_view code,
 		                                    tl::arena_array<char>& out) override {
-			return _owner.capture(code, out);
+			const substitution_result did = _owner.capture(code, out);
+			return tl::memory_limit::passed() ? substitution_result::too_large : did;
 		}
 		bool command_path(std::string_view name, tl::string& out) override {
 			return _owner.command_path(name, out);

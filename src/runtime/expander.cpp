@@ -749,10 +749,14 @@ void expander::append(std::string_view bytes) noexcept {
 	// bytes and nothing else.
 	// One copy per run rather than a push per byte: `s=$s.x` hands this the
 	// whole of `s` every time.
-	if (!bytes.empty()) {
+	// Empty and large in one compare: the memory limit's question (#493) is only
+	// for the second.
+	if (bytes.size() - 1 < tl::memory_limit::kCounted - 1) [[likely]] {
 		if (_field_escaped)
 			copy_bytes(_pattern->extend(bytes.size()), bytes.data(), bytes.size());
 		copy_bytes(_current->extend(bytes.size()), bytes.data(), bytes.size());
+	} else if (!bytes.empty()) {
+		append_large(bytes);
 	}
 	// Content, so any separator run is over even when `bytes` is empty: `''` after
 	// a separator starts a field, which is what makes `bracket ''$b''` two fields
@@ -760,6 +764,61 @@ void expander::append(std::string_view bytes) noexcept {
 	_run = split_run::none;
 	_run_closed_a_field = false;
 	_field_started = true;
+}
+
+void expander::too_large(const char* what) noexcept {
+	(void)tl::memory_limit::take();
+	if (_fatal_error)
+		return;  // said once
+	fail("%s: too large: the shell may hold %llu MiB of memory", what, tl::memory_limit::mebibytes());
+}
+
+void expander::append_large(std::string_view bytes) noexcept {
+	if (_fatal_error)
+		return;
+	const size_t wanted = _current->size() + bytes.size();
+	if (wanted > _current->capacity() &&
+	    !tl::memory_limit::has_room(std::max(wanted, _current->capacity() * 2))) {
+		too_large("expansion");
+		return;
+	}
+	if (_field_escaped)
+		copy_bytes(_pattern->extend(bytes.size()), bytes.data(), bytes.size());
+	copy_bytes(_current->extend(bytes.size()), bytes.data(), bytes.size());
+}
+
+// A replacement can make a value many times as long, one short piece at a time.
+void expander::put_replaced(tl::arena_array<char>& built, std::string_view piece) noexcept {
+	const size_t wanted = built.size() + piece.size();
+	if (wanted > built.capacity() && wanted >= tl::memory_limit::kCounted) [[unlikely]] {
+		if (_fatal_error)
+			return;
+		if (!tl::memory_limit::has_room(std::max(wanted, built.capacity() * 2))) {
+			too_large("expansion");
+			return;
+		}
+	}
+	copy_bytes(built.extend(piece.size()), piece.data(), piece.size());
+}
+
+// A large value in pieces, because its fields can take many times its size: each
+// is a view and a block of its own.
+template <bool Literal>
+void expander::split_large(std::string_view bytes,
+                           tl::arena_array<std::string_view>& out) noexcept {
+	constexpr size_t kPiece = tl::memory_limit::kCounted - 1;
+	while (!bytes.empty() && !_fatal_error) {
+		if (!tl::memory_limit::has_room(tl::memory_limit::kCounted)) {
+			too_large("expansion");
+			return;
+		}
+		size_t n = std::min(kPiece, bytes.size());
+		// Not inside a character, which may be one of IFS.
+		for (int back = 0; n < bytes.size() && back < 3 && (bytes[n] & 0xC0) == 0x80; ++back)
+			--n;
+		append_split<Literal>(bytes.substr(0, n), out);
+		bytes.remove_prefix(n);
+	}
 }
 
 // Splits on IFS as it appends. Only the RESULT of an unquoted expansion is split;
@@ -777,6 +836,8 @@ void expander::append(std::string_view bytes) noexcept {
 template <bool Literal>
 void expander::append_split(std::string_view bytes,
                             tl::arena_array<std::string_view>& out) noexcept {
+	if (bytes.size() >= tl::memory_limit::kCounted) [[unlikely]]
+		return split_large<Literal>(bytes, out);
 	const std::string_view ifs = _params.ifs();
 	for (size_t i = 0; i < bytes.size(); ++i) {
 		const char c = bytes[i];
@@ -3861,9 +3922,7 @@ std::string_view expander::substitute_captured(std::string_view value,
                                                std::string_view replacement,
                                                expand_context ctx, bool ampersand) noexcept {
 	tl::arena_array<char> built{_pool, 64};
-	const auto put = [&](std::string_view piece) {
-		copy_bytes(built.extend(piece.size()), piece.data(), piece.size());
-	};
+	const auto put = [&](std::string_view piece) { put_replaced(built, piece); };
 	// One match, published, and the replacement it makes.
 	const auto replace = [&](size_t start, size_t end) {
 		if (ampersand) {
@@ -4119,12 +4178,20 @@ std::string_view expander::substitute_captured(std::string_view value,
 	if (ctx.split) {
 		const bool split = _options.on(zsh_opt::opt::shwordsplit);
 		substitute(value, search, kind, with, [&](std::string_view piece) {
-			append_unquoted(piece, ctx, split, out, false);
+			if (!tl::memory_limit::passed()) [[likely]]
+				append_unquoted(piece, ctx, split, out, false);
 		});
 		end_split();
 	} else {
-		substitute(value, search, kind, with,
-		           [&](std::string_view piece) { append_value(piece, ctx); });
+		// Many short pieces come to any size, and `append` asks about large ones.
+		substitute(value, search, kind, with, [&](std::string_view piece) {
+			if (!tl::memory_limit::passed()) [[likely]]
+				append_value(piece, ctx);
+		});
+	}
+	if (tl::memory_limit::passed()) [[unlikely]] {
+		too_large("expansion");
+		return expansion_status::expansion_error;
 	}
 	return expansion_status::ok;
 }
@@ -4490,6 +4557,10 @@ std::string_view expander::join_words(const word_list& words, std::string_view s
 	size_t total = 0;
 	for (const std::string_view w : words)
 		total += w.size() + sep.size();
+	if (total >= tl::memory_limit::kCounted && !tl::memory_limit::has_room(total)) [[unlikely]] {
+		too_large("expansion");
+		return {};
+	}
 	char* const block = _blocks.take(total == 0 ? 1 : total, 1);
 	size_t at = 0;
 	for (size_t i = 0; i < words.size(); ++i) {
@@ -5033,9 +5104,7 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
                                            replace_kind kind, std::string_view with,
                                            const flag_spec& f, const lazy_replacement* lazy) noexcept {
 	tl::arena_array<char> built{_pool, 64};
-	const auto put = [&](std::string_view piece) {
-		copy_bytes(built.extend(piece.size()), piece.data(), piece.size());
-	};
+	const auto put = [&](std::string_view piece) { put_replaced(built, piece); };
 	// The replacement for the match word[s, e): `with`, or under (#b) and (#m)
 	// the replacement expanded now, the match published first.
 	const auto put_with = [&](size_t s, size_t e) {
@@ -6656,6 +6725,11 @@ operated:
 				split.push(w.substr(from, hit == w.npos ? w.npos : hit - from));
 				if (hit == w.npos)
 					break;
+				if ((split.size() & 4095) == 0 && tl::memory_limit::passed()) [[unlikely]] {
+					too_large("expansion");
+					status = expansion_status::expansion_error;
+					return true;
+				}
 				from = hit + f.split.size();
 			}
 		}
@@ -6920,6 +6994,19 @@ operated:
 		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
 			const size_t chars = grapheme::characters(w);
 			const auto offset = [&](size_t k) { return grapheme::advance_characters(w, 0, k); };
+			// The fill of a width the limit has no room for is not begun.
+			for (const auto* const side : {&f.left, &f.right}) {
+				if (!side->on || side->width < static_cast<int64_t>(tl::memory_limit::kCounted))
+					continue;
+				const size_t unit = side->fill.empty()
+				                        ? 1
+				                        : side->fill.size() / grapheme::characters(side->fill) + 1;
+				const auto width = static_cast<size_t>(side->width);
+				if (width > SIZE_MAX / 8 || !tl::memory_limit::has_room(width * unit)) {
+					too_large("expansion");
+					return;
+				}
+			}
 			size_t left_width = f.left.on ? static_cast<size_t>(f.left.width < 0 ? 0 : f.left.width) : 0;
 			size_t right_width = f.right.on ? static_cast<size_t>(f.right.width < 0 ? 0 : f.right.width) : 0;
 			// Both: the left takes the first half of the word, the right the rest.
@@ -8659,6 +8746,11 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						status = expansion_status::expansion_error;
 						break;
 
+					case substitution_result::too_large:
+						too_large("command substitution");
+						status = expansion_status::expansion_error;
+						break;
+
 					case substitution_result::unavailable:
 						// No pipe or no process. The shell is out of resources rather than
 						// the input being wrong, so this is not the input's fault - but it is
@@ -8724,6 +8816,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						status = expansion_status::malformed_expansion;
 						break;
 					case substitution_result::interrupted:
+					case substitution_result::too_large:
 					case substitution_result::unavailable:
 						// Both reported or silent as their `$( )` twins are above.
 						_fatal_error = true;

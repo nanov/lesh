@@ -136,10 +136,22 @@ lesh::tl::string read_all(int fd) {
 		if (got <= 0)
 			break;
 		out.append(chunk, static_cast<size_t>(got));
+		// `yes | lesh` has no end (#493): the caller finds the limit passed.
+		if (lesh::tl::memory_limit::passed()) [[unlikely]]
+			return {};
 	}
 	if (!out.empty() && out.back() != '\n')
 		out.push_back('\n');
 	return out;
+}
+
+// Whether read_all met the memory limit, reported.
+bool input_too_large() {
+	if (!lesh::tl::memory_limit::take()) [[likely]]
+		return false;
+	std::fprintf(stderr, "lesh: input: too large: the shell may hold %llu MiB of memory\n",
+	             lesh::tl::memory_limit::mebibytes());
+	return true;
 }
 
 // The terminal `fd` is, as `ttyname` names it, or null when it is not one.
@@ -379,6 +391,7 @@ bool fresh_accepts(char** argv) {
 	lesh::forget_forked_child();
 	lesh::unwind_canary::reset_to_fresh_image();
 	lesh::runtime::reset_process_for_fresh_image();
+	lesh::tl::memory_limit::start_over();
 	lesh::process_environ() = envp;
 	const int status = start_shell(count_of(argv), argv, own_path);
 	std::fflush(nullptr);
@@ -393,10 +406,11 @@ bool fresh_accepts(char** argv) {
 //
 // `apple` is macOS's fourth argument, strings the kernel put at the very top of
 // the stack. Linux passes three; its top is the program's name.
-int main(int argc, char** argv, char** /*envp*/, [[maybe_unused]] char** apple) {
 #if defined(__APPLE__)
+int main(int argc, char** argv, char** /*envp*/, char** apple) {
 	lesh::stack_room::start_main(lesh::stack_room::highest_of(apple));
 #else
+int main(int argc, char** argv) {
 	lesh::stack_room::start_main(reinterpret_cast<const char*>(::getauxval(AT_EXECFN)));
 #endif
 	g_stack_top = static_cast<char*>(__builtin_frame_address(0));
@@ -682,6 +696,8 @@ int start_shell(int argc, char** argv, const char* own_path) {
 			return 127;
 		}
 		lesh::tl::string source = read_all(script);
+		if (input_too_large())
+			return 2;
 		// Closed before the first command runs: held open, it reached every
 		// command the script ran as an fd 3 the user never opened (#302).
 		::close(script);
@@ -709,6 +725,8 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		// A pipe or a terminal leaves it inert and nothing below changes (#67).
 		lesh::runtime::script_input input{STDIN_FILENO};
 		const lesh::tl::string source = read_all(STDIN_FILENO);
+		if (input_too_large())
+			return 2;
 		return run_shell(source, pool, state, true, &input, false, startup, prompts_on_pipe,
 		                 interactive && state.like_zsh());
 	}

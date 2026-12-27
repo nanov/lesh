@@ -87,6 +87,15 @@ inline void answer_stray_sigpipe() noexcept {
 // nothing is said, `open_operand` opens no more and `out_write` writes no more.
 // One that lands before the read has begun ends it too (#472, `read_unless`).
 [[nodiscard]] inline ssize_t read_some(int fd, char* into, std::size_t size) noexcept {
+	// What is kept of the input is more than the shell may hold (#493). Said here
+	// too, as the shell says nothing for a stage in a child; but not when it is
+	// the shell that keeps it, whose substitution fails.
+	if (tl::memory_limit::passed()) [[unlikely]] {
+		if (output_capture() != nullptr)
+			return 0;
+		errno = ENOMEM;
+		return -1;
+	}
 	const auto over = [] { return runtime::hung_up() || runtime::utility_ended(); };
 	// Looked at once the wait is set up: a key any earlier would cut nothing.
 	bool asked = false;
