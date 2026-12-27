@@ -2601,8 +2601,15 @@ public:
 	// The terminal modes the shell gives a command (#275), which come back when
 	// a job stops and leaves its own. Non-owning; null without a host, and
 	// `c_cflag` is 0 until the host has read them.
-	void set_shell_modes(const struct termios* modes) noexcept { _shell_modes = modes; }
+	void set_shell_modes(struct termios* modes) noexcept { _shell_modes = modes; }
 	[[nodiscard]] const struct termios* shell_modes() const noexcept { return _shell_modes; }
+	// The line typed at the prompt runs with ICANON off, for the sake of what is
+	// typed ahead (#500): see `ui::terminal::line_editing_withheld`.
+	[[nodiscard]] bool line_editing_withheld() const noexcept;
+	// A builtin had ICANON off and is about to put it on again, or the shell is
+	// about to become `exec`'s command: whether it stays off, because something is
+	// queued. Asked of a terminal without ICANON, and never at a script's.
+	[[nodiscard]] bool keeps_line_editing_off(int tty) noexcept;
 
 	// Whether an external command that needs no terminal handoff may start with
 	// `posix_spawn` instead of fork and exec (#290). True unless the process was
@@ -3842,7 +3849,7 @@ private:
 	directory_console* _directory_console = nullptr;
 	// Non-owning; see set_lua_console.
 	lua_console* _lua_console = nullptr;
-	const struct termios* _shell_modes = nullptr;
+	struct termios* _shell_modes = nullptr;
 	command_hash _commands;
 	command_hash _lane_commands;  // see lane_command
 	std::uint64_t _lane_generation = 0;

@@ -247,17 +247,6 @@ void give_back_process_group(int fd, pid_t original) noexcept;
 // that has gone away, which the loop treats the way it treats EOF on input.
 bool write_all(int fd, std::string_view bytes) noexcept;
 
-// Whether `terminal::push_back_input` can be expected to work (#264), asked once
-// when the loop is built and consuming no input.
-//
-// LINUX reads `/proc/sys/dev/tty/legacy_tiocsti`: absent is a kernel older than
-// 6.2, where TIOCSTI is always allowed; `0` refuses it to everyone without
-// CAP_SYS_ADMIN, which `/proc/self/status`'s `CapEff` answers. ELSEWHERE the
-// answer is yes - macOS and the BSDs allow it on the caller's own controlling
-// terminal - and a push the kernel refuses all the same switches the loop to
-// per-byte reads at that point.
-[[nodiscard]] bool input_push_back_permitted() noexcept;
-
 // ---------------------------------------------------------------------------
 // The modes.
 // ---------------------------------------------------------------------------
@@ -313,33 +302,46 @@ public:
 	// `tcsetattr` retried on EINTR. Any other failure - EIO is what a terminal
 	// gives after SIGHUP - answers false; fish redirects at that point and so does
 	// the caller here, by treating false as "the terminal is gone".
-	bool leave_raw() noexcept;
+	//
+	// For a command, ICANON may stay off (`line_editing_withheld`); never at the
+	// shell's end, where nobody would put it back.
+	bool leave_raw(bool for_command = false) noexcept;
 	// The modes `leave_raw` gives a command: what a job that stopped is replaced
 	// with (#275). `c_cflag` is 0 until the first one.
-	[[nodiscard]] const struct termios& command_modes() const noexcept { return _for_commands; }
-
-	// Puts `bytes` back on the terminal's INPUT queue, one `TIOCSTI` per byte
-	// (#264), as though typed: the line discipline sees them, so they are echoed
-	// and cooked by whatever modes are in force. Called while the terminal is
-	// still raw, with the keys a line accept left behind, so the command reads
-	// them as bash's and zsh's children do: `leave_raw` turns ICANON on, and the
-	// kernel cooks and echoes what is queued then (PENDIN). They go to the END of
-	// the queue - anything the kernel already holds is read first - which is why
-	// the loop drains the queue before it pushes and counts it after (#396).
-	//
-	// Answers how many bytes went back. Short of `bytes.size()` with `refused`
-	// set is the kernel saying no - EPERM from Linux 6.2's `legacy_tiocsti=0`,
-	// EIO, EACCES when the terminal is not ours - and the caller stops asking.
-	struct push_back_result {
-		std::size_t pushed = 0;
-		bool refused = false;
-	};
-	push_back_result push_back_input(std::string_view bytes) noexcept;
+	[[nodiscard]] struct termios& command_modes() noexcept { return _for_commands; }
 
 	// How many bytes a read would get now (`FIONREAD`), or -1 when the kernel
-	// will not say. In raw mode that is the whole input queue, which is what
-	// lets the loop tell whether a key slipped in ahead of a push (#396).
+	// will not say. Asked of a raw terminal only: see `line_editing_withheld`.
 	[[nodiscard]] int queued_input() const noexcept;
+
+	// macOS SPOILS TYPED-AHEAD INPUT WHEN ICANON GOES ON (#500). The queue is a
+	// ring of 1,024 bytes. After the switch the kernel types it in again, at the
+	// next input or at a FIONREAD, writing from the ring's start into the ring it
+	// still reads from: once it has wrapped, unread bytes are overwritten, and a
+	// later line runs with pieces of others in it. zsh and bash have that too.
+	//
+	// WHAT ARRIVES AFTER THE LAST LOOK COUNTS TOO: one write can fill the ring
+	// between a FIONREAD and the switch. So ICANON goes on over an empty queue,
+	// whose ring starts afresh, or over one of at most 256 bytes since it was
+	// last empty to which 10 ms have added nothing: what a person types ahead.
+	// Anything else keeps ICANON off for the command, and it comes back with the
+	// first line that finds the queue empty. What is left is a writer that pauses
+	// for more than those 10 ms and then sends 768 bytes within the few
+	// microseconds between look and switch.
+	//
+	// THE PRICE, without ICANON only: a command that reads the terminal gets no
+	// line editing from it, and Ctrl-D is not the end of input - `cat` does not
+	// end on it, Ctrl-C ends it. Everything else is as always.
+	//
+	// The shell counts what it read (`note_read`). What a command read it cannot
+	// count, only see that it did: a terminal's access time moves with a read and
+	// with nothing else. From then on, until the queue is empty, it counts as
+	// wrapped. Linux keeps the bytes in place and marks them as a line.
+	void note_read(std::size_t bytes) noexcept;
+	// Whether the terminal the command has is without ICANON for that.
+	[[nodiscard]] bool line_editing_withheld() const noexcept {
+		return _for_commands.c_cflag != 0 && (_for_commands.c_lflag & ICANON) == 0;
+	}
 
 	// The byte that suspends a command on this terminal - the user's own
 	// `stty susp` - or -1 when none does.
@@ -432,6 +434,11 @@ public:
 	[[nodiscard]] bool keyboard_query_outstanding() const noexcept {
 		return _keyboard_queried && !_keyboard_settled;
 	}
+	// AN ENTER WAS READ (#500): the flags go off at once, ahead of the hooks,
+	// the parse and the history, so that a Ctrl-C typed behind it is a signal
+	// again as soon as the terminal has heard. On again when the line goes on.
+	void pause_keyboard() noexcept;
+	void resume_keyboard() noexcept;
 	// The flags are on the terminal's stack right now.
 	[[nodiscard]] bool keyboard_pushed() const noexcept {
 		return _modes.on(terminal_mode::kitty_keyboard);
@@ -462,6 +469,8 @@ public:
 private:
 	bool apply(const struct termios& modes) noexcept;
 	bool write_modes(const mode_bytes& bytes) noexcept;
+	void count_queue(bool was_raw) noexcept;
+	[[nodiscard]] bool queue_may_wrap() noexcept;
 	// The stack's restore, copied to the exit path's POD after every change.
 	void publish_restore() const noexcept;
 
@@ -486,6 +495,16 @@ private:
 	// The modes at the first `enter_raw`: what the world gets back.
 	struct termios _original{};
 	struct termios _for_commands{};
+	bool _keyboard_paused = false;
+	// Nothing was queued when the terminal was last made raw.
+	bool _queue_was_empty = true;
+#if defined(__APPLE__)
+	// Bytes read since the queue was last empty; `kUncounted` when a command, or
+	// whoever had the terminal before the shell, may have read some.
+	static constexpr std::size_t kUncounted = std::size_t{1} << 30;
+	std::size_t _read_since_empty = kUncounted;
+	struct timespec _access_at_leave {};
+#endif
 };
 
 // ---------------------------------------------------------------------------

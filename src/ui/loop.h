@@ -501,13 +501,6 @@ struct loop_options {
 	// edit and one repaint while a typed character paints now. The cap keeps a
 	// process piping a gigabyte into the editor from being read in one turn.
 	std::size_t readahead_limit = 64 * 1024;
-
-	// TYPE-AHEAD AFTER AN ACCEPT (#264): read the terminal one byte at a time
-	// outside a paste and stop after CR or LF, so the keys after Enter stay in
-	// the kernel for the command - what Linux gets when TIOCSTI is refused.
-	// `LESH_TYPEAHEAD=bytes` sets it at the wiring site, which is how the pty
-	// tests reach it on a machine whose kernel would push back.
-	bool per_byte_reads = false;
 };
 
 // WHERE THE SESSION IS, AND WHICH FIBERS MAY RUN (#202; #145's grilling record).
@@ -834,7 +827,7 @@ public:
 	// nested await and not a second park. So a second call is a no-op and one
 	// resume is owed, which `resume_after_execution` asserts.
 	// `runs`: a line that runs something, whose job a Ctrl-Z is for.
-	void quiesce(bool runs = true);
+	void quiesce(bool runs = true, bool typed_line = false);
 
 	// The other end, and the SECOND phase writer: `executing` becomes `boundary`
 	// the moment `execute` has returned - the history append already happened
@@ -1177,11 +1170,6 @@ public:
 	// `turn` answer -1 with EBADF instead - which is what a terminal that has gone
 	// away looks like from here. Zero, the default, is every shell.
 	void fail_next_polls(int n) noexcept { _fail_polls = n; }
-	// THE ONLY WAY A TEST CAN TYPE BETWEEN THE DRAIN AND THE PUSH (#396): puts
-	// `keys` where an accept leaves them and pushes them back on the terminal,
-	// calling `between` first - where a key the user typed on would land.
-	void push_for_command(tl::vector<leshper::event> keys, void (*between)(void*) = nullptr,
-	                      void* data = nullptr);
 	// Slices the execution fiber has been given, and waits outstanding right now -
 	// a child's or a descriptor's, because since #211 §1.1 there is one table and
 	// it does not distinguish. Both are counters a test reads; neither decides
@@ -1290,11 +1278,12 @@ private:
 	void owe_lua_resumes();
 	bool interrupt_lua_runs();
 
+	// The terminal's, and the probe's clock when that asked (#500).
+	bool enter_raw();
 	void drain_tty(leshper::input_instant now, turn_result& result);
-	// #264's per-byte reads: one byte at a time outside a bracketed paste, and
-	// the drain ends after a CR or LF, so what follows an accept stays in the
-	// kernel for the command.
-	[[nodiscard]] bool read_tty_by_byte(leshper::input_instant now);
+	// Reads the keys that are there, and nothing behind one that may start a
+	// command (#264, #500). True for a hangup.
+	[[nodiscard]] bool read_keys(leshper::input_instant now);
 	// A tty read failed with `error`: whether to read again rather than treat it
 	// as a hangup (#454). EIO with another group in the foreground is a stolen
 	// terminal: taken back, the modes asserted and the frame owed again.
@@ -1302,13 +1291,6 @@ private:
 	// A read of the terminal returned 0: is that its end, or only no key?
 	[[nodiscard]] bool input_ended() const noexcept;
 	void after_tty_feed(std::size_t from);
-	// #264's push-back, before `leave_raw`: what the accept left, gathered and
-	// put back on the input queue while the terminal is still raw, so a key
-	// that slips in between can be counted and put behind them (#396).
-	void take_keys_for_command();
-	void gather_keys_for_command(leshper::input_instant now);
-	void read_queued_keys(leshper::input_instant now);
-	void push_keys_to_command();
 	// #278's three. The decoder's reports handed to the terminal; a command about
 	// to be handed a terminal whose answer is still in flight waits for it, for
 	// what is left of the bound; and Ctrl-C, which the protocol delivers as a key
@@ -1359,7 +1341,7 @@ private:
 	// switch.
 	[[nodiscard]] bool theme_follows_scheme() const noexcept;
 	void scheme_switched() noexcept;
-	void settle_keyboard_query();
+	void settle_keyboard_query(bool runs);
 	void interrupt_from_keys(tl::vector<leshper::event>& events, std::size_t from,
 	                         bool ahead = false) noexcept;
 	// Whether a SIGINT that has arrived still has something to interrupt.
@@ -1368,8 +1350,6 @@ private:
 	[[nodiscard]] bool interrupt_owed() const;
 	// A SIGINT behind the keys in hand: the pick is over, and they are nobody's.
 	void interrupt_the_pick() noexcept;
-	// Drops the keys read for the command when a Ctrl-C has come since.
-	void drop_keys_if_interrupted();
 	// Takes the Ctrl-Z out of keys nobody can put back, for the job (#483).
 	void note_stop_among(tl::vector<leshper::event>& keys, std::size_t from);
 	void drain_signal_topic(turn_result& result);
@@ -1781,7 +1761,6 @@ private:
 	std::optional<signal_hub> _own_signals;
 
 	// --- Reused storage. Every one of these is why a warm turn allocates. ---
-	tl::small_string _read_buffer;
 	tl::vector<leshper::event> _events;
 	// THE BATCH BEING WALKED, swapped out of `_events` (#162). `handle` pushes
 	// onto `_events` while the walk holds a reference into it - a shell message
@@ -2129,23 +2108,6 @@ private:
 	// that reads the terminal - at a prompt, or a pick's - walks them before
 	// anything it reads, and a turn during an ordinary command leaves them be.
 	tl::vector<leshper::event> _typeahead;
-	// THE KEYS AN ACCEPT LEFT BEHIND, FOR THE COMMAND (#264). Taken from the walk
-	// at the accept, joined by whatever the keyboard settle and a last drain of
-	// the kernel read, re-encoded to legacy bytes and pushed back on the
-	// terminal's input queue with TIOCSTI before it is cooked. Empty between
-	// accepts; `_keys_owed` says the accept that is quiescing asked for it.
-	tl::vector<leshper::event> _for_command;
-	tl::small_string _push_bytes;
-	tl::small_string _push_one;
-	bool _keys_owed = false;
-	// HOW MANY BYTES WERE PUSHED AHEAD OF A CTRL-Z (#483) that was not. The line
-	// may have had no job to stop: then a later one of those keys' lines may, and
-	// the Ctrl-Z goes back to its place when they are read again. 0 is none.
-	std::size_t _stop_behind = 0;
-	// READ THE TERMINAL ONE BYTE AT A TIME (#264) instead of pushing back:
-	// `loop_options::per_byte_reads`, a kernel that refuses TIOCSTI at startup
-	// (`input_push_back_permitted`), or one that refused a push since.
-	bool _per_byte_reads = false;
 	// `tty_read_recovered`'s bound: recoveries since the last read that worked.
 	int _tty_recoveries = 0;
 	// A registry drain in progress; a nested turn leaves the queue to it.
@@ -2221,8 +2183,6 @@ private:
 	bool _poll_failed = false;
 	// Polls a test has asked to fail; see `fail_next_polls`.
 	int _fail_polls = 0;
-	void (*_push_interloper)(void*) = nullptr;
-	void* _push_interloper_data = nullptr;
 
 	bool _exiting = false;
 	std::int32_t _exit_status = 0;

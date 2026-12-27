@@ -959,14 +959,11 @@ void bench_complete() {
 // THE TERMINAL'S READ PATH (#264). One `turn` that reads, decodes and walks
 // what was written to the loop's input: a typed key (`x`, then Backspace,
 // alternating) and a 1 KB bracketed paste into an empty line, then cleared.
-// No reactors, so this is the drain and the editor's step around it. Run with
-// `bytes` to price the per-byte reads a kernel without TIOCSTI gets.
-void bench_typeahead(bool per_byte) {
-	std::printf("\nterminal read path (ns per turn, median of 5)%s\n",
-	            per_byte ? ", per-byte reads" : "");
+// No reactors, so this is the drain and the editor's step around it.
+void bench_typeahead() {
+	std::printf("\nterminal read path (ns per turn, median of 5)\n");
 	{
 		driven_loop driver;
-		driver.options.per_byte_reads = per_byte;
 		ui::event_loop loop{driver.fds(), driver.options};
 		loop.enter_read();
 		bool insert = true;
@@ -981,7 +978,6 @@ void bench_typeahead(bool per_byte) {
 	}
 	{
 		driven_loop driver;
-		driver.options.per_byte_reads = per_byte;
 		ui::event_loop loop{driver.fds(), driver.options};
 		loop.enter_read();
 		const std::string paste = "\x1b[200~" + std::string(1024, 'p') + "\x1b[201~";
@@ -1438,9 +1434,9 @@ int main(int argc, char** argv) {
 		bench_repaint();
 		return 0;
 	}
-	// `lesh_bench typeahead [bytes]` runs the terminal read path alone (#264).
+	// `lesh_bench typeahead` runs the terminal read path alone (#264).
 	if (argc > 1 && std::string_view{argv[1]} == "typeahead") {
-		bench_typeahead(argc > 2 && std::string_view{argv[2]} == "bytes");
+		bench_typeahead();
 		return 0;
 	}
 	// `lesh_bench blit` runs the blitter rows alone (#395).

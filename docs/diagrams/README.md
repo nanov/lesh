@@ -34,8 +34,8 @@ Drawn from:
   `await_deadline`)
 - `src/leshper/abi.h` (staged writes and the commit)
 - `src/lua/key_bindings.h` (Lua coroutines on the host stack)
-- `CLAUDE.md` paragraphs on `LESH_EXECUTION`, `LESH_SPAWN`, `LESH_SCRIPT` and
-  `LESH_TYPEAHEAD`; issues #202, #208, #264, #290, #291, #330
+- `CLAUDE.md` paragraphs on `LESH_EXECUTION`, `LESH_SPAWN` and `LESH_SCRIPT`;
+  issues #202, #208, #264, #290, #291, #330, #500
 
 ## fiber-sequence: a keystroke, a suggestion and a command
 
@@ -46,9 +46,8 @@ child), shaded by phase. Steps 1 to 8: a keystroke wakes the poll, the commit
 cancels the old suggestion walk, the autosuggester yields every 256 history
 entries, and the host polls the terminal with a zero timeout between slices.
 Steps 9 to 20: Enter arrives with `ls` typed after it, `quiesce()` parks the
-emitters and pushes `ls` back to the kernel with TIOCSTI, the execution fiber
-forks `sleep 1` and parks in `wait_child`, the host keeps turning until the
+emitters and leaves `ls` in the kernel, unread, the execution fiber forks `sleep 1` and parks in `wait_child`, the host keeps turning until the
 SIGCHLD byte, then wakes the fiber and returns to the prompt, which reads `ls`.
 
 Drawn from the same files, mainly `turn`, `quiesce`, `run_the_line`,
-`service_awaits` and `push_keys_to_command` in `src/ui/loop.cpp`.
+`service_awaits` and `read_keys` in `src/ui/loop.cpp`.

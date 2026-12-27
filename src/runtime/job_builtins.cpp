@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 namespace lesh::runtime {
@@ -309,8 +310,12 @@ void tree_walking_executor::job_has_stopped(job_table& table, job& one) {
 	one.changed = false;
 	const int tty = _state.tty_fd();
 	if (struct termios left {}; tty >= 0 && ::tcgetattr(tty, &left) == 0) {
+		const struct termios* const own = _state.shell_modes();
+		// The shell kept its line editing from the job (#500): no wish of the job's.
+		if (_state.line_editing_withheld())
+			left.c_lflag |= ICANON;
 		one.modes = tl::make_unique<termios>(left);
-		if (const struct termios* const own = _state.shell_modes(); own != nullptr && own->c_cflag != 0)
+		if (own != nullptr && own->c_cflag != 0)
 			(void)::tcsetattr(tty, TCSADRAIN, own);
 	}
 	if (!_state.interactive())
@@ -527,8 +532,15 @@ int tree_walking_executor::continue_job(job_table& table, job& one, bool backgro
 	if (hands_over_terminal())
 		relay.begin(_state.signals(), tty);
 	if (tty >= 0) {
-		if (one.modes != nullptr)
-			(void)::tcsetattr(tty, TCSADRAIN, one.modes.get());
+		if (one.modes != nullptr) {
+			struct termios modes = *one.modes;
+			if (_state.line_editing_withheld()) {
+				modes.c_lflag &= ~static_cast<tcflag_t>(ICANON);
+				modes.c_cc[VMIN] = 1;
+				modes.c_cc[VTIME] = 0;
+			}
+			(void)::tcsetattr(tty, TCSADRAIN, &modes);
+		}
 		(void)::tcsetpgrp(tty, one.group);
 	}
 	relay.to(one.group);
@@ -1198,6 +1210,28 @@ void tree_walking_executor::reap_disowned() noexcept {
 		int ignored = 0;
 		return reap(pid, WNOHANG, &ignored) != 0;
 	});
+}
+
+bool shell_state::line_editing_withheld() const noexcept {
+	return _shell_modes != nullptr && _shell_modes->c_cflag != 0
+	       && (_shell_modes->c_lflag & ICANON) == 0;
+}
+
+bool shell_state::keeps_line_editing_off([[maybe_unused]] int tty) noexcept {
+#if defined(__APPLE__)
+	if (_shell_modes == nullptr || _shell_modes->c_cflag == 0 || ::getpid() != process_id_value()
+	    || (tty != tty_fd() && ::tcgetpgrp(tty) != ::tcgetpgrp(tty_fd())))
+		return false;
+	int queued = 0;
+	const bool keeps = ::ioctl(tty, FIONREAD, &queued) != 0 || queued != 0;
+	if (keeps)
+		_shell_modes->c_lflag &= ~static_cast<tcflag_t>(ICANON);
+	else
+		_shell_modes->c_lflag |= ICANON;
+	return keeps;
+#else
+	return false;
+#endif
 }
 
 void shell_state::set_job_control(bool on) noexcept {

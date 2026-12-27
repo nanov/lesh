@@ -244,9 +244,14 @@ public:
 	// True while any input is held back undelivered.
 	[[nodiscard]] bool holding() const noexcept { return !_held.empty() || _pasting; }
 
-	// True between a paste's opening marker and its closing one (#264): the
-	// loop's per-byte reads go back to chunks for the payload.
+	// True between a paste's opening marker and its closing one (#264).
 	[[nodiscard]] bool pasting() const noexcept { return _pasting; }
+	// The most bytes a paste's next read may take without passing its end mark,
+	// `ESC [ 201 ~` (#500): what is held of a paste is the mark's beginning.
+	static constexpr std::size_t most_paste_bytes = 6;
+	[[nodiscard]] std::size_t paste_bytes_wanted() const noexcept {
+		return most_paste_bytes - _held.size();
+	}
 
 	// The reports seen since the last call, as `terminal_report` bits, and
 	// cleared by it. Zero is the ordinary answer and costs one load.

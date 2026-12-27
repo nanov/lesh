@@ -512,7 +512,7 @@ void event_loop::run_in_place(in_place what) {
 	_phase = was;
 	// `vared` in a hook, or a command that changed the modes behind it.
 	if (_options.manage_terminal && !_terminal.raw())
-		_terminal.enter_raw();
+		(void)enter_raw();
 	for (std::size_t i = 0; i < std::size(kQuietGroups); ++i)
 		if (!parked[i])
 			_sched.resume_group(group_index(kQuietGroups[i]));

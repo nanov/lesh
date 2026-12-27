@@ -672,26 +672,35 @@ TEST_F(UiDirectoryCache, NamesReadWithTheirKindsAreTheNamesReadAlone) {
 	directory_cache other;
 	other.allow_watch(false);
 	cache.allow_watch(false);
-	for (const std::string& path : {where, where + "/none", where + "/fifo", where + "/absent",
-	                                std::string{"/"}, std::string{"/dev"}, std::string{"/usr/bin"},
-	                                std::string{"/etc"}, std::string{"/usr"}, std::string{"/Volumes"},
-	                                std::string{"/System/Volumes/Data"},
-	                                std::string{"/System/Volumes/VM"}}) {  // mounted noexec
+	// What is different between the two reads, or nothing.
+	const auto difference = [&](const std::string& path) -> std::string {
 		const directory_listing* const alone = cache.listing(path);
 		const directory_listing* const both = other.listing(path, true);
-		ASSERT_EQ(alone == nullptr, both == nullptr) << path;
-		if (alone == nullptr)
-			continue;
-		ASSERT_EQ(alone->size(), both->size()) << path;
+		if (alone == nullptr || both == nullptr)
+			return alone == both ? "" : "only one could be read";
+		if (alone->size() != both->size())
+			return std::to_string(alone->size()) + " and " + std::to_string(both->size()) + " names";
 		for (std::size_t i = 0; i < alone->size(); ++i) {
 			const directory_listing::row& a = alone->begin()[i];
 			const directory_listing::row& b = both->begin()[i];
-			EXPECT_EQ(alone->name(a), both->name(b)) << path;
-			if (a.type != DT_UNKNOWN) {  // `/dev/fd`, which the one read does know
-				EXPECT_EQ(a.type, b.type) << path << ' ' << alone->name(a);
-			}
-			EXPECT_EQ(alone->kind_of(a), both->kind_of(b)) << path << ' ' << alone->name(a);
+			// DT_UNKNOWN is `/dev/fd`, which the one read does know.
+			if (alone->name(a) != both->name(b) || (a.type != DT_UNKNOWN && a.type != b.type)
+			    || alone->kind_of(a) != both->kind_of(b))
+				return std::string{alone->name(a)} + " and " + std::string{both->name(b)};
 		}
+		return "";
+	};
+	for (const std::string& path : {where, where + "/none", where + "/fifo", where + "/absent"})
+		EXPECT_EQ(difference(path), "") << path;
+	// The machine's own change between two reads - every terminal is a name in
+	// /dev. A reader that is wrong is wrong every time.
+	for (const char* const path : {"/", "/dev", "/usr/bin", "/etc", "/usr", "/Volumes", "/System/Volumes/Data",
+	                               "/System/Volumes/VM"}) {  // mounted noexec
+		const auto began = std::chrono::steady_clock::now();
+		std::string found = difference(path);
+		while (!found.empty() && std::chrono::steady_clock::now() - began < std::chrono::seconds{10})
+			found = difference(path);
+		EXPECT_EQ(found, "") << path;
 	}
 }
 
