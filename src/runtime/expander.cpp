@@ -3731,6 +3731,10 @@ bool expander::slice_characters(std::string_view value, const substring_bounds& 
 	}
 	const auto n = static_cast<int64_t>(grapheme::characters(value));
 	int64_t first = b.offset;
+	if (first + n < 0 && first < 0 && _options.on(zsh_opt::opt::basharrays)) {
+		out = {};  // zsh and ksh start at the first character
+		return true;
+	}
 	if (first < 0)
 		first = first + n < 0 ? 0 : first + n;
 	int64_t last = n;

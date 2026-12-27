@@ -18,3 +18,6 @@ a=(); p "${a[@]@a}"; p "${a[*]@a}"; p ${a[@]@a}; declare -a b; p "${b[@]@a}"
 --- nothing is replaced in an unset name
 p() { echo $#; printf '<%s>\n' "$@"; }
 p "${u/#/x}" "${u/%/x}" "${u/*/x}" "${u//*/x}" "${u/*/[&]}"; p ${u/#/x}; a=(); declare -A h; p "${a/*/x}" "${h/*/x}" "${a[0]/*/x}" "${1/#/x}"; s=; p "${s/#/x}" "${s/*/[&]}"
+
+--- ${s: -n} from before the start is empty
+s=abc; printf '<%s>' "${s: -6}" "${s: -3}" "${s: -4}" "${s: -4:2}" "${s: -4:-1}" "${s: -2:1}"; set -- a; a=(abc d); printf '<%s>' "${1: -6}" "${a[0]: -6}" "${a: -3}"; echo ${s: -6}.
