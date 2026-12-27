@@ -713,13 +713,17 @@ void take_text(tl::string& text, tl::arena_array<char>& out) {
 }
 
 // Nobody reads what these write any more: they end as at a closed pipe, also
-// one that would not write again for a while.
-void end_writers(const pid_t* pids, size_t count) noexcept {
+// one that would not write again for a while. What they inherited as ignored
+// would not end them, so then it is the next signal.
+void end_writers(const signal_state& signals, const pid_t* pids, size_t count) noexcept {
 	if (!tl::memory_limit::passed()) [[likely]]
 		return;
+	const int signo = !signals.ignore_reaches_command(SIGPIPE)   ? SIGPIPE
+	                  : !signals.ignore_reaches_command(SIGTERM) ? SIGTERM
+	                                                             : SIGKILL;
 	for (size_t i = 0; i < count; ++i)
 		if (pids[i] > 0)
-			(void)::kill(pids[i], SIGPIPE);
+			(void)::kill(pids[i], signo);
 }
 
 // The status a command reports when one of its redirections failed.
@@ -2903,7 +2907,7 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 			_pending_captures.push_back({ends[0], entry.sink});
 		else
 			::close(ends[0]);
-		end_writers(&pid, reaped ? 0 : 1);
+		end_writers(_state.signals(), &pid, reaped ? 0 : 1);
 		if (!reaped)
 			(void)reap(pid, 0, &wait_status);
 	}
@@ -13015,7 +13019,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		if (!launch_failed)
 			drain_capture(capture_pipe[0], *capture);
 		close_if_open(capture_pipe[0]);
-		end_writers(pids.data(), pids.size());
+		end_writers(_state.signals(), pids.data(), pids.size());
 	}
 
 	if (launch_failed) {
@@ -14003,7 +14007,7 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
 	// Drained even when nothing ran: `$(nosuch 2>&1)` put its diagnostic here.
 	drain_capture(pipe_fds[0], out);
 	close(pipe_fds[0]);
-	end_writers(&child.pid, 1);
+	end_writers(_state.signals(), &child.pid, 1);
 
 	// 127, 126 or a redirection's 2 when nothing ran, reported already.
 	int status = child.status;
@@ -14475,7 +14479,7 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 			if (!tl::memory_limit::passed()) [[likely]]
 				read_to_end(ends[0], *sink);
 			::close(ends[0]);
-			end_writers(&child.pid, 1);
+			end_writers(_state.signals(), &child.pid, 1);
 		}
 	}
 	// 1 when it could not start, and 127, 126 or a redirection's 2 when
@@ -15055,7 +15059,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	pass_missed_interrupt(&pid, 1);
 	drain_capture(pipe_fds[0], out);
 	close(pipe_fds[0]);
-	end_writers(&pid, 1);
+	end_writers(_state.signals(), &pid, 1);
 
 	int wait_status = 0;
 	// NO WUNTRACED (#161). There is no prompt to return to: the substitution's

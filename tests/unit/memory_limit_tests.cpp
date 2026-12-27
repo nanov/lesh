@@ -156,11 +156,11 @@ constexpr lane kLanes[] = {
 };
 
 lesh::testing::session_output run_limited(const std::string& preset, const std::string& script,
-                                          const char* variable = "") {
+                                          const std::string& variable = "") {
 	const lesh::testing::temp_path scratch;
 	const std::string file = scratch.file("script");
 	std::ofstream{file} << script;
-	return lesh::testing::run_in_session(std::string{variable} + kLimited + "--emulate " + preset +
+	return lesh::testing::run_in_session(variable + kLimited + "--emulate " + preset +
 	                                     " " + file + " 2>&1");
 }
 
@@ -280,25 +280,29 @@ TEST(MemoryLimitShell, MapfileKeepsItsArray) {
 
 // What nobody reads any more is ended and reaped, and a child of the shell's that
 // has gone quiet too: the script ends long before the sleep would.
+// With SIGPIPE ignored on entry, as below a Python parent, the producer ignores it
+// too; with SIGTERM as well, nothing but SIGKILL is left.
 TEST(MemoryLimitShell, TheProducerIsGone) {
-	for (const lane& l : kLanes) {
-		for (const std::string body : {"$(PRODUCES)", "$(echo a; PRODUCES)", "$(PRODUCES | cat)"}) {
-			SCOPED_TRACE(std::string{l.name} + ": " + body);
-			const lesh::testing::temp_path scratch;
-			const std::string pid = scratch.file("pid");
-			// In a pipeline it can be a grandchild, which only its next write ends.
-			const char* const then =
-				body.find('|') == body.npos ? "head -c 20000000 /dev/zero; exec sleep 60"
-											: "exec head -c 40000000 /dev/zero";
-			const std::string producer = "/bin/sh -c 'echo $$ > " + pid + "; " + then + "'";
-			const auto started = std::chrono::steady_clock::now();
-			const auto r = run_limited("zsh",
-			                           "trap 'kill -0 $(<" + pid +
-			                               ") 2>/dev/null && echo alive || echo gone' EXIT\nx=" +
-			                               filled(body, "PRODUCES", producer) + "\n",
-			                           l.variable);
-			EXPECT_NE(r.out.find("gone"), std::string::npos) << r.out;
-			EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds{40});
+	for (const char* const ignored : {"trap - PIPE TERM; ", "trap '' PIPE; ", "trap '' PIPE TERM; "}) {
+		for (const lane& l : kLanes) {
+			for (const std::string body : {"$(PRODUCES)", "$(echo a; PRODUCES)", "$(PRODUCES | cat)"}) {
+				SCOPED_TRACE(std::string{ignored} + l.name + ": " + body);
+				const lesh::testing::temp_path scratch;
+				const std::string pid = scratch.file("pid");
+				// In a pipeline it can be a grandchild, which only its next write ends.
+				const char* const then =
+					body.find('|') == body.npos ? "head -c 20000000 /dev/zero; exec sleep 60"
+												: "exec head -c 40000000 /dev/zero";
+				const std::string producer = "/bin/sh -c 'echo $$ > " + pid + "; " + then + "'";
+				const auto started = std::chrono::steady_clock::now();
+				const auto r = run_limited("zsh",
+				                           "trap 'kill -0 $(<" + pid +
+				                               ") 2>/dev/null && echo alive || echo gone' EXIT\nx=" +
+				                               filled(body, "PRODUCES", producer) + "\n",
+				                           std::string{ignored} + l.variable);
+				EXPECT_NE(r.out.find("gone"), std::string::npos) << r.out;
+				EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds{40});
+			}
 		}
 	}
 }

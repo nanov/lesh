@@ -39,6 +39,7 @@ constinit std::size_t g_given = 0;      // a test's limit
 // What does not count: what was held when a test gave its limit, or when this
 // process was forked. On Linux a child is charged for every page it shares.
 constinit std::size_t g_base = 0;
+constinit std::size_t g_base_in_use = 0;  // the same by malloc's own count
 constinit bool g_forked = false;  // g_base is to be taken at the next question
 // Asked for since the process was last measured, and how much of that may go by
 // before it is again: a loop over values of 100 KB makes no call for each.
@@ -140,10 +141,22 @@ std::size_t in_use() noexcept { return SIZE_MAX; }
 // held, whatever malloc does with them.
 constexpr std::size_t kKept = std::size_t{512} << 20;
 
-// `now` without what malloc keeps. Both what is held and what does not count are
-// read through this, or a base full of freed blocks would hide what is taken.
-std::size_t settled(std::size_t now) noexcept {
-	return std::max(std::min(now, in_use()), now - std::min(now, kKept));
+// What is held now does not count.
+void take_base() noexcept {
+	const std::size_t use = in_use();
+	const std::size_t now = held();
+	g_base = std::max(std::min(now, use), now - std::min(now, kKept));
+	g_base_in_use = use != SIZE_MAX ? use : 0;
+}
+
+// What was taken since take_base, without what malloc keeps. Each count has a
+// base of its own: a forked child is not charged for the pages it shares, but
+// malloc counts their blocks as in use, and one base for both charged the child
+// for what its parent holds.
+std::size_t taken(std::size_t now) noexcept {
+	const std::size_t use = in_use();
+	const std::size_t by_malloc = use > g_base_in_use ? use - g_base_in_use : 0;
+	return std::max(std::min(now, by_malloc), now - std::min(now, kKept));
 }
 
 void set_up() noexcept {
@@ -151,7 +164,7 @@ void set_up() noexcept {
 	if (g_given == 0) {
 		if (const char* const text = std::getenv("LESH_MEMORY_LIMIT"); text != nullptr) {
 			g_given = leading_number(text);
-			g_base = settled(held());
+			take_base();
 		}
 	}
 	g_batch = std::min(kBatch, (g_given != 0 ? g_given : g_installed / 4) / 16);
@@ -164,8 +177,9 @@ struct standing {
 // Not `exactly`: what malloc keeps is counted too, which is one cheap call and
 // enough for a yes.
 standing measure(bool exactly) noexcept {
-	const std::size_t now = exactly ? settled(held()) : held();
-	const std::size_t own = now > g_base ? now - g_base : 0;
+	const std::size_t now = held();
+	const std::size_t more = now > g_base ? now - g_base : 0;
+	const std::size_t own = exactly ? taken(more) : more;
 	if (g_given != 0)
 		return {g_given, own};
 	// The system is asked only where its answer matters.
@@ -184,7 +198,7 @@ bool ask(std::size_t more) noexcept {
 		set_up();
 	if (g_forked) {
 		g_forked = false;
-		g_base = settled(held());
+		take_base();
 	}
 	const auto fits = [more](bool exactly) {
 		const standing s = measure(exactly);
@@ -362,7 +376,9 @@ unsigned long long mebibytes() noexcept {
 
 void set_for_test(std::size_t bytes) noexcept {
 	g_given = bytes;
-	g_base = bytes != 0 ? settled(held()) : 0;
+	g_base = g_base_in_use = 0;
+	if (bytes != 0)
+		take_base();
 	g_since = 0;
 	g_passed = false;
 	g_forked = false;
