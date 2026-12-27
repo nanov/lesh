@@ -1462,9 +1462,9 @@ struct expander::flag_spec {
 	bool escapes = false;  // g:opts:
 	std::string_view escape_options;
 	uint8_t percent = 0;  // %
+	int quoting = 0;      // one more for each q and b, one less for each Q
 	uint8_t quote = 0;    // q, qq, qqq, qqqq
-	char quote_style = 0; // q- or q+
-	uint8_t unquote = 0;  // Q
+	char quote_style = 0; // q- or q+, or ' for a q after a q+
 	bool pattern_quote = false;  // b
 	bool directories = false;    // D
 	bool visible = false;        // V
@@ -1978,7 +1978,7 @@ void expander::apply_flagged_group(const subscript_flags* fa, const subscript_fl
 				return;
 			}
 			const int64_t found = subscript_search(f, list, elements, first, n, value, nullptr);
-			if (f.how == 'i' || f.how == 'I') {
+			if ((f.how == 'i' || f.how == 'I') && !(list && _index_is_value)) {
 				// Not found is one past the end for `i` and 0 for `I`, which
 				// ksharrays does not shift: zsh's `(I)` is 0 there too.
 				const int64_t base = ksh ? 1 : 0;
@@ -2090,7 +2090,7 @@ expansion_status expander::read_subscript_side(std::string_view text, subscript_
 
 // zsh's `(i)` and `(I)` give an index, which can end a range and not start one.
 bool expander::starts_no_range(const subscript_flags& f) noexcept {
-	if (f.how != 'i' && f.how != 'I')
+	if ((f.how != 'i' && f.how != 'I') || _index_is_value)
 		return false;
 	fail("invalid subscript");
 	return true;
@@ -3631,12 +3631,19 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic
 	// quote or backslash - expands to itself, so it goes to the evaluator as it
 	// is rather than through a second lex (#325). That is nearly every `$(( ))`:
 	// its names are read as variables by the evaluator, not here.
-	const std::string_view resolved = has_arithmetic_expansions(text)
-		? expand_to_value(text, expand_context{.split = false,
-		                                       .fields = false,
-		                                       .double_quoted = true,
-		                                       .mode = lex_mode::word_interior})
-		: text;
+	std::string_view resolved = text;
+	if (has_arithmetic_expansions(text)) {
+		// The operand is not content of the quotes around the expansion:
+		// `"${@[1,$n]}"` with nothing in the range is no field.
+		const bool outer_empty_at = _saw_empty_at;
+		const uint8_t outer_other = _saw_other_content;
+		resolved = expand_to_value(text, expand_context{.split = false,
+		                                                .fields = false,
+		                                                .double_quoted = true,
+		                                                .mode = lex_mode::word_interior});
+		_saw_empty_at = outer_empty_at;
+		_saw_other_content = outer_other;
+	}
 
 	// A substring operand that EXPANDED to nothing is zero in zsh and bash alike:
 	// `${x:1:$unset}` is empty. `$(( ))` is not an operand, and keeps its refusal.
@@ -4750,21 +4757,30 @@ bool expander::parse_parameter_flags(std::string_view body, flag_spec& f, size_t
 			case 'L': case 'U': case 'C': f.case_mode = c; break;
 			case '%': f.percent = static_cast<uint8_t>(f.percent + 1); break;
 			case 'q':
-				// One more than `(qqqq)`, or beside `-`, `+` or `(b)`.
-				if (f.quote == 4 || f.quote_style == '-' || f.pattern_quote ||
-				    (f.quote != 0 && at < body.size() && (body[at] == '-' || body[at] == '+'))) {
+				if (const bool styled = at < body.size() && (body[at] == '-' || body[at] == '+');
+				    f.quote == 4 || f.pattern_quote ||
+				    (styled ? f.quoting != 0 : f.quote_style == '-')) {
+					--at;
+					return false;
+				} else if (styled) {
+					f.quote_style = body[at++];
+					f.quote = 1;
+				} else if (f.quote_style != 0) {
+					f.quote_style = '\'';
+				} else {
+					++f.quote;
+				}
+				++f.quoting;
+				break;
+			case 'Q': --f.quoting; break;
+			case 'b':
+				if (f.quoting != 0 || f.quote != 0) {
 					--at;
 					return false;
 				}
-				if (at < body.size() && (body[at] == '-' || body[at] == '+')) {
-					f.quote_style = body[at++];
-					f.quote = 1;
-				} else {
-					f.quote = static_cast<uint8_t>(f.quote + 1);
-				}
+				f.pattern_quote = true;
+				f.quoting = 1;
 				break;
-			case 'Q': f.unquote = static_cast<uint8_t>(f.unquote + 1); break;
-			case 'b': f.pattern_quote = true; break;
 			case 'D': f.directories = true; break;
 			case 'V': f.visible = true; break;
 			case 'u': f.unique = true; break;
@@ -4863,6 +4879,11 @@ bool expander::parse_parameter_flags(std::string_view body, flag_spec& f, size_t
 				--at;  // the letter itself, for the message
 				return false;
 		}
+	}
+	// `(qQ)` does nothing.
+	if (f.quoting <= 0) {
+		f.quote = 0;
+		f.pattern_quote = false;
 	}
 	return at < body.size();
 }
@@ -4963,10 +4984,22 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 		return true;
 	}
 	if (!subscripts.empty()) {
+		// `${(v)a[(i)x]}` of an Array is the element, which may start a range too.
+		const bool outer_index_is_value = _index_is_value;
+		parameter_value whole;
+		_index_is_value = half == hash_half::values && _params.lookup_value(name, whole) && whole.is_array;
 		selection sel;
 		const expansion_status selected = select_subscripts(name, subscripts, double_quoted, sel);
+		_index_is_value = outer_index_is_value;
 		if (selected != expansion_status::ok) {
 			status = selected;
+			return false;
+		}
+		// `(k)` makes a side of a range on an Array an index, which starts none.
+		if (half == hash_half::keys && sel.picked == nullptr && sel.from_array &&
+		    unnested(subscripts.substr(1), ',', true) != std::string_view::npos) [[unlikely]] {
+			fail("invalid subscript");
+			status = expansion_status::expansion_error;
 			return false;
 		}
 		found = sel.found;
@@ -7037,8 +7070,8 @@ operated:
 		});
 	}
 	// 14: quoting and unquoting.
-	if (f.unquote != 0) {
-		for (uint8_t level = 0; level < f.unquote; ++level) {
+	if (f.quoting < 0) {
+		for (int level = f.quoting; level < 0; ++level) {
 			for (size_t i = 0; i < words.size(); ++i) {
 				tl::arena_array<char> built{_pool, 64};
 				char unmatched = 0;
@@ -7070,7 +7103,11 @@ operated:
 		                                                         _options.on(zsh_opt::opt::extendedglob)}
 		                                         : quoting_rules{};
 		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
-			if (f.quote_style != 0)
+			if (f.quote_style == '\'') {
+				b.push('\'');
+				copy_bytes(b.extend(w.size()), w.data(), w.size());
+				b.push('\'');
+			} else if (f.quote_style != 0)
 				quote_minimal(w, f.quote_style == '+', _options.on(zsh_opt::opt::rcquotes), rules, b);
 			else if (f.quote == 1)
 				quote_backslashes(w, rules, b);

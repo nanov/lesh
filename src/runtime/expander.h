@@ -1585,6 +1585,8 @@ private:
 	// prints one empty field, because the empty VARIABLE is content and the `$@` is
 	// not. Two flags rather than one, because `""` must still start a field.
 	bool _saw_empty_at = false;
+	// Whether `(i)` and `(I)` on an Array give the element, as under `(v)`.
+	bool _index_is_value = false;
 	// kContent, with kContentLast's second bit while no empty `"$@"` came after it.
 	uint8_t _saw_other_content = 0;
 	static constexpr uint8_t kContent = 1;

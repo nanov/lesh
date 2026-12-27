@@ -104,3 +104,23 @@ setopt ksharrays; a=(a); for x y in 0 0 1 1 2 2 -1 -1 -3 -3; do set -- "${(@)a[$
 
 --- a quoted typeset operand has arithmetic in its subscript
 i=2; typeset 'a[i]=x' 'a[$i+1]=y' 'a[$((i+2))]=z'; typeset -p a; typeset 'a[$i]'; print $?; typeset -p a
+
+--- unset of a range with a side that is no number leaves the elements alone
+for s in ,1 ,2 'x y,2' '$u,2' , '$u'; do a=(a b c); s=abc; unset "a[$s]" 2>/dev/null; print -r -- $?; unset 's[,1]' 2>/dev/null; typeset -p a s; done
+
+--- a subscript that unset gets is expanded, $#a too
+for s in '$#a' '$#a,1' '2,$#a' '$#a-1,-1' '${#a}' '$((1+1))' '#a' '#a,1' '1,#a'; do a=(a b c); unset 'a['$s']'; print -r -- $? "$s"; typeset -p a; done
+a=('' b); print $((#a)); a=(); print $((#a)); a=(é); print $((#a))
+
+--- a Q takes a q back, and a q after q+ puts quotes round the value as it is
+a="'x y'"; b="x'y"; for f in qQ Qq qqQ qqqQ QQqq qqqqQ QqQ qQqq q+Qq q-Qq- qQq- bQ q+q q+qqqqq; do eval 'print -r -- ${('$f')a} ${('$f')b}'; print $?; done
+for f in Qq- Qb qQb bb q-q; do eval 'print -r -- ${('$f')a}'; print $?; done; e=(); set -- ${(qQ)e}; print $#
+
+--- (v) makes (i) an element, which starts a range; (k) lets a range start with nothing
+a=(x y z); print -r -- ${(v)a[(i)y]} ${(v)a[(i)y,3]} ${(v)a[(i)y,(i)z]} "<${(v)a[(i)q]}>"; s=xyz; print ${(v)s[(i)y]}
+for w in '(k)a[2,3]' '(k)@[1,2]' '(kv)a[0,0]' '(kv)a[2,3]' '(v)s[(i)y,3]'; do eval 'print ${'$w'}'; print $?; done; print ${(k)a[@]} ${(k)a[*]}
+
+--- a parameter in the subscript of an empty "$@[...]" is no text
+p() { print -r -- $#; print -rl -- "$@"; }
+n=0; p "${@[1,$#]}"; p "${@[1,$n]}"; p "$@[$n,1]"; p "x${@[1,$n]}"; p "${argv[@][1,$#]}"; p "$argv[1,$#]"
+set -- a; p "${@[2,$#]}"; p "${@[1,$#]}"; p "$n${@[2,$#]}"; a=(); p "${(@)a[1,$#a]}"; p "${a[@][1,$n]}"

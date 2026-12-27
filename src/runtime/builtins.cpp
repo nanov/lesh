@@ -2376,26 +2376,32 @@ static builtin_result builtin_builtin(shell_state& state, char** argv) {
 
 // zsh's `unset 'name[subscript]'`: an Array's element becomes the empty string,
 // a range one empty element, a string loses the characters. Nothing there is no
-// error; a subscript of 0, or no number, is. `$i` reads as `i`, which is what
-// arithmetic makes of the name anyway.
+// error; a subscript of 0, or a side that is no number, is.
 [[gnu::cold]] static bool zsh_unset_element(shell_state& state, std::string_view name,
                                             std::string_view subscript) {
 	std::string_view scalar;
 	if (!state.is_array(name) && !state.lookup(name, scalar))
 		return true;
+	bool failed = false;
 	const auto index = [&](std::string_view text) -> int64_t {
-		tl::string plain;
-		for (const char c : text)
-			if (c != '$' && c != '{' && c != '}')
-				plain += c;
-		const arithmetic_result r = evaluate(plain.view(), state);
-		return !r.ok ? 0 : zsh_opt::subscript_index(r.value, state.opts().on(zsh_opt::opt::ksharrays));
+		if (failed)
+			return 0;
+		arithmetic_result r;
+		evaluate_into(state.subscript_text(text).view(), state, state.arithmetic_mode(), r);
+		if (!r.ok) {
+			failed = true;
+			report_zsh({}, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+			return 0;
+		}
+		return zsh_opt::subscript_index(r.value, state.opts().on(zsh_opt::opt::ksharrays));
 	};
 	const bool whole = subscript == "@" || subscript == "*";
 	const size_t comma = subscript.find(',');
 	const bool range = whole || comma != std::string_view::npos;
 	int64_t first = whole ? 1 : index(subscript.substr(0, comma));
 	const int64_t last = whole ? -1 : range ? index(subscript.substr(comma + 1)) : first;
+	if (failed)
+		return false;
 	if (first == 0 && last != 0)
 		first = 1;
 	if (first == 0) {

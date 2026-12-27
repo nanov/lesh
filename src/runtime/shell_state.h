@@ -200,8 +200,18 @@ public:
 	                                          arith_undo& undo) override;
 	void restore_integer(const arith_undo& undo) override;
 	[[nodiscard]] bool read_text(std::string_view name, std::string_view& text) const override {
-		return lookup(name, text);
+		if (lookup(name, text))
+			return true;
+		// The start of an Array's elements, joined.
+		parameter_value v;
+		if (!lookup_value(name, v) || !v.is_array || v.elements.count == 0)
+			return false;
+		text = v.elements[0];
+		if (text.empty() && v.elements.count > 1 && !_options.on(zsh_opt::opt::ksharrays))
+			text = " ";
+		return true;
 	}
+
 	[[nodiscard]] bool is_keyed(std::string_view name) const noexcept override {
 		return is_hash(name);
 	}
