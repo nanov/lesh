@@ -298,8 +298,12 @@ int32_t lesh_alias_set(lesh_shell* shell, const char* const* names, const size_t
 			result = LESH_ERR_INVAL;
 		else if (values[i] == nullptr)
 			result = state.unset_alias(name) ? LESH_OK : LESH_ERR_NOTFOUND;
-		else
+		else {
 			state.set_alias(name, entry(values, value_lens, i), where, count - i);
+			// A regular alias, as `alias name=value` leaves one that was global.
+			if (state.has_global_aliases()) [[unlikely]]
+				state.set_alias_global(name, false);
+		}
 		status[i] = result;
 		failed += result != LESH_OK ? 1 : 0;
 	}

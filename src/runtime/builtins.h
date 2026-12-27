@@ -355,7 +355,7 @@ inline constexpr std::array<builtin_descriptor, 115> kBuiltinTable = {{
 	// key is bound to with `bind -x`. Reported by name for `bind`'s reason, and
 	// described by its synopsis because its verbs are operands, not options.
 	{"leshper", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "leshper accept-line|reset-prompt|import atuin|zoxide [path]|lua check [file]|lua reload|lua types [--luarc]"},
+	 "leshper accept-line|convert [file] [--stdout] [-o dir]|reset-prompt|import atuin|zoxide [path]|lua check [file]|lua reload|lua types [--luarc]"},
 	// `print` (#294) is zsh's, and every zsh test corpus writes with it. Reported
 	// by name: there is no `/usr/bin/print` it could stand in for. A new name, so
 	// no sh script can have meant anything else by it.
@@ -1463,6 +1463,14 @@ public:
 	// `luarc` a `.luarc.json` beside init.lua unless there is one. A line per
 	// file into `out`; 0, or 1 with the reason in `error`.
 	virtual int types(bool luarc, tl::small_string& out, tl::small_string& error) = 0;
+
+	// `leshper convert` (#412): `file`, a zsh or sh config, as an init.lua and
+	// the shell files it sources, written into `directory` (the config directory
+	// when empty) or, `to_stdout`, into `out`. What became of each line goes into
+	// `report`. 0, or 1 with nothing written and the reason in `error`.
+	virtual int convert(std::string_view file, std::string_view directory, bool to_stdout,
+	                    tl::small_string& out, tl::small_string& report,
+	                    tl::small_string& error) = 0;
 
 protected:
 	lua_console() = default;

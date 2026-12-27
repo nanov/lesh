@@ -908,6 +908,8 @@ add_library(lesh_ui STATIC
 	src/ui/line_context.h
 	src/ui/line_hooks.cpp
 	src/ui/loop.cpp
+	src/ui/convert.cpp
+	src/ui/convert.h
 	src/ui/lua_check.cpp
 	src/ui/lua_check.h
 	src/ui/lua_types.cpp
@@ -1137,6 +1139,7 @@ add_executable(lesh_tests
 	tests/unit/terminal_signals_tests.cpp
 	tests/unit/ui_pty_tests.cpp
 	tests/unit/ui_session_tests.cpp
+	tests/unit/ui_convert_tests.cpp
 	tests/unit/leshper_replay_tests.cpp
 	tests/unit/log_tests.cpp
 	tests/unit/lua_tests.cpp

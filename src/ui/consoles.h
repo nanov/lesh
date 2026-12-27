@@ -78,6 +78,16 @@ void append_key(const leshper::key_event& key, tl::small_string& keys);
 // pays for nothing.
 class buffer_console;
 
+// The bytes of a `bindkey` key, as the keymap's records: what a terminal that
+// sends them is read as. False when they are no keys.
+[[nodiscard]] bool encode_key_bytes(std::string_view bytes, tl::small_string& encoded);
+
+// Whether binding a key to zsh's `widget` in `keymap` is only binding it to the
+// action, with no name to remember for a later `zle -N` (`bound_by_name`).
+// `action` is what zle.h says the widget is.
+[[nodiscard]] bool widget_is_its_action(std::string_view keymap, std::string_view widget,
+                                        std::string_view action) noexcept;
+
 class leshper_binding_console final : public runtime::binding_console {
 public:
 	explicit leshper_binding_console(leshper::editing_context& context) noexcept;

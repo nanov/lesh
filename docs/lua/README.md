@@ -60,6 +60,55 @@ its zsh branch. A line only lesh should run can test `$LESH_VERSION`:
 [ -n "$LESH_VERSION" ] && alias reload='leshper lua reload'
 ```
 
+### Turning a .zshrc into Lua
+
+`leshper convert` does it for one file. It reads the file and runs none of it:
+
+```
+leshper convert [FILE] [--stdout] [-o DIR]
+```
+
+Without `FILE` it reads `~/.zshrc` and says so. It writes `init.lua` and, for the
+lines that stay shell code, `init.zsh` into lesh's config directory, or into
+`DIR`. `--stdout` prints the files instead and writes none; the report then goes
+to standard error.
+
+Aliases, exports and plain variables, `PATH` edits, options, key bindings and
+prompts become Lua. A line becomes Lua only where the Lua does exactly the same.
+Functions, `if` and loops, `source`, `eval`, plugin managers, global and suffix
+aliases, `zstyle`, and values the shell works out (`$(...)`, `${x:-y}`) stay as
+they are.
+
+The order of the file is kept, because a line may depend on the one before it.
+Where shell lines stand between converted ones, there is more than one shell
+file, and `init.lua` runs each in its place:
+
+```lua
+lesh.env.EDITOR = "vim"
+
+-- ~/.zshrc, lines 4-9
+if not lesh.source("~/.config/lesh/init.1.zsh") then return end
+
+lesh.alias.ll = "ls -la"
+```
+
+After a line that can end the file early (`return`) or that changes how later
+lines are read (`emulate sh`, `setopt rcquotes`), all the rest goes into one
+shell file.
+
+The report has a line for each command of the original: converted, passed
+through or dropped, and why. It names variables, aliases and options and never
+prints a value. The new files are readable by you alone.
+
+No file is written over. If you have an `init.lua`, the conversion is called
+`converted.lua`; to use it, replace the line that sources your `.zshrc` with
+`dofile("/path/to/converted.lua")`, as the report tells you.
+
+It refuses a file it cannot parse, and one that asks for its own name or line at
+the top level (`$0`, `${(%):-%x}`, `$LINENO`), because a converted file has another
+name. It takes for granted that the files yours sources do not redefine `alias`,
+`export`, `setopt` or `bindkey`.
+
 ## Errors
 
 lesh sorts failures by their cause.

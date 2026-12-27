@@ -6421,11 +6421,68 @@ builtin_result leshper_lua(shell_state& state, char** operands) {
 	return {2};
 }
 
+// `leshper convert [FILE] [--stdout] [-o DIR]` (#412): a zsh or sh config as an
+// init.lua and the shell files it sources. It reads one file, runs none of it,
+// and works in a script too. The report never holds a value; with `--stdout` it
+// goes to standard error, beside the files.
+builtin_result leshper_convert(shell_state& state, char** operands) {
+	std::string_view file;
+	std::string_view directory;
+	bool to_stdout = false;
+	bool options = true;
+	for (char** at = operands; *at != nullptr; ++at) {
+		const std::string_view word{*at};
+		if (options && word == "--") {
+			options = false;
+		} else if (options && word == "--stdout") {
+			to_stdout = true;
+		} else if (options && word.starts_with("-o")) {
+			directory = word.substr(2);
+			if (directory.empty() && at[1] != nullptr)
+				directory = *++at;
+			if (directory.empty()) {
+				report("leshper: convert: -o: missing directory");
+				return {2};
+			}
+		} else if (options && word.starts_with('-') && word.size() > 1) {
+			report("leshper: convert: %s: no such option", *at);
+			return {2};
+		} else if (!file.empty() || word.empty()) {
+			report(word.empty() ? "leshper: convert: empty file name"
+			                    : "leshper: convert: too many operands");
+			return {2};
+		} else {
+			file = word;
+		}
+	}
+	lua_console* const lua = state.lua();
+	if (lua == nullptr) {
+		report("leshper: convert: no Lua in this shell");
+		return operational_failure();
+	}
+	tl::small_string out;
+	tl::small_string lines;
+	tl::small_string error;
+	const int status = lua->convert(file, directory, to_stdout, out, lines, error);
+	if (status != 0) {
+		report("leshper: convert: %s", error.c_str());
+		return operational_failure();
+	}
+	std::fwrite(out.data(), 1, out.size(), stdout);
+	if (to_stdout)
+		std::fflush(stdout);
+	std::fwrite(lines.data(), 1, lines.size(), to_stdout ? stderr : stdout);
+	return {0};
+}
+
 // A row stands after the one it is under. One without `run` is an editor's verb,
 // or an option its command reads.
 constexpr leshper_command kLeshperCommands[] = {
 	{"", "accept-line", "run the line when the bound function ends", "", nullptr, "accept_line"},
 	{"", "reset-prompt", "draw the prompt again when the bound function ends"},
+	{"", "convert", "turn a .zshrc into an init.lua", "FILE", &leshper_convert},
+	{"convert", "--stdout", "print the files and write none"},
+	{"convert", "-o", "the directory to write into", "DIR"},
 	{"", "import", "take over another tool's data", "", &leshper_import},
 	{"import", "atuin", "atuin's history", "PATH", &import_atuin},
 	{"import", "zoxide", "zoxide's directories", "PATH", &import_zoxide},
@@ -6457,7 +6514,7 @@ builtin_result builtin_leshper(shell_state& state, char** argv) {
 	// THE COMMAND LINE FIRST, `bind`'s order: a wrong command line is wrong in
 	// every shell, editing or not.
 	if (at[0] == nullptr) {
-		report("leshper: missing verb (accept-line, reset-prompt, import or lua)");
+		report("leshper: missing verb (accept-line, convert, reset-prompt, import or lua)");
 		return {2};
 	}
 	const std::string_view verb{at[0]};

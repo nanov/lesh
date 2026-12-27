@@ -215,6 +215,10 @@ std::uint32_t last_key_code(std::string_view encoded) noexcept {
 	return code;
 }
 
+bool encode_key_code(std::uint32_t code, tl::small_string& into) {
+	return encode_code(code, true, into);
+}
+
 } // namespace lesh::leshper
 
 extern "C" {
