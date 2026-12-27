@@ -231,22 +231,32 @@ TEST(UiLoopTty, EndOfFileIsAHangupAndNotAKey) {
 }
 
 TEST(UiLoopTty, AnEscapeResolvesOnItsOwnDeadlineAndNotBefore) {
-	fake_tty tty;
+	// Not before: a deadline no slow machine reaches.
 	loop_options options = pipe_options();
+	options.escape_timeout = std::chrono::hours{1};
+	{
+		fake_tty tty;
+		event_loop loop{tty.fds(), options};
+		loop.enter_read();
+		tty.type("\x1b");
+		EXPECT_EQ(loop.turn(0).events, 0u) << "a bare ESC is ambiguous until its timeout";
+		// The timer topic IS the poll timeout, and this is the deadline in it.
+		EXPECT_GT(loop.poll_timeout_ms(), 0);
+		EXPECT_LE(loop.poll_timeout_ms(), 3'600'001);
+		EXPECT_EQ(loop.turn(0).events, 0u);
+	}
+	// On its own: nothing else is there to end the poll.
 	options.escape_timeout = std::chrono::milliseconds{15};
+	fake_tty tty;
 	event_loop loop{tty.fds(), options};
 	loop.enter_read();
-
+	const auto typed = std::chrono::steady_clock::now();
 	tty.type("\x1b");
-	const turn_result held = loop.turn(0);
-	EXPECT_EQ(held.events, 0u) << "a bare ESC is ambiguous until its timeout";
-	// The timer topic IS the poll timeout, and this is the deadline in it.
-	EXPECT_GT(loop.poll_timeout_ms(), 0);
-	EXPECT_LE(loop.poll_timeout_ms(), 16);
-
-	std::this_thread::sleep_for(std::chrono::milliseconds{25});
-	const turn_result resolved = loop.turn(0);
-	EXPECT_EQ(resolved.events, 1u);
+	std::size_t events = 0;
+	while (events == 0 && std::chrono::steady_clock::now() - typed < std::chrono::seconds{30})
+		events = loop.turn().events;
+	EXPECT_EQ(events, 1u);
+	EXPECT_GE(std::chrono::steady_clock::now() - typed, options.escape_timeout);
 }
 
 // ===========================================================================
