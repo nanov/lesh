@@ -8858,7 +8858,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 					case param_op::filter:
 						if ((p.name == "@" || p.name == "*") &&
-						    !_options.on(zsh_opt::opt::ksharrays)) [[unlikely]] {
+						    (!_options.on(zsh_opt::opt::ksharrays) ||
+						     _options.on(zsh_opt::opt::zshdiagnostics))) [[unlikely]] {
 							const expansion_status s =
 								expand_arguments_as(p.name == "@" ? "${argv[@]:#" : "${argv[*]:#",
 							                        p.argument, ctx, out, "}");

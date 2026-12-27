@@ -90,3 +90,6 @@ print -r -- "${(U)a[*]: -1}"; print -rl -- "${(@U)a:1}" "${(U)${a}:1}" "${(s:e:)
 
 --- an unset scalar has no character to leave out
 eval 'print ${u::-1}'; print $?; eval 'print "${u:0:-1}"'; print $?; set --; eval 'print ${1::-1}'; print $?; print -r -- "<${u:1}${u:0:1}${u: -1}>"; f() { print ${u::-1}; }; f; print not reached
+
+--- ksharrays: ${@:#pattern} is a word each
+setopt ksharrays; p() { print -r -- $# "$@"; }; p "${@:#x}"; set -- x y z; p "${@:#x}"; p ${@:#x}; p "${*:#x}"; p "${(M)@:#x}"
