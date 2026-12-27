@@ -9996,6 +9996,8 @@ TEST(UiPtyExecution, ACompletionFunctionLeavesTheLineAndTheScreenAloneInBothMode
 		shell.type("p al\t\x07");
 		EXPECT_NE(log_until(shell, home, "> 8\n").find("<p alpha > 8\n"), std::string::npos) << mode_name(execution);
 		EXPECT_TRUE(shell.wait_for("one\r\r\ntwoerr\r\r\n")) << mode_name(execution) << ": saw: " << shell.seen();
+		// `ask` had the terminal in its usual modes, where Ctrl-U is the terminal's.
+		ASSERT_TRUE(shell.wait_until_editing()) << mode_name(execution);
 		shell.type("\x15lg \"$? $N ${COMP_LINE-u}\"\r");
 		EXPECT_NE(log_until(shell, home, " u\n").find("3 1 u\n"), std::string::npos) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
@@ -10005,6 +10007,8 @@ TEST(UiPtyExecution, ACompletionFunctionLeavesTheLineAndTheScreenAloneInBothMode
 		::usleep(200'000);
 		shell.type("\x07");
 		EXPECT_NE(log_until(shell, home, "<s al> 4\n").find("<s al> 4\n"), std::string::npos) << mode_name(execution);
+		// `ask` had the terminal in its usual modes, where Ctrl-U is the terminal's.
+		ASSERT_TRUE(shell.wait_until_editing()) << mode_name(execution);
 		shell.type("\x15m r\t");
 		EXPECT_TRUE(shell.wait_for_uncoloured("rows")) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("o\t\r\x07");
