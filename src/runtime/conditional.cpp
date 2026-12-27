@@ -223,11 +223,6 @@ int tree_walking_executor::condition_number(std::string_view text, arith_value& 
 	return 0;
 }
 
-// `-v NAME[SUBSCRIPT]` as zsh's issetvar answers it where `${NAME[...]+1}`
-// would not: anything after the subscript, a second one included, is false
-// rather than an error; a scalar's characters are never "set"; and an Array
-// index found by `(i)` or `(I)` is set only when it is within the Array. -1 when
-// `${NAME[...]+1}` answers as zsh does.
 // Whether `[[ -v text ]]` can be true at all: a name, a number, a sign that is a
 // parameter, or a name, `@` or `*` with a subscript. `@` alone is not set in zsh, and
 // in bash no sign is.
@@ -255,6 +250,11 @@ int tree_walking_executor::condition_number(std::string_view text, arith_value& 
 	                 syntax::subscript_end(text, static_cast<uint32_t>(end), false) == text.size());
 }
 
+// `-v NAME[SUBSCRIPT]` as zsh's issetvar answers it where `${NAME[...]+1}`
+// would not: anything after the subscript, a second one included, is false
+// rather than an error; a scalar's characters are never "set"; and an Array
+// index found by `(i)` or `(I)` is set only when it is within the Array. -1 when
+// `${NAME[...]+1}` answers as zsh does.
 [[gnu::cold]] int tree_walking_executor::condition_subscript_set(std::string_view operand,
                                                                  expander& ex) {
 	const size_t open = operand.find('[');
