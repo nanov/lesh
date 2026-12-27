@@ -5571,7 +5571,8 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		} else if (!_state.set(var, item)) {
 			shell_state::report_readonly({}, var);
 			if (_state.current_emulation().shell == emulation::bash)
-				return posix_error(1);  // and the line goes on
+				return shell_state::take_integer_report() ? discard_to_top(1)
+				                                          : posix_error(1);  // the line goes on
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, word_count));
@@ -5748,7 +5749,8 @@ byte_read read_select_line(shell_state& state, tl::string& line) {
 		if (!_state.set(var, item)) {
 			shell_state::report_readonly({}, var);
 			if (_state.current_emulation().shell == emulation::bash)
-				return posix_error(1);  // and the line goes on
+				return shell_state::take_integer_report() ? discard_to_top(1)
+				                                          : posix_error(1);  // the line goes on
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, self.children_count - 1));
@@ -10375,6 +10377,8 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 	// zsh's error abort takes every refused write, not only a readonly one:
 	// `eval 'a[0]=x'` is status 1 and the script goes on.
 	(void)shell_state::take_readonly_report();
+	if (shell_state::take_integer_report())
+		return discard_to_top(1);
 	if (_state.opts().on(zsh_opt::opt::errorabort)) {
 		_arithmetic_abort = false;
 		return abort_to_eval();
@@ -10432,13 +10436,13 @@ bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view
 		abandon_line(kExpansionError);
 }
 
-[[gnu::cold]] int tree_walking_executor::discard_to_top() {
+[[gnu::cold]] int tree_walking_executor::discard_to_top(int status) {
 	if (_state.in_subshell() || _state.is_command_string()) {
 		_exit_requested = true;
-		return _state.is_command_string() ? 1 : 2;
+		return _state.is_command_string() ? 1 : status;
 	}
-	abandon_line(2);
-	return 2;
+	abandon_line(status);
+	return status;
 }
 
 // One `set -x` trace line.
@@ -12396,7 +12400,7 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 			if (result.failure == failure_kind::aborts) {
 				result.status = abort_to_eval();
 			} else if (result.failure == failure_kind::discards) {
-				result.status = discard_to_top();
+				result.status = discard_to_top(result.status);
 			} else {
 				_exit_requested = true;
 				_exit_called = true;

@@ -1155,6 +1155,9 @@ public:
 	// zsh` a readonly refusal is zsh's error abort, any other refusal keeps
 	// POSIX's fate.
 	[[nodiscard]] static bool take_readonly_report() noexcept;
+	// Whether it was for text bash cannot read as arithmetic, given to an
+	// integer: bash drops the line for one. Cleared by asking too.
+	[[nodiscard]] static bool take_integer_report() noexcept;
 
 	// Every variable, sorted by name, for the listing forms of `export` and
 	// `readonly`. Sorted because the map is unordered and POSIX leaves the order

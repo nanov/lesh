@@ -1051,8 +1051,9 @@ private:
 	// `_exit_requested`, the unwind every construct already stops for, and
 	// `_aborting` says that this one is to be contained. Returns 1.
 	int abort_to_eval();
-	// bash's too many operands (failure_kind::discards).
-	int discard_to_top();
+	// bash's too many operands (failure_kind::discards), and arithmetic an
+	// integer is given and cannot be read.
+	int discard_to_top(int status);
 	void memory_limit_passed(const char* what = "");
 	// zsh's nomatch (#338), already reported: zsh's error abort under
 	// errorabort, as for a refused readonly write, and otherwise the fatal
@@ -1061,6 +1062,10 @@ private:
 	// zsh's error abort for an expansion, or for `${x?}` (`exit_script`) the
 	// exit zsh makes of it in a script, status 1, which no `eval` contains.
 	[[gnu::cold]] void zsh_expansion_failed(bool exit_script) noexcept {
+		if (shell_state::take_integer_report()) {  // `${i:=1+}`
+			(void)discard_to_top(1);
+			return;
+		}
 		if (exit_script && !_state.interactive()) {
 			_no_match = true;
 			_exit_requested = true;

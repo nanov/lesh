@@ -51,3 +51,16 @@ p() { echo $#; printf '<%s>\n' "$@"; }
 s=x; p "${s[@]@A}" ${s[*]@A}; a=(x 'y z'); p "${a[@]@A}"; p "${a[*]@A}"; x="${a[@]@A}"; p "$x"; e=(); p "${e[@]@A}"; declare -A h=([k]='v w'); p "${h[@]@A}"
 declare -i i=3; p "${i[@]@A}"; set -- a 'b c'; p "${@@A}"; p "${*@A}"; set --; p "${@@A}"; unset u; p "${u[@]@A}"; (IFS=,; p "${a[@]@A}")
 p "${s[@]@a}"; p "${s[*]@a}"; p "${a[@]@a}"; set -- a b; p "${@@a}"; eval "${a[@]@A}"; p "${a[@]}"
+
+--- text that is no arithmetic, given to an integer, takes the line whoever writes it
+declare -i a
+declare a='*' 2>/dev/null; echo same
+echo $?; printf -v a %s 1+ 2>/dev/null || echo same
+echo $?; read a 2>/dev/null <<< '*'; echo same
+echo $?; for a in 1+ 2; do echo in; done 2>/dev/null; echo same
+echo $?; eval 'a="*"; echo in' 2>/dev/null; echo same
+echo $?; f() { local -i b='1+'; echo in; }; f 2>/dev/null; echo same
+echo $?; (declare a='*'; echo in) 2>/dev/null; echo same $?
+: ${a:=1+} 2>/dev/null; echo same
+echo $?; readonly r=1; printf -v r x 2>/dev/null; echo same $?; a='*' 2>/dev/null; echo same
+echo $? "$a"

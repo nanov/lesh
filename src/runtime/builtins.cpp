@@ -833,7 +833,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move, const cha
 	report("%s: too many arguments", who);
 	return true;
 }
-constexpr builtin_result kBashDiscards{1, control_flow::exit_shell, 1, failure_kind::discards};
+constexpr builtin_result kBashDiscards{2, control_flow::exit_shell, 1, failure_kind::discards};
 
 builtin_result builtin_cd(shell_state& state, char** argv) {
 	return cd_to(state, argv, false, std::strcmp(argv[0], "chdir") == 0 ? "chdir" : "cd");
@@ -8249,7 +8249,12 @@ bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
 		// `typeset`, `unset`, `read`, `printf -v`. Every refusal reports through
 		// report_readonly, so asking it here is one rule for all of them. Taken
 		// on every failure, so a refusal POSIX mode reported is not left over.
-		// In bash the builtin fails and the line goes on.
+		// In bash the builtin fails and the line goes on, except after arithmetic
+		// that cannot be read for an integer: that takes the line, as `i=1+` does.
+		if (out.status != 0 && shell_state::take_integer_report()) [[unlikely]] {
+			out = {1, control_flow::exit_shell, 1, failure_kind::discards};
+			return true;
+		}
 		if (out.status != 0 && shell_state::take_readonly_report() &&
 		    state.opts().on(zsh_opt::opt::errorabort)) {
 			if (state.current_emulation().shell != emulation::bash) {

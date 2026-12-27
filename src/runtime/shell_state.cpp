@@ -151,6 +151,9 @@ thread_local tl::string t_refusal_text;
 // Whether the last report_readonly was for a readonly variable, for the
 // executor's assignment error to ask (take_readonly_report).
 thread_local bool t_readonly_reported = false;
+// The same for a number bash cannot read, and what the refusal leaves for it.
+thread_local bool t_integer_reported = false;
+thread_local bool t_integer_refused = false;
 
 // A count: decimal digits and nothing else. False for empty, a sign, or more
 // than fits.
@@ -2891,6 +2894,8 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	// each have to learn a second reason.
 	const char* why = t_refusal != nullptr ? t_refusal : "is read only";
 	t_readonly_reported = t_refusal == nullptr;
+	t_integer_reported = t_integer_refused && t_refusal != nullptr;
+	t_integer_refused = false;
 	t_refusal = nullptr;
 	if (*why == '\0')
 		return;
@@ -2919,6 +2924,10 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	report("%.*s: %.*s: %s",
 	       static_cast<int>(who.size()), who.data(),
 	       static_cast<int>(name.size()), name.data(), why);
+}
+
+bool shell_state::take_integer_report() noexcept {
+	return std::exchange(t_integer_reported, false);
 }
 
 bool shell_state::takes_large(const tl::small_string* now, size_t size) {
@@ -5364,6 +5373,7 @@ bool shell_state::evaluate_number(std::string_view text, arith_value& out) {
 		const char* const why = (arithmetic_mode() & arith_zsh) != 0 ? r.zsh_error : r.error;
 		t_refusal_text.assign(why != nullptr ? why : "bad math expression");
 		t_refusal = t_refusal_text.c_str();
+		t_integer_refused = _options.on(zsh_opt::opt::basharrays);
 		return false;
 	}
 	out = r.formatted && format.is_float ? arith_value::real(format.real) : arith_value{r.value};
