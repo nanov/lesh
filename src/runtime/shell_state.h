@@ -152,6 +152,10 @@ public:
 
 	[[nodiscard]] bool lookup(std::string_view name, std::string_view& value) const override;
 	[[nodiscard]] std::string_view home_directory() const override;
+	// zsh_directory_name, or what $zsh_directory_name_functions lists.
+	[[nodiscard]] bool names_directories() const {
+		return has_hook(hook_function::zsh_directory_name) && like_zsh();
+	}
 	[[nodiscard]] directory_base directory_base_of(std::string_view path,
 	                                               std::string_view home) const override {
 		const directory_base best =
@@ -3582,10 +3586,6 @@ private:
 	void remember_directory(std::string_view name, std::string_view path,
 	                        directory_source source) const;
 	[[nodiscard]] directory_base named_base_of(std::string_view path, std::string_view home) const;
-	// zsh_directory_name, or what $zsh_directory_name_functions lists.
-	[[nodiscard]] bool names_directories() const {
-		return has_hook(hook_function::zsh_directory_name) && like_zsh();
-	}
 	[[nodiscard, gnu::cold]] directory_base base_by_function(std::string_view path,
 	                                                         directory_base best) const;
 	lesh::tl::name_table<alias_entry> _aliases;

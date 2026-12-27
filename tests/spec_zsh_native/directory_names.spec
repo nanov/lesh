@@ -8,3 +8,13 @@ cd ~mydir/bar/rod; print -P %~; print -P '%1~ %2~'; hash -d q=$mydir/bar; print 
 --- directory names: any directory
 zsh_directory_name() { [[ $1 = d ]] || return 1; reply=(all ${#2}) }
 cd /usr; print -P %~; print ${(D)PWD}; print -P '%/ %d %c %.'; HOME=/usr; print -P %~
+
+--- directory names: the function in a trace, and only where the directory is shown
+mkdir long; cd long; zsh_directory_name() {
+ emulate -L zsh
+ [[ $2 = */long ]] && reply=(L ${#2})
+}
+fn() { PS4='+%N:%i> '; setopt localoptions xtrace
+ local d=${(%):-%~}
+ print $d; }
+fn 2>&1 | sed "s:/[^ ]*/long :DIR :;s/L [0-9]*/L N/"

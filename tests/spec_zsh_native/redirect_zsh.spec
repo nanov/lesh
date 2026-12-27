@@ -85,3 +85,16 @@ readonly x=1; (x=2 2>/dev/null; print no); print $?; (x=(2) 2>/dev/null; print n
 
 --- a positional parameter names the descriptor (#488)
 f() { exec {1}<&-; print $?; }; exec {fd}</dev/null; f fd; { : <&$fd } 2>/dev/null || print closed
+
+--- a descriptor that is not open: zsh's words
+exec 2>errors
+print x >&17
+print x 3>&17
+ls >&17
+{ print a; } >&17
+print x >&17 | cat
+f() { print x >&18; }
+f
+for i in 1; do print x >&17; done
+x=$(print x >&17)
+sed "s/^[^ ]*: //" errors

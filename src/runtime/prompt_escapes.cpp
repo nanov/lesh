@@ -866,8 +866,13 @@ void expand_prompt(const shell_state& state, std::string_view text, prompt_expan
 	prompt_facts facts;
 	std::string_view value;
 	facts.pwd = state.working_directory();
+	const std::string_view home = state.lookup("HOME", value) ? value : std::string_view{};
+	// zsh_directory_name runs for a text that shows the directory, not for each
+	// line of a trace.
 	const directory_base base =
-		state.directory_base_of(facts.pwd, state.lookup("HOME", value) ? value : std::string_view{});
+		state.names_directories() && text.find_first_of("~cC.") == std::string_view::npos
+			? directory_base{home, {}}
+			: state.directory_base_of(facts.pwd, home);
 	facts.home = base.path;
 	facts.home_name = base.name;
 	// Only for a text that can say %n: the first answer costs 0.3 ms (#354).

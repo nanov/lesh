@@ -1509,6 +1509,15 @@ int tree_walking_executor::open_target(char* path, int flags) {
 	}
 }
 
+// `>&17` with no 17 open, in zsh's words where they are asked for.
+[[gnu::cold, gnu::noinline]] static void report_descriptor(const shell_state& state,
+                                                           const char* target, int error) {
+	if (state.opts().on(zsh_opt::opt::zshdiagnostics))
+		report_zsh_reason({}, target, error);
+	else
+		report("%s: %s", target, std::strerror(error));
+}
+
 // Opens one redirection target onto `fd`. Returns false on failure, having
 // reported why.
 bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view target) {
@@ -1600,7 +1609,7 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 				return false;
 			}
 			if (parsed.status == numeric_parse::out_of_range) {
-				report("%s: %s", path, std::strerror(EBADF));
+				report_descriptor(_state, path, EBADF);
 				return false;
 			}
 			const int source = static_cast<int>(parsed.value);
@@ -1618,7 +1627,7 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			                 (fcntl(source, F_GETFD) & FD_CLOEXEC) != 0;
 			const int flags = own ? -1 : fcntl(source, F_GETFL);
 			if (flags == -1) {
-				report("%d: %s", source, std::strerror(own ? EBADF : errno));
+				report_descriptor(_state, path, own ? EBADF : errno);
 				return false;
 			}
 			const int access = flags & O_ACCMODE;
@@ -3353,11 +3362,32 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
 
 void tree_walking_executor::name_of_directory(std::string_view path,
                                               tl::vector<tl::small_string>& answer) {
-	static constexpr std::string_view kAsk =
-		"() { local f; for f in zsh_directory_name $zsh_directory_name_functions; do "
-		"(( $+functions[$f] )) && $f d \"$1\" && return; done; return 1 } \"$REPLY\"";
-	if (run_glob_code(kAsk, path, "globqual", answer) != glob_reply::keep)
-		answer.clear();
+	const int status_before = _state.last_status();
+	const shell_state::status_hold statuses{_state};
+	tl::vector<tl::string> functions;
+	functions.emplace_back("zsh_directory_name");
+	if (parameter_value more; _state.lookup_value("zsh_directory_name_functions", more) && more.is_array)
+		for (uint32_t i = 0; i < more.elements.count; ++i)
+			functions.emplace_back(more.elements[i]);
+	_state.enter_code_scope();
+	(void)_state.make_local("reply");
+	(void)_state.unset("reply");
+	const std::string_view args[] = {"d", path};
+	for (const tl::string& function : functions) {
+		int status = 1;
+		if (!call_function(function.view(), args, status))
+			break;  // `exit`, or Ctrl-C
+		parameter_value v;
+		if (status != 0 || !_state.lookup_value("reply", v))
+			continue;
+		if (v.is_array)
+			for (uint32_t i = 0; i < v.elements.count; ++i)
+				answer.emplace_back(v.elements[i]);
+		break;
+	}
+	(void)_state.leave_function_scope();
+	if (!_exit_requested && _flow != control_flow::interrupted)
+		_state.set_last_status(status_before);
 }
 
 // What a builtin runs as part of its own work, a style's code (#372): in this
