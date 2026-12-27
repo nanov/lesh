@@ -153,3 +153,9 @@ setopt ksharrays; p $((a[(I)y])) $((a[(i)y]))
 --- a search of an empty value finds no character, and (R) finding none is unset
 p() { print -r -- $#; print -rl -- "$@"; }
 s=; p ${s[(i)x]} ${s[(I)x]} ${+s[(r)x]} ${+s[(R)x]} ${s[(i)*]} "${s[(r)x]-d}"; s=ab; p ${s[(i)x]} ${s[(I)x]} ${+s[(r)x]} ${+s[(R)x]} "${s[(r)x]-d}" "${s[(R)x]-d}"
+
+--- an unquoted ${(e)s} keeps a backslash that escapes nothing
+s='a\b \n \$x \\ \"'; print -r -- ${(e)s}; print -r -- "${(e)s}"; a=('\a' b); print -r -- ${(e)a}
+
+--- typeset takes a lone - as the end of the options
+typeset - s=1; typeset -i - n=1+1; f() { local - t=3; print $t; }; f; integer - m=4; print $s $n "$t" $m ${(t)n}

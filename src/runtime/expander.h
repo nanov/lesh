@@ -764,8 +764,10 @@ private:
 		// case that forced this out of the double_quoted flag: it has double-quote
 		// rules minus `"`, so `\"` stays `\"` there and becomes `"` inside quotes.
 		[[nodiscard]] constexpr bool escapes(char c) const noexcept {
-			if (!double_quoted)
-				return true;  // outside quotes a backslash escapes anything
+			// Outside quotes a backslash escapes anything, except in what an
+			// unquoted `${(e)x}` reads: that is a here-document's body.
+			if (!double_quoted && mode != syntax::lex_mode::here_doc_body)
+				return true;
 			if (c == '$' || c == '`' || c == '\\' || c == '\n')
 				return true;
 			if (c == '}' && in_braces)

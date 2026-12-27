@@ -1599,6 +1599,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			}
 		}
 		if (!is_name(name)) {
+			if (state.like_zsh() && arg == "-")
+				continue;  // zsh ends the options at it, as at `--`
 			if (state.like_zsh() && !(name.size() > 2 && name.front() == '{' &&
 			                          name.back() == '}' &&
 			                          is_name(name.substr(1, name.size() - 2))))
