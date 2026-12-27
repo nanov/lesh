@@ -54,3 +54,6 @@ setopt ksharrays; set -- x y; p ${*[1]} ${@[0,1]} ${@[-1]} "${@[1]}"; p "$@[1]";
 --- a search is no key to write to
 typeset -A h; h=(ab 1); for s in '(i)a*' '(r)1' '(k)ab' '(I)a*'; do eval "h[$s]=x"; print $?; done; typeset -p h
 unset 'h[ab]'; h[(e)a]=2; typeset -p h; unset 'h[a]'; h[(Item)]=3; typeset -p h
+
+--- (t) of a parameter named by a sign or a number
+print ${(t)@} ${(t)*} ${(t)?} ${(t)1} ${(t)0} ${(t)-} ${(t)$}

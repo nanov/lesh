@@ -2542,6 +2542,17 @@ bool shell_state::special_parameter(std::string_view name) const {
 size_t shell_state::describe_parameter(std::string_view name, char* out,
                                        size_t capacity) const {
 	parameter_value v;
+	if (!name.empty() && name[0] < 'A' && name[0] != '.') [[unlikely]] {
+		// The parameters whose name is a sign or a number.
+		const std::string_view type = name == "@" || name == "*" ? "array-readonly-special"
+		                              : name == "0"              ? "scalar-special"
+		                              : name == "-"              ? "scalar-readonly-special"
+		                              : name[0] >= '0' && name[0] <= '9' ? "array-special"
+		                                                                 : "integer-readonly-special";
+		const size_t length = std::min(type.size(), capacity);
+		std::memcpy(out, type.data(), length);
+		return length;
+	}
 	if (!peek_value(name, v)) {
 		// Declared without a value under typesettounset, it has a type.
 		static constexpr auto unset_row = static_cast<size_t>(zsh_opt::row("typesettounset"));
