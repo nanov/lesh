@@ -1,6 +1,7 @@
 #include "runtime/signals.h"
 
 #include "substrate/numeric.h"
+#include "substrate/process_room.h"
 #include "leshtl/decimal.h"
 
 #include "substrate/lazy_symbol.h"
@@ -1710,6 +1711,33 @@ void stop_before_start() noexcept {
 
 } // namespace
 
+constinit void (*g_drop_own_handlers)() noexcept = nullptr;
+
+pid_t fork_shell() noexcept {
+	if (g_drop_own_handlers == nullptr) [[likely]] {
+		const pid_t pid = ::fork();
+		if (pid == 0)
+			process_room::in_child();
+		return pid;
+	}
+	// Held over the fork, or one that came at once would run the handler here.
+	sigset_t all;
+	sigset_t was;
+	sigfillset(&all);
+	(void)::sigprocmask(SIG_BLOCK, &all, &was);
+	const pid_t pid = ::fork();
+	const int saved = errno;
+	if (pid == 0) {
+		g_drop_own_handlers();
+		process_room::in_child();
+	}
+	(void)::sigprocmask(SIG_SETMASK, &was, nullptr);
+	errno = saved;
+	return pid;
+}
+
+bool interrupt_key_held() noexcept { return g_key_interrupt != 0; }
+
 pid_t fork_for_keys() noexcept {
 	sigset_t keys;
 	sigset_t was;
@@ -1725,7 +1753,7 @@ pid_t fork_for_keys() noexcept {
 	if (held)
 		g_let_go.prepare();
 #endif
-	const pid_t pid = ::fork();
+	const pid_t pid = fork_shell();
 	if (!held)
 		return pid;
 	if (pid == 0) {

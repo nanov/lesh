@@ -49,6 +49,18 @@
 
 namespace lesh::runtime {
 
+bool stat_device_operand(const char* path, struct stat& into) noexcept {
+	if (std::strncmp(path, "/dev/fd/", 8) == 0) {
+		const char* const digits = path + 8;
+		const std::string_view text{digits};
+		int fd = -1;
+		const auto [end, error] = std::from_chars(digits, digits + text.size(), fd);
+		if (error == std::errc{} && *end == '\0' && fd >= 0)
+			return ::fstat(fd, &into) == 0;
+	}
+	return ::stat(path, &into) == 0;
+}
+
 namespace {
 
 size_t argc_of(char** argv) noexcept {
@@ -1018,7 +1030,7 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 		return access(operand, W_OK) == 0;
 	if (op == "-x")
 		return access(operand, X_OK) == 0;
-	if (stat(operand, &info) != 0)
+	if (!stat_operand(operand, info))
 		return false;
 	if (op == "-e" || op == "-a")
 		return true;
@@ -1073,8 +1085,8 @@ bool test_binary(const char* left, std::string_view op, const char* right,
 	if (op == "-nt" || op == "-ot" || op == "-ef") {
 		struct stat first {};
 		struct stat second {};
-		const bool have_first = stat(left, &first) == 0;
-		const bool have_second = stat(right, &second) == 0;
+		const bool have_first = stat_operand(left, first);
+		const bool have_second = stat_operand(right, second);
 		// `-ef` asks whether two pathnames name the SAME file, and a pathname that
 		// names nothing names nothing in common with anything.
 		if (op == "-ef")
@@ -4502,6 +4514,7 @@ public:
 		_outer = g_quiet_terminal.on;
 		if (!_outer) {
 			g_quiet_terminal = {fd, _before, true};
+			g_drop_own_handlers = give_up;
 			guard();
 		}
 		termios quiet = _before;
@@ -4520,14 +4533,7 @@ public:
 			(void)::tcsetattr(_fd, TCSADRAIN, &_before);
 		if (!_armed || _outer)
 			return;
-		g_quiet_terminal.on = false;
-		struct sigaction dfl {};
-		dfl.sa_handler = SIG_DFL;
-		sigemptyset(&dfl.sa_mask);
-		// A trap that ran meanwhile may have set its own.
-		for (const int signo : kEnding)
-			if (handler_of(signo) == restore_echo_and_die)
-				(void)::sigaction(signo, &dfl, nullptr);
+		give_up();
 	}
 	echo_off(const echo_off&) = delete;
 	echo_off& operator=(const echo_off&) = delete;
@@ -4544,6 +4550,19 @@ public:
 	}
 
 private:
+	// Also for a child, which a trap in this `read` forked: its death is not the
+	// end of the `read`, and the terminal is not its to set.
+	static void give_up() noexcept {
+		g_quiet_terminal.on = false;
+		g_drop_own_handlers = nullptr;
+		struct sigaction dfl {};
+		dfl.sa_handler = SIG_DFL;
+		sigemptyset(&dfl.sa_mask);
+		// A trap that ran meanwhile may have set its own.
+		for (const int signo : kEnding)
+			if (handler_of(signo) == restore_echo_and_die)
+				(void)::sigaction(signo, &dfl, nullptr);
+	}
 	static constexpr int kEnding[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
 	static void (*handler_of(int signo) noexcept)(int) {
 		struct sigaction now {};

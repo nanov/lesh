@@ -447,8 +447,29 @@ public:
 	[[nodiscard]] bool alive() const noexcept { return _master >= 0 && _child > 0; }
 	[[nodiscard]] pid_t child() const noexcept { return _child; }
 
-	void type(std::string_view bytes) const {
-		[[maybe_unused]] const ssize_t wrote = ::write(_master, bytes.data(), bytes.size());
+	// EVERY BYTE, AS A TERMINAL SENDS IT. A raw terminal's queue holds about a
+	// kilobyte; past that this master, which does not block, takes a part or
+	// answers EAGAIN, and a shell slow to read would get a line with a hole in it.
+	// What the shell paints is read meanwhile, or it could wait for us in turn.
+	void type(std::string_view bytes) {
+		const auto deadline = awake_clock::now() + std::chrono::seconds{30};
+		while (!bytes.empty()) {
+			const ssize_t wrote = ::write(_master, bytes.data(), bytes.size());
+			if (wrote > 0) {
+				bytes.remove_prefix(static_cast<std::size_t>(wrote));
+				continue;
+			}
+			if (wrote < 0 && errno == EINTR)
+				continue;
+			// The shell is gone; the test's next wait says so.
+			if (wrote == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+				return;
+			if (awake_clock::now() >= deadline || past_the_tests_deadline()) {
+				ADD_FAILURE() << "the terminal had no room for the last " << bytes.size() << " bytes typed";
+				return;
+			}
+			drain_for(std::chrono::milliseconds{5});
+		}
 	}
 
 	// A window-size change, which is what dragging the window edge is (#185).
@@ -3281,20 +3302,18 @@ TEST(UiPtyExecution, ALineDeeperThanTheEditorsLimitTypesAndRunsInBothModes) {
 	line += "echo deep-$((6 * 7));; ";
 	for (int i = 0; i < 199; ++i)
 		line += "esac;; ";
-	line += "esac";
+	line += "esac; : Z";
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		// IN PIECES, reading in between: a terminal's input queue holds about a
-		// kilobyte and drops the rest, and the shell repaints this whole line on
-		// every read, so three kilobytes at once arrive as one.
-		for (std::size_t at = 0; at < line.size(); at += 256) {
-			shell.type(std::string_view{line}.substr(at, 256));
-			shell.drain_for(std::chrono::milliseconds{150});
-		}
+		// The Z is the line's last byte: once it is painted, the highlighter has
+		// parsed all 200 levels. Enter before that could spare it the parse.
+		shell.type(line);
+		ASSERT_TRUE(shell.wait_for_uncoloured("Z", 1, std::chrono::seconds{30}))
+			<< mode_name(execution) << ": the line was not painted; saw: " << shell.seen();
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		shell.type("\r");
 		EXPECT_TRUE(shell.wait_for("deep-42"))
@@ -10802,14 +10821,20 @@ TEST(UiPty, APromptThatChangesUnderTheLineIsRepaintedWithItsMarks) {
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kMarkB)) << "saw: " << shell.seen();
+	// Taken before the keys: the tick may come with their echo, in one read.
+	const std::size_t typed = shell.seen().size();
 	shell.type("kept");
 	ASSERT_TRUE(shell.wait_for_uncoloured("kept")) << "saw: " << shell.seen();
-	const std::size_t typed = shell.seen().size();
 	ASSERT_TRUE(shell.wait_for(kMarkA, 2, std::chrono::seconds{3}))
 		<< "the tick did not repaint with marks; saw: " << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kMarkB, 2)) << "saw: " << shell.seen();
-	EXPECT_NE(in_order(shell.seen(), {kMarkA, ">", kMarkB, "kept"}, typed), std::string::npos)
-		<< "saw: " << shell.seen();
+	const auto repainted = [&] {
+		return in_order(shell.seen(), {kMarkA, ">", kMarkB, "kept"}, typed) != std::string::npos;
+	};
+	// The line follows its B, maybe a read later.
+	for (int i = 0; i < 100 && !repainted(); ++i)
+		shell.drain_for(std::chrono::milliseconds{20});
+	EXPECT_TRUE(repainted()) << "saw: " << shell.seen();
 }
 
 // ---------------------------------------------------------------------------

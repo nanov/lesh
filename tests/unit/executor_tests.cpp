@@ -1,6 +1,9 @@
 #include "runtime/executor.h"
 
+#include "runtime/builtins.h"
+#include "runtime/signals.h"
 #include "runtime/shell_state.h"
+#include "substrate/process_room.h"
 #include "substrate/stack_room.h"
 #include "syntax/parser.h"
 
@@ -10,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -18,7 +22,9 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
+#include <vector>
 
 #include <climits>
 #include <functional>
@@ -29,7 +35,13 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <util.h>
+#else
+#include <pty.h>
+#endif
 
 using namespace lesh::runtime;
 using namespace lesh::syntax;
@@ -580,6 +592,66 @@ TEST_F(ExecutorTest, TheSavedCopyIsOutOfReachOfALaterRedirection) {
 	std::remove(path.c_str());
 }
 
+#ifdef __APPLE__
+TEST_F(ExecutorTest, ADevFdNameIsItsDescriptorWhateverStatSays) {
+	// macOS answers EBADF to a stat of an OPEN `/dev/fd/N` while somebody else
+	// looks the same name up (#497). `2> >(cmd)` is such a name, so under
+	// noclobber a command lost its redirection, and did not run, at random; and
+	// a test of one said there was no such file.
+	// The threads make the race; the stat here counts that it is there.
+	int ends[2];
+	ASSERT_EQ(::pipe(ends), 0);
+	const std::string name = "/dev/fd/" + std::to_string(ends[1]);
+	std::atomic<bool> stop{false};
+	std::vector<std::thread> lookers;
+	for (int i = 0; i < 3; ++i)
+		lookers.emplace_back([&] {
+			struct stat st;
+			while (!stop.load(std::memory_order_relaxed))
+				(void)::stat(name.c_str(), &st);
+		});
+	const std::string line = "set -C; { :; } 2> " + name;
+	const std::string tests = "[[ -e " + name + " && -p " + name + " ]] && [ -p " + name +
+	                          " ] && [ " + name + " -ef " + name + " ]";
+	int raced = 0;
+	int refused = 0;
+	int missed = 0;
+	for (int i = 0; i < 20000 && (raced < 200 || i < 500); ++i) {
+		struct stat st;
+		raced += ::stat(name.c_str(), &st) != 0;
+		refused += run(line) != 0;
+		missed += run(tests) != 0;
+	}
+	stop = true;
+	for (std::thread& t : lookers)
+		t.join();
+	::close(ends[0]);
+	::close(ends[1]);
+	EXPECT_EQ(refused, 0) << "with " << raced << " stats refused beside them";
+	EXPECT_EQ(missed, 0) << "with " << raced << " stats refused beside them";
+	if (raced == 0)
+		GTEST_SKIP() << "this kernel's stat of /dev/fd/N does not race";
+}
+#endif
+
+TEST_F(ExecutorTest, NoclobberKeepsAFileAndSaysWhyItCannotOpenOtherThings) {
+	const std::string path = scratch.file("noclobber.txt");
+	ASSERT_EQ(run("echo kept > " + path + "; set -C"), 0);
+	EXPECT_NE(run("echo lost > " + path), 0);
+	std::string first;
+	std::getline(std::ifstream{path} >> std::ws, first);
+	EXPECT_EQ(first, "kept");
+	EXPECT_EQ(run(": > /dev/null"), 0);
+	EXPECT_NE(run(": > /"), 0);
+	// An empty file is one that exists, unless clobberempty.
+	EXPECT_EQ(run(": >| " + path), 0);
+	EXPECT_NE(run("echo lost > " + path), 0);
+	EXPECT_EQ(run("setopt clobberempty; echo taken > " + path), 0);
+	std::getline(std::ifstream{path} >> std::ws, first);
+	EXPECT_EQ(first, "taken");
+	std::remove(path.c_str());
+}
+
 TEST_F(ExecutorTest, APutBackFdKeepsItsCloseOnExecFlag) {
 	// dup2 clears FD_CLOEXEC on the fd it writes, so the restore made a
 	// descriptor the process keeps for itself inheritable: every command run
@@ -688,6 +760,220 @@ TEST_F(ExecutorTest, AForkThatFailsIsReportedAndFailsTheConstruct) {
 	const std::string spawn_said = diagnostic();
 	EXPECT_NE(spawn_said.find("fork"), std::string::npos) << spawn_said;
 	EXPECT_EQ(spawn_said.find("fork"), spawn_said.rfind("fork")) << "reported once: " << spawn_said;
+}
+
+// The shell in a child of the test at its process limit: the user has more than
+// two processes, so every start fails with EAGAIN until `later` raises the
+// limit again. Returns the status, or -1; `errors` gets what it said.
+namespace {
+template <typename Shell>
+int run_at_the_process_limit(const std::string& errors, int room_after_ms, Shell&& shell,
+                             int signo = 0) {
+	const pid_t child = ::fork();
+	if (child == 0) {
+		const int err = ::open(errors.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		rlimit was{};
+		if (err == -1 || ::dup2(err, STDERR_FILENO) == -1 || ::getrlimit(RLIMIT_NPROC, &was) != 0)
+			::_exit(100);
+		const rlimit full{2, was.rlim_max};
+		// macOS lowers the hard limit as well, to what it allows a user.
+		if (::setrlimit(RLIMIT_NPROC, &full) != 0 || ::getrlimit(RLIMIT_NPROC, &was) != 0)
+			::_exit(100);
+		was.rlim_cur = was.rlim_max;
+		std::thread later{[&] {
+			::usleep(static_cast<useconds_t>(room_after_ms) * 1000);
+			if (signo != 0)
+				(void)::kill(::getpid(), signo);
+			else
+				(void)::setrlimit(RLIMIT_NPROC, &was);
+		}};
+		const int status = shell();
+		std::fflush(nullptr);
+		later.detach();
+		::_exit(status);
+	}
+	int status = 0;
+	if (child == -1 || ::waitpid(child, &status, 0) != child || !WIFEXITED(status))
+		return -1;
+	return WEXITSTATUS(status);
+}
+
+std::string text_of(const std::string& path) {
+	std::ifstream in{path};
+	return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+}
+} // namespace
+
+TEST_F(ExecutorTest, ACommandStartsOnceThereIsRoomForAProcess) {
+	// #497: a full process table cost a command at once, and under load the room
+	// is back in a moment. One of each way a process is started.
+	if (::geteuid() == 0)
+		GTEST_SKIP() << "root ignores RLIMIT_NPROC; no fork would fail";
+	const std::string errors = scratch.file("fork_room.txt");
+	for (const char* const script : {
+	         "/usr/bin/true",                                     // posix_spawn
+	         "(exit 7); [ $? = 7 ]",                              // a subshell
+	         "[ \"$(/bin/echo out)\" = out ]",                    // a capture
+	         "{ :; } | { exit 3; } | (exit 5); [ $? = 5 ]",       // a pipeline
+	         "sleep 0 & wait $!",                                 // a job
+	         "coproc { read -r x; print -r -- got $x; }; print -p a; read -r -p y; "
+	         "[[ $y == 'got a' ]]",
+	         "zmodload zsh/zpty; zpty w 'print hello'; zpty -r w x '*hello*'; zpty -d w",
+	         "read -r x < <(/bin/echo in); [ \"$x\" = in ]",
+	     }) {
+		grammar_from_state = true;
+		EXPECT_EQ(run_at_the_process_limit(errors, 60, [&] { return run(script); }), 0) << script;
+		EXPECT_EQ(text_of(errors), "") << script;
+	}
+}
+
+TEST_F(ExecutorTest, TheWaitForAProcessEnds) {
+	if (::geteuid() == 0)
+		GTEST_SKIP() << "root ignores RLIMIT_NPROC; no fork would fail";
+	const std::string errors = scratch.file("fork_wait.txt");
+	const auto seconds = [](auto&& body) {
+		const auto from = std::chrono::steady_clock::now();
+		body();
+		return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+	};
+	// No room at all: today's message, after a few seconds.
+	const double whole = seconds([&] {
+		EXPECT_EQ(run_at_the_process_limit(errors, 60000, [&] { return run("/usr/bin/true"); }), 1);
+	});
+	EXPECT_GT(whole, 3.0);
+	const std::string said = text_of(errors);
+	EXPECT_NE(said.find("fork"), std::string::npos) << said;
+	EXPECT_EQ(said.find("fork"), said.rfind("fork")) << said;
+	// A Ctrl-C at a prompt ends it, and needs no message.
+	const double cut = seconds([&] {
+		EXPECT_EQ(run_at_the_process_limit(errors, 60, [&] {
+			state.set_interactive(true);
+			return run("(exit 0); exit 9");
+		}, SIGINT), 130);
+	});
+	EXPECT_LT(cut, whole - 1.0);
+	EXPECT_EQ(text_of(errors).find("fork"), std::string::npos) << text_of(errors);
+}
+
+TEST_F(ExecutorTest, AChildHasOnlyThePatienceItsParentLeft) {
+	// Were each child to wait anew, `f() { f | f; }` at the process limit would
+	// go on: every branch that gives up makes room for another.
+	const pid_t child = ::fork();
+	if (child == 0) {
+		const auto waits = [] {
+			lesh::process_room room;
+			int count = 0;
+			while (room.wait())
+				++count;
+			return count;
+		};
+		const int own = waits();
+		const pid_t next = fork_shell();
+		if (next == 0)
+			::_exit(waits());
+		int status = 0;
+		(void)::waitpid(next, &status, 0);
+		::_exit(own > 15 && WIFEXITED(status) && WEXITSTATUS(status) < 5 ? 0 : 1);
+	}
+	int status = 0;
+	ASSERT_EQ(::waitpid(child, &status, 0), child);
+	EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+}
+
+TEST_F(ExecutorTest, ACoprocessThatCannotStartEndsTheScript) {
+	// zsh: `fork failed` is an error, and the script ends with 1. Going on, the
+	// next `print -p` wrote to a coprocess that was gone, and SIGPIPE killed the
+	// shell.
+	if (::geteuid() == 0)
+		GTEST_SKIP() << "root ignores RLIMIT_NPROC; no fork would fail";
+	grammar_from_state = true;
+	const std::string errors = scratch.file("coproc.txt");
+	const auto at_zero = [&](const char* script) {
+		return run_at_the_process_limit(errors, 60000, [&] {
+			const rlimit none{0, 0};
+			(void)::setrlimit(RLIMIT_NPROC, &none);
+			return run(script);
+		});
+	};
+	EXPECT_EQ(at_zero("coproc cat; exit 9"), 1);
+	EXPECT_EQ(at_zero("eval 'coproc cat; exit 9'; exit 7"), 1);
+	EXPECT_EQ(at_zero("{ coproc cat } always { exit 8 }; exit 7"), 1);
+}
+
+namespace {
+int g_probe_terminal = -1;
+std::atomic<int> g_probed{-1};
+// The trap's command in the test below: what a child it forks would do on a
+// signal that ends it, a bit for each that is not at its default.
+builtin_result probe_child_handlers(shell_state&, const builtin_context&, char**) {
+	if (g_drop_own_handlers == nullptr || g_probed >= 0)
+		return {.status = 0};
+	int found = 0;
+	for (pid_t (*const start)() noexcept : {fork_shell, fork_for_keys}) {
+		const pid_t pid = start();
+		if (pid == 0) {
+			int bits = 0;
+			for (const int signo : {SIGHUP, SIGTERM, SIGQUIT, SIGINT}) {
+				struct sigaction now {};
+				(void)::sigaction(signo, nullptr, &now);
+				bits = bits * 2 + (now.sa_handler != SIG_DFL);
+			}
+			::_exit(bits);
+		}
+		int status = 0;
+		(void)::waitpid(pid, &status, 0);
+		found = found * 16 + (WIFEXITED(status) ? WEXITSTATUS(status) : 15);
+	}
+	g_probed = found;
+	(void)::write(g_probe_terminal, "x", 1);  // the `read` may end
+	return {.status = 0};
+}
+} // namespace
+
+TEST_F(ExecutorTest, AChildForkedFromATrapInReadLeavesTheTerminalAlone) {
+	// `read -d` changes the terminal and catches what would end the shell, to
+	// give it back. A child a trap forks there had those handlers until its own
+	// reset, and a signal in between set the terminal under the `read` (#497).
+	// The first one after the fork is looked at, so there is no window to hit.
+	const pid_t child = ::fork();
+	if (child == 0) {
+		int terminal = -1;
+		if (::setsid() == -1 || ::openpty(&g_probe_terminal, &terminal, nullptr, nullptr, nullptr) != 0)
+			::_exit(100);
+		// Nobody reads what it would echo, and `read` waits for that to be gone.
+		termios silent{};
+		(void)::tcgetattr(terminal, &silent);
+		silent.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+		(void)::tcsetattr(terminal, TCSANOW, &silent);
+		(void)::dup2(terminal, STDIN_FILENO);
+		for (const int signo : {SIGHUP, SIGTERM, SIGQUIT, SIGINT})
+			(void)::signal(signo, SIG_DFL);
+		const extension_builtin rows[] = {{.name = "probe", .fn = probe_child_handlers}};
+		shell_state shell;
+		if (!shell.set_extension_builtins(rows))
+			::_exit(102);
+		shell.mutable_opts().leshnici = true;
+		std::thread sender{[] {
+			// Until the trap has run inside the `read`, whenever that begins.
+			for (int i = 0; i < 2000 && g_probed < 0; ++i) {
+				struct sigaction now {};
+				if (::sigaction(SIGUSR1, nullptr, &now) == 0 && now.sa_handler != SIG_DFL)
+					(void)::kill(::getpid(), SIGUSR1);
+				::usleep(5000);
+			}
+			if (g_probed < 0)
+				::_exit(101);
+		}};
+		tree_walking_executor ex{pool, shell};
+		const auto parsed = parse(pool, "trap probe USR1; read -r -d x v", &shell);
+		(void)ex.run(parsed);
+		sender.join();
+		::_exit(g_probed);
+	}
+	int status = 0;
+	ASSERT_EQ(::waitpid(child, &status, 0), child);
+	ASSERT_TRUE(WIFEXITED(status)) << status;
+	EXPECT_EQ(WEXITSTATUS(status), 0) << "HUP TERM QUIT INT of each fork, as bits";
 }
 
 TEST_F(ExecutorTest, ARedirectionFailureOnASpecialBuiltinExitsANonInteractiveShell) {

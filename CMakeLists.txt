@@ -285,6 +285,8 @@ add_library(lesh_substrate STATIC
 	src/substrate/log.cpp
 	src/substrate/log.h
 	src/substrate/measure.h
+	src/substrate/process_room.cpp
+	src/substrate/process_room.h
 	src/substrate/shell_name.cpp
 	src/substrate/shell_name.h
 	src/substrate/stack_room.cpp

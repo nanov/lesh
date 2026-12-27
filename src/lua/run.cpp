@@ -5,6 +5,7 @@
 
 #include "runtime/cooperation.h"
 #include "runtime/shell_state.h"
+#include "substrate/process_room.h"
 
 #include <cerrno>
 #include <csignal>
@@ -285,7 +286,16 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	::posix_spawnattr_setflags(&attr, flags);
 
 	pid_t pid = -1;
-	const int rc = ::posix_spawn(&pid, program.c_str(), &actions, &attr, argv.data(), environment);
+	const auto start = [&] {
+		return ::posix_spawn(&pid, program.c_str(), &actions, &attr, argv.data(), environment);
+	};
+	int rc = start();
+	if (rc == EAGAIN) [[unlikely]] {
+		process_room room;
+		while (rc == EAGAIN && !lesh::runtime::hung_up() &&
+		       !shell.signals().pending(SIGINT) && room.wait())
+			rc = start();
+	}
 	::posix_spawn_file_actions_destroy(&actions);
 	::posix_spawnattr_destroy(&attr);
 	close_fd(out_pipe[1]);

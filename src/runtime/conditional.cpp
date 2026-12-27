@@ -421,7 +421,7 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 	struct stat info {};
 	if (op == cond_op::symlink)
 		return truth(lstat(path, &info) == 0 && S_ISLNK(info.st_mode));
-	if (stat(path, &info) != 0)
+	if (!stat_operand(path, info))
 		return 1;
 	switch (op) {
 		case cond_op::exists:         return 0;
@@ -458,8 +458,8 @@ int tree_walking_executor::condition_files(cond_op op, std::string_view left,
 	char b[PATH_MAX + 1];
 	struct stat first {};
 	struct stat second {};
-	const bool have_first = as_path(left, a) && stat(a, &first) == 0;
-	const bool have_second = as_path(right, b) && stat(b, &second) == 0;
+	const bool have_first = as_path(left, a) && stat_operand(a, first);
+	const bool have_second = as_path(right, b) && stat_operand(b, second);
 	const auto truth = [](bool v) { return v ? 0 : 1; };
 	if (op == cond_op::same_file)
 		return truth(have_first && have_second && first.st_dev == second.st_dev &&

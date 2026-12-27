@@ -15,6 +15,7 @@
 #include "leshtl/vector.h"
 #include <span>
 #include <string_view>
+#include <sys/stat.h>
 #include <utility>
 
 namespace lesh::runtime {
@@ -1317,8 +1318,8 @@ builtin_result builtin_pcre(shell_state& state, char** argv);
 [[nodiscard]] int run_zregexparse(shell_state& state, char** argv,
                                   bool (*run)(void*, std::string_view, int&), void* ctx);
 // zsh/zpty's `zpty`. `child` runs the command in the new process, and does not
-// come back.
-[[nodiscard]] int run_zpty(shell_state& state, char** argv,
+// come back; `fork` starts it.
+[[nodiscard]] int run_zpty(shell_state& state, char** argv, pid_t (*fork)(void*),
                            void (*child)(void*, std::string_view), void* ctx);
 builtin_result builtin_zselect(shell_state& state, char** argv);
 builtin_result builtin_zsystem(shell_state& state, char** argv);
@@ -1784,5 +1785,15 @@ void print_alias(const shell_state& state, std::string_view name, std::string_vi
 // registry does not hold: an extension builtin (`ls`, `cat`) writes, and a wrong
 // `writes` costs a flush where a wrong `silent` loses output.
 [[nodiscard]] builtin_output builtin_output_of(std::string_view name) noexcept;
+
+// The file a test's operand names: false when there is none. `/dev/fd/N` is
+// asked of the descriptor, as zsh asks it: macOS fails a stat of that
+// name, N open, while another process looks the same one up (#497).
+[[nodiscard]] bool stat_device_operand(const char* path, struct stat& into) noexcept;
+[[nodiscard]] inline bool stat_operand(const char* path, struct stat& into) noexcept {
+	if (path[0] == '/' && path[1] == 'd') [[unlikely]]
+		return stat_device_operand(path, into);
+	return ::stat(path, &into) == 0;
+}
 
 } // namespace lesh::runtime

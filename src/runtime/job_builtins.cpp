@@ -380,9 +380,9 @@ bool tree_walking_executor::hold_rest(const tree& t, node_index n, job& one) {
 		::close(std::exchange(end, high));
 	}
 	std::fflush(nullptr);
-	const pid_t pid = ::fork();
+	const pid_t pid = fork_child();
 	if (pid < 0) {
-		report("fork: %s", std::strerror(errno));
+		report_no_process(errno);
 		::close(ends[0]);
 		::close(ends[1]);
 		return false;

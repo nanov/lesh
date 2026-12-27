@@ -914,6 +914,16 @@ private:
 // fork alone; its default comes with the child's other resets.
 [[nodiscard]] pid_t fork_for_keys() noexcept;
 
+// fork() for every other child of the shell. Either way the child starts without
+// the handlers that are this process's alone: `read`'s, which give the terminal
+// back when the shell dies in it (#497).
+[[nodiscard]] pid_t fork_shell() noexcept;
+// Ends them in a child, with the signals held; null while there are none.
+extern void (*g_drop_own_handlers)() noexcept;
+
+// A Ctrl-C the keyboard relay holds for a job that has not started.
+[[nodiscard]] bool interrupt_key_held() noexcept;
+
 // SIGTSTP ignored again around a posix_spawn while a relay catches it: exec
 // turns a caught signal into the default, and a command that is no part of the
 // foreground job - one a callback starts while the shell waits - would then be

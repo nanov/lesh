@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/builtins.h"
+#include "substrate/process_room.h"
 #include "substrate/stack_room.h"
 #include "substrate/unwind_canary.h"
 #include "leshtl/heap.h"
@@ -1732,6 +1733,19 @@ private:
 		if (_state.traps_sigchld() && !hung_up()) [[unlikely]]
 			await_sigchld();
 	}
+	// EVERY FORK OF THE SHELL is one of these two: see process_room.h for what
+	// they do when there is no process to be had, and signals.h for the second.
+	[[nodiscard]] pid_t fork_child() noexcept {
+		const pid_t pid = fork_shell();
+		return pid != -1 ? pid : fork_once_there_is_room(fork_shell);
+	}
+	[[nodiscard]] pid_t fork_child_for_keys() noexcept {
+		const pid_t pid = fork_for_keys();
+		return pid != -1 ? pid : fork_once_there_is_room(fork_for_keys);
+	}
+	[[gnu::noinline]] pid_t fork_once_there_is_room(pid_t (*fork)() noexcept) noexcept;
+	[[nodiscard, gnu::noinline]] bool await_process(process_room& room, int& error) noexcept;
+	void report_no_process(int error);
 	// `wait`'s reap, which a trapped signal interrupts. See the definition.
 	pid_t reap_for_wait(pid_t pid, int* status, int& signo);
 	[[nodiscard]] int await_exit(pid_t pid);
