@@ -750,7 +750,8 @@ int report_exec_failure(const char* name, int failure) {
 			return failure == ENOENT ? 127 : 126;
 		if (failure == ENOENT && std::strchr(name, '/') == nullptr) {
 			write_zsh_prefix(stderr, {});
-			std::fprintf(stderr, "command not found: %s", name);
+			std::fputs("command not found: ", stderr);
+			write_visible(stderr, name);
 			write_alias_chain(stderr);
 			std::fputc('\n', stderr);
 		} else

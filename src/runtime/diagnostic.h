@@ -179,6 +179,12 @@ inline void write_zsh_prefix(std::FILE* out, std::string_view cmd) {
 		std::fputc(' ', out);
 }
 
+// A message as zsh writes it: what the terminal would act on stands as `^M`, `\n`
+// or `\M-i`, as in `${(V)x}`. expander.cpp.
+void write_visible(std::FILE* out, std::string_view text);
+__attribute__((format(printf, 2, 0)))
+void write_visible(std::FILE* out, const char* fmt, std::va_list args);
+
 // A diagnostic worded as zsh words it: `report`'s twin under zshdiagnostics (#329).
 // `cmd` is the builtin zsh names, or empty for none.
 __attribute__((format(printf, 2, 3)))
@@ -186,7 +192,7 @@ inline void report_zsh(std::string_view cmd, const char* fmt, ...) {
 	write_zsh_prefix(stderr, cmd);
 	std::va_list args;
 	va_start(args, fmt);
-	std::vfprintf(stderr, fmt, args);
+	write_visible(stderr, fmt, args);
 	va_end(args);
 	std::fputc('\n', stderr);
 }

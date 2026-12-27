@@ -72,7 +72,7 @@ void complain(const shell_state& state, std::string_view who, const char* fmt, .
 	va_start(args, fmt);
 	if (state.opts().on(zsh_opt::opt::zshdiagnostics)) {
 		write_zsh_prefix(stderr, who);
-		std::vfprintf(stderr, fmt, args);
+		write_visible(stderr, fmt, args);
 	} else {
 		write_diagnostic_prefix(stderr);
 		std::fprintf(stderr, "%.*s: ", static_cast<int>(who.size()), who.data());

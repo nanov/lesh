@@ -427,7 +427,7 @@ void stack_complain(const shell_state& state, std::string_view who, const char* 
 		write_diagnostic_prefix(stderr);
 		std::fprintf(stderr, "%.*s: ", static_cast<int>(who.size()), who.data());
 	}
-	std::vfprintf(stderr, fmt, args);
+	write_visible(stderr, fmt, args);
 	va_end(args);
 	std::fputc('\n', stderr);
 }
@@ -2370,7 +2370,10 @@ static builtin_result builtin_builtin(shell_state& state, char** argv) {
 		std::fputs("builtin: usage: builtin [shell-builtin [arg ...]]\n", stderr);
 		return {2};
 	}
-	report("builtin: no such builtin: %s", argv[1]);
+	if (state.opts().on(zsh_opt::opt::zshdiagnostics))
+		report_zsh({}, "no such builtin: %s", argv[1]);
+	else
+		report("builtin: no such builtin: %s", argv[1]);
 	return {1};
 }
 

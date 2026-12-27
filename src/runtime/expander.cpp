@@ -5367,7 +5367,7 @@ void expander::fail(const char* fmt, ...) noexcept {
 	va_start(args, fmt);
 	if (_options.on(zsh_opt::opt::zshdiagnostics)) {
 		write_zsh_prefix(stderr, {});
-		std::vfprintf(stderr, fmt, args);
+		write_visible(stderr, fmt, args);
 		std::fputc('\n', stderr);
 		_zsh_error = true;
 	} else {
@@ -5709,14 +5709,15 @@ bool remove_quotes(std::string_view w, bool rc, tl::arena_array<char>& out, char
 // `(V)`: control bytes as `^X`, DEL as `^?`, a newline and a tab as `\n` and
 // `\t`, and a byte of the upper half that is not UTF-8 as `\M-` and the byte
 // below it.
-void make_visible(std::string_view w, tl::arena_array<char>& out) {
+template <class Out>
+void make_visible(std::string_view w, Out& out) {
 	for (size_t i = 0; i < w.size();) {
 		const auto c = static_cast<unsigned char>(w[i]);
 		if (c >= 0x80) {
 			const size_t n = grapheme::character_length(w, i);
 			if (n > 1) {
-				copy_bytes(out.extend(n), w.data() + i, n);
-				i += n;
+				for (const size_t end = i + n; i < end; ++i)
+					out.push(w[i]);
 				continue;
 			}
 			out.push('\\');
@@ -7362,6 +7363,30 @@ void quote_as_bash(std::string_view w, tl::arena_array<char>& out) {
 }
 
 } // namespace
+
+void write_visible(std::FILE* out, std::string_view text) {
+	struct {
+		std::FILE* file;
+		void push(char c) { std::fputc(c, file); }
+	} to{out};
+	make_visible(text, to);
+}
+
+void write_visible(std::FILE* out, const char* fmt, std::va_list args) {
+	char small[512];
+	std::va_list again;
+	va_copy(again, args);
+	const int n = std::vsnprintf(small, sizeof small, fmt, args);
+	if (n >= static_cast<int>(sizeof small)) {
+		tl::string big;
+		big.resize(static_cast<size_t>(n) + 1);
+		(void)std::vsnprintf(big.data(), big.size(), fmt, again);
+		write_visible(out, big.view().substr(0, static_cast<size_t>(n)));
+	} else if (n > 0) {
+		write_visible(out, std::string_view{small, static_cast<size_t>(n)});
+	}
+	va_end(again);
+}
 
 // One value through bash's `@` operator, for the letters that read a value.
 std::string_view expander::transformed(char letter, std::string_view value) noexcept {
