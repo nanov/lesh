@@ -4713,6 +4713,12 @@ bool expander::parse_parameter_flags(std::string_view body, flag_spec& f, size_t
 			case 'L': case 'U': case 'C': f.case_mode = c; break;
 			case '%': f.percent = static_cast<uint8_t>(f.percent + 1); break;
 			case 'q':
+				// One more than `(qqqq)`, or beside `-`, `+` or `(b)`.
+				if (f.quote == 4 || f.quote_style == '-' || f.pattern_quote ||
+				    (f.quote != 0 && at < body.size() && (body[at] == '-' || body[at] == '+'))) {
+					--at;
+					return false;
+				}
 				if (at < body.size() && (body[at] == '-' || body[at] == '+')) {
 					f.quote_style = body[at++];
 					f.quote = 1;
