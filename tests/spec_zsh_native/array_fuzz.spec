@@ -83,3 +83,7 @@ a='x y'; for f in q-q qqqqq qq- q-+ bq; do eval 'print -r -- ${('$f')a}'; print 
 --- a split of no text is one word inside quotes
 p() { print -r -- $#; print -rl -- "$@"; }
 e=; a=(); p "${(s::)e}"; p "${(z)e}"; p "${(@s::)e}"; p "${(@z)e}"; p "${(@f)a}"; p "${(s::)a[@]}"; p "${(s:,:)a}"; p ${(s::)e}; p ${(f)a}
+
+--- a slice behind flags takes elements inside quotes too
+a=(abc de fg); print -r -- "${(U)a:1}"; print -r -- "${(j:-:)a:1}"; print -r -- "${(q)a:0:2}"; print -r -- "${(U)a[1,2]:1}"
+print -r -- "${(U)a[*]: -1}"; print -rl -- "${(@U)a:1}" "${(U)${a}:1}" "${(s:e:)a:1}"; s=abc; print -r -- "${(U)s:1}"

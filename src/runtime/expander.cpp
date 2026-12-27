@@ -6469,7 +6469,14 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 
 	// 5: double-quoted joining - by `(j)`'s string when there is one.
 	bool joined = false;
+	std::span<const std::string_view> apart;  // the elements, for a slice of them
 	if (ctx.double_quoted && !at_flag && !length && is_array) {
+		if (!nested && after.starts_with(':')) {
+			auto* const kept = reinterpret_cast<std::string_view*>(_blocks.take(
+				(words.size() + 1) * sizeof(std::string_view), alignof(std::string_view)));
+			std::copy(words.begin(), words.end(), kept);
+			apart = {kept, words.size()};
+		}
 		const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first());
 		words.truncate(0);
 		words.push(w);
@@ -6716,7 +6723,14 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 							words.push(w);
 							is_array = false;
 						}
-					} else if (is_array) {
+					} else if (is_array || (joined && !nested)) {
+						// Elements, inside quotes too: `"${(U)a:1}"` leaves out the
+						// first, and joins after.
+						if (joined) {
+							words.truncate(0);
+							for (const std::string_view w : apart)
+								words.push(w);
+						}
 						uint32_t first = 0;
 						uint32_t last = 0;
 						if (!slice_elements(static_cast<uint32_t>(words.size()), bounds, first, last)) {
@@ -6727,6 +6741,11 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 						for (uint32_t i = first; i < last; ++i)
 							words[kept++] = words[i];
 						words.truncate(kept);
+						if (joined) {
+							const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first());
+							words.truncate(0);
+							words.push(w);
+						}
 					} else {
 						std::string_view sliced;
 						if (!slice_characters(words.size() == 0 ? std::string_view{} : words[0], bounds,
@@ -6893,6 +6912,8 @@ operated:
 				continue;
 			words.push(split[i]);
 		}
+		if (f.has_split && ctx.double_quoted && words.size() == 0)
+			words.push(std::string_view{});  // quoted, no text is one word, `(@)` or not
 		is_array = true;
 		split_done = true;
 	}
@@ -6912,8 +6933,6 @@ operated:
 			if (v < 0x80) {
 				utf8[n++] = static_cast<char>(v);
 			} else if (v < 0x800) {
-		if (f.has_split && ctx.double_quoted && words.size() == 0)
-			words.push(std::string_view{});  // quoted, no text is one word, `(@)` or not
 				utf8[n++] = static_cast<char>(0xc0 | (v >> 6));
 				utf8[n++] = static_cast<char>(0x80 | (v & 0x3f));
 			} else if (v < 0x10000) {
@@ -7052,6 +7071,8 @@ operated:
 		words.truncate(0);
 		for (const std::string_view w : lexed)
 			words.push(w);
+		if (ctx.double_quoted && words.size() == 0)
+			words.push(std::string_view{});
 		is_array = true;
 		split_done = true;
 	}
@@ -7071,8 +7092,6 @@ operated:
 		words.truncate(kept);
 	}
 	// 19: ordering. The locale's order (#486), which is byte order without one
-		if (ctx.double_quoted && words.size() == 0)
-			words.push(std::string_view{});
 	// and under C, and words that compare
 	// equal keep their order, as zsh's do: std::sort over (word, index)
 	// pairs, the index breaking ties, so the order is total and nothing
