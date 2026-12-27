@@ -724,7 +724,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move, const cha
 		// text says.
 		// chdir(2) itself, not std::filesystem::current_path, which is the
 		// same call behind an error_code and a libc++ import (#357).
-		if (state.note_cwd_change())
+		if (state.note_cwd_change(curpath.view()))
 			return {0};
 		if (::chdir(dash && !given.empty() ? given.c_str() : curpath.c_str()) != 0) {
 			if (const int error = errno; !move_as_given())
@@ -746,7 +746,7 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move, const cha
 		// The CANONICAL path is what gets chdir'd, not the operand: under -L the two
 		// name different directories whenever a symlink and a `..` meet, and PWD has
 		// to describe the one the shell actually moved to.
-		if (state.note_cwd_change())
+		if (state.note_cwd_change(next_pwd.view()))
 			return {0};
 		if (!walks || ::chdir(next_pwd.c_str()) != 0) {
 			const int error = walks ? errno : why;

@@ -71,7 +71,8 @@ TEST_F(LeshniciFunctions, ExtractWritesOverNothing) {
 }
 
 TEST_F(LeshniciFunctions, ExtractRemovesOnlyWhatItUnpackedAndUnpacksElsewhere) {
-	EXPECT_EQ(run("extract -r -t new/deep proj.tar.gz bad.tar.gz 2>/dev/null; echo $?\n"),
+	// The status is tar's: 1 from bsdtar, 2 from GNU's.
+	EXPECT_EQ(run("extract -r -t new/deep proj.tar.gz bad.tar.gz 2>/dev/null; echo $(( $? != 0 ))\n"),
 	          "proj.tar.gz -> new/deep/proj/\n1\n");
 	EXPECT_TRUE(has("new/deep/proj/a") && has("bad.tar.gz"));
 	EXPECT_FALSE(has("proj.tar.gz") || has("new/deep/bad"));

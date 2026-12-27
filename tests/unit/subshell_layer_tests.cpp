@@ -683,7 +683,8 @@ protected:
 	outcome run_in(const std::string& script, const char* lane, const std::string& options) const {
 		const std::string path = scratch.file("script.sh");
 		std::ofstream{path} << script;
-		const std::string command = "cd '" + scratch.dir() + "' && " + lane + "'" LESH_BINARY
+		// `exec`: a dash that waits for it says `Terminated` in the output itself.
+		const std::string command = "cd '" + scratch.dir() + "' && exec env " + lane + "'" LESH_BINARY
 		                            "' " + options + " script.sh 2>&1 </dev/null";
 		outcome result;
 		lesh::testing::session_output ran = lesh::testing::run_in_session(command);
@@ -1017,7 +1018,8 @@ TEST_F(SubshellLayerEquivalence, AFileTestOfStandardOutputAsksAboutTheCapture) {
 }
 
 // #440: a redirection naming fd 1 by another path writes the capture in
-// every lane, however the expanded target spells it; in `( )` fd 1 is real.
+// every lane, however the expanded target spells it; in `( )` fd 1 is real, and
+// `>>` because Linux opens its file anew: `>` would empty it, in every shell.
 TEST_F(SubshellLayerEquivalence, ARedirectionToStandardOutputByAnotherNameIsCaptured) {
 	EXPECT_EQ(run("T=$PWD; f=/dev/stdout; g() { echo 7 >\"$f\"; }; {\n"
 	              "x=$(cd /; y=1; echo 1 >dev/stdout); echo \"[$x]\"\n"
@@ -1028,7 +1030,7 @@ TEST_F(SubshellLayerEquivalence, ARedirectionToStandardOutputByAnotherNameIsCapt
 	              "x=$(y=1; echo 6 3>\"$f\" >&3); echo \"[$x]\"\n"
 	              "x=$(g); echo \"[$x]\"\n"
 	              "x=$(echo a >/dev/null; echo 8); echo \"[$x]\"\n"
-	              "(y=1; echo 9 >\"$f\")\n"
+	              "(y=1; echo 9 >>\"$f\")\n"
 	              "} >\"$T/o\"; cat \"$T/o\"\n")
 	              .out,
 	          "[1]\n[2]\n[3\n3b]\n[4\n4b]\n[5]\n[6]\n[7]\n[8]\n9\n");
@@ -1419,7 +1421,14 @@ TEST_F(SubshellLayerEquivalence, UnderATrapTheCommandsSignalIsTheSubshells) {
 	// yash's sigint1-p.tst "cmdsub, other, command -> keep": the command signals
 	// its parent, which was a subshell whose traps were reset - so the subshell
 	// died and the shell's trap never ran. Since #434 the layer spawns it under
-	// a spawn_signal_window and answers the same, in all three lanes.
+	// a spawn_signal_window and answers the same, in all three lanes. Of two sent
+	// at once Darwin gives the first; Linux gives the lowest when both are pending,
+	// to a forked subshell as well, so there the first is taken before the second.
+#if defined(__APPLE__)
+	const std::string first_taken;
+#else
+	const std::string first_taken = "eval \"$TAKEN\"; ";
+#endif
 	EXPECT_EQ(run("exec 2>/dev/null\n"
 	              "trap 'echo trapped; trap - INT' INT\n"
 	              "x=$(/bin/sh -c 'kill -s INT $PPID; eval \"$TAKEN\"'; echo not printed); s=$?; echo \"[$x] $s\"\n"
@@ -1431,7 +1440,7 @@ TEST_F(SubshellLayerEquivalence, UnderATrapTheCommandsSignalIsTheSubshells) {
 	              "trap 'echo trapped-hup' HUP\n"
 	              "x=$(:; /bin/sh -c 'kill -s HUP $PPID; eval \"$TAKEN\"'; echo not printed); s=$?; echo \"[$x] $s\"\n"
 	              "trap 'echo trapped-usr1' USR1\n"
-	              "x=$(:; /bin/sh -c 'kill -s USR1 $PPID; kill -s HUP $PPID; eval \"$TAKEN\"'; echo not printed);"
+	              "x=$(:; /bin/sh -c 'kill -s USR1 $PPID; " + first_taken + "kill -s HUP $PPID; eval \"$TAKEN\"'; echo not printed);"
 	              " s=$?; echo \"[$x] $s\"\n"
 	              "echo end\n")
 	              .out,
@@ -1492,7 +1501,8 @@ TEST_F(SubshellLayerEquivalence, AnOutsidersSignalStillRunsTheTrap) {
 	              "x=$(:; echo >up; cat done >/dev/null; echo printed); s=$?; echo \"[$x] $s\"\n"
 	              "wait\n")
 	              .out,
-	          "trapped-term\ntrapped-usr1\n[printed] 0\n");
+	          SIGTERM < SIGUSR1 ? "trapped-term\ntrapped-usr1\n[printed] 0\n"
+	                            : "trapped-usr1\ntrapped-term\n[printed] 0\n");
 }
 
 TEST_F(SubshellLayerEquivalence, AnOutsiderGoneBeforeTheCommandEndsStillRunsTheTrap) {

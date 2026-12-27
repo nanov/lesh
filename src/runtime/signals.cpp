@@ -60,9 +60,12 @@ namespace {
 volatile sig_atomic_t g_key_interrupt = 0;
 volatile sig_atomic_t g_relay_holds = 0;
 // #483: a Ctrl-Z typed ahead of the job was read, or may be on the terminal;
-// and the terminal is being asked, so a SIGTSTP is its answer.
+// and the terminal is being asked, so a SIGTSTP is its answer. Only Darwin's
+// answers (look_for_stop_key).
 bool g_stop_noted = false;
+#if defined(__APPLE__)
 bool g_stop_sought = false;
+#endif
 volatile sig_atomic_t g_stop_asking = 0;
 // The same for a Ctrl-\\. And whether a line typed at the prompt is running, so
 // that a key no job has yet is the next one's; whether SIGTSTP is caught for
@@ -77,9 +80,11 @@ bool g_quit_is_ours = false;
 // a child that stops before it has reset them must not keep (stop_before_start).
 uint64_t g_shells_ignores = 0;
 volatile sig_atomic_t g_relay_to = 0;
+#if defined(__APPLE__)
 // The terminal, and the second (CLOCK_MONOTONIC) the job began.
 volatile sig_atomic_t g_relay_tty = -1;
 volatile sig_atomic_t g_relay_since = 0;
+#endif
 // In a subshell, the shell that forked it: a key that shell passes on is one
 // here too. 0 in the shell itself.
 volatile sig_atomic_t g_relay_above = 0;
@@ -87,8 +92,10 @@ volatile sig_atomic_t g_relay_above = 0;
 // handlers: in any other they are a fork's leftovers.
 volatile sig_atomic_t g_relay_stops = 0;
 volatile sig_atomic_t g_handlers_of = 0;
+#if defined(__APPLE__)
 // fork_for_keys is letting go of what it held: Darwin says of none who sent it.
 volatile sig_atomic_t g_letting_go = 0;
+#endif
 volatile sig_atomic_t g_hung_up = 0;
 volatile sig_atomic_t g_catches_hangup = 0;
 
@@ -1441,9 +1448,15 @@ bool relay_interrupt(const siginfo_t* info) noexcept {
 void note_interrupt_key() noexcept { g_key_interrupt = 1; }
 
 void note_stop_key() noexcept { g_stop_noted = true; }
-void look_for_stop_key() noexcept { g_stop_sought = true; }
+void look_for_stop_key() noexcept {
+#if defined(__APPLE__)
+	g_stop_sought = true;
+#endif
+}
 bool forget_stop_key() noexcept {
+#if defined(__APPLE__)
 	g_stop_sought = false;
+#endif
 	return std::exchange(g_stop_noted, false);
 }
 
@@ -1525,8 +1538,10 @@ void keyboard_relay::begin(const signal_state& signals, int tty) noexcept {
 	struct timespec now {};
 	(void)::clock_gettime(CLOCK_MONOTONIC, &now);
 	g_relay_since = static_cast<sig_atomic_t>(now.tv_sec);
-#endif
 	g_relay_tty = tty;
+#else
+	(void)tty;  // the kernel says there which signals are a key's
+#endif
 	g_relay_holds = 1;
 	struct sigaction now_int {};
 	if (g_relay_above != 0 && ::sigaction(SIGINT, nullptr, &now_int) == 0 &&

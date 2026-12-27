@@ -5925,12 +5925,34 @@ size_t lex_construct_end(std::string_view text, size_t at) noexcept {
 // `;` (a blank under `Z:n:`), a comment is text unless `Z:c:` keeps it as one
 // word or `Z:C:` drops it, `((...))` in command position is one word, and a
 // construct that does not close takes the rest of the text with it.
+// `spelled(written, digit, shown)` is the word for an operator that zsh spells
+// another way: its first `digit` bytes and `shown`, or what was written.
 void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
-               bool newline_blank, auto&& push) {
-	constexpr std::string_view operators[] = {
-		"&>>", "&>|", "&>!", ">>|", ">>!", "<<<", "<<-", ";;", ";&", ";|", "&&", "||", "|&",
-		"&!", "&|", ">>", "<<", "<&", ">&", ">|", ">!", "<>", "&>", ";", "&", "|", "<", ">",
-		"(", ")"};
+               bool newline_blank, auto&& spelled, auto&& push) {
+	// Each operator, and zsh's one spelling where it has several.
+	struct spelling {
+		std::string_view written, shown = written;
+	};
+	constexpr spelling operators[] = {
+		{"&>>|", ">>&|"}, {"&>>!", ">>&|"}, {">>&|"}, {">>&!", ">>&|"}, {"&>>", ">>&"}, {">>&"},
+		{"&>|"}, {"&>!", "&>|"}, {">&|", "&>|"}, {">&!", "&>|"}, {">>|"}, {">>!", ">>|"},
+		{"<<<"}, {"<<-"}, {";;"}, {";&"}, {";|"}, {"&&"}, {"||"}, {"|&"}, {"&!", "&|"}, {"&|"},
+		{">>"}, {"<<"}, {"<&"}, {">&"}, {">|"}, {">!", ">|"}, {"<>"}, {"&>"}, {";"}, {"&"},
+		{"|"}, {"<"}, {">"}, {"("}, {")"}};
+	// Past a numeric pattern, `<1-5>`, at `i`; 0 where none is.
+	const auto past_range = [&](size_t i) -> size_t {
+		const auto digits = [&] {
+			while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+				++i;
+		};
+		if (i >= text.size() || text[i++] != '<')
+			return 0;
+		digits();
+		if (i >= text.size() || text[i++] != '-')
+			return 0;
+		digits();
+		return i < text.size() && text[i] == '>' ? i + 1 : 0;
+	};
 	const auto is_blank = [&](char c) { return c == ' ' || c == '\t' || (newline_blank && c == '\n'); };
 	const auto ends_word = [](char c) {
 		return c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|' ||
@@ -6009,23 +6031,32 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 				continue;
 			}
 		}
-		std::string_view op;
-		for (const std::string_view o : operators) {
-			if (text.substr(at).starts_with(o)) {
-				op = o;
-				break;
-			}
-		}
-		if (!op.empty()) {
-			push(op);
-			last = op;
-			command_start = op != ")" && op != "<" && op != ">" && op != ">>" && op != "<<" &&
-			                op != "<<<" && op != "<&" && op != ">&" && op != ">|" && op != "<>";
-			at += op.size();
+		// The descriptor stays with its operator, one digit as in zsh: apart, a
+		// `kill $$ 2>f` put together again would name process 2 (#496).
+		const std::string_view after = text.substr(at + 1);
+		const size_t digit = c >= '0' && c <= '9' && (after.starts_with('<') || after.starts_with('>') ||
+		                                              after.starts_with("&>")) ? 1 : 0;
+		const std::string_view from = text.substr(at + digit);
+		const bool process_sub = from.starts_with("<(") || from.starts_with(">(");
+		spelling op;
+		if (!process_sub && past_range(at + digit) == 0)
+			for (const spelling& o : operators)
+				if (from.starts_with(o.written)) {
+					op = o;
+					break;
+				}
+		if (!op.written.empty()) {
+			push(op.shown == op.written ? text.substr(at, digit + op.written.size())
+			                            : spelled(text.substr(at, digit + op.written.size()), digit, op.shown));
+			last = op.shown;
+			command_start = op.written != ")" && op.written.find_first_of("<>") == std::string_view::npos;
+			at += digit + op.written.size();
 			continue;
 		}
 		// A word.
 		const size_t start = at;
+		if (process_sub)
+			at = lex_construct_end(text, at + digit + 1);
 		bool array_open = false;
 		while (at < text.size()) {
 			const char k = text[at];
@@ -6046,6 +6077,10 @@ void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
 				}
 				// Anything else: a glob group, inside the word.
 				at = lex_construct_end(text, at);
+				continue;
+			}
+			if (const size_t past = k == '<' ? past_range(at) : 0; past != 0) {
+				at = past;
 				continue;
 			}
 			if (ends_word(k))
@@ -6894,6 +6929,13 @@ operated:
 		word_list lexed{_pool, 16};
 		for (const std::string_view w : words)
 			lex_words(w, f.lex_keep_comments, f.lex_strip_comments, f.lex_newline_blank,
+			          [&](std::string_view written, size_t digit, std::string_view shown) {
+						  if (digit == 0)
+							  return shown;
+						  char both[8] = {written[0]};
+						  copy_bytes(both + 1, shown.data(), shown.size());
+						  return pin({both, shown.size() + 1});
+					  },
 			          [&](std::string_view piece) { lexed.push(piece); });
 		words.truncate(0);
 		for (const std::string_view w : lexed)
@@ -10528,7 +10570,9 @@ std::string_view expander::value_with_braces(std::string_view word, expand_conte
 }
 
 void each_line_word(std::string_view text, tl::function_ref<void(std::string_view)> fn) {
-	lex_words(text, false, false, false, [&](std::string_view word) { fn(word); });
+	// Pieces of `text` itself, for the callers that take their place in it.
+	const auto written = [](std::string_view one, size_t, std::string_view) { return one; };
+	lex_words(text, false, false, false, written, [&](std::string_view word) { fn(word); });
 }
 
 } // namespace lesh::runtime

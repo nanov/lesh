@@ -879,7 +879,9 @@ struct fileinfo {
 	std::size_t wide_at = 0;
 };
 
+#if defined(__APPLE__)  // the one platform that widens names
 inline constexpr std::size_t kUndecodable = static_cast<std::size_t>(-1);
+#endif
 
 // The long format's columns, named and ordered. #183 selects a subset of these
 // and reorders them; today the options choose which are present and the order is

@@ -54,8 +54,12 @@ protected:
 		return ex.run(parsed);
 	}
 
-	// Some rows are found only once their zsh module is loaded (#347).
-	void load_modules() { ASSERT_EQ(run("zmodload zsh/datetime zsh/stat zsh/system zsh/zselect zsh/zpty zsh/pcre"), 0); }
+	// Some rows are found only once their zsh module is loaded (#347). False where
+	// the system has no libpcre, without which zsh/pcre's are not.
+	[[nodiscard]] bool load_modules() {
+		EXPECT_EQ(run("zmodload zsh/datetime zsh/stat zsh/system zsh/zselect zsh/zpty"), 0);
+		return has_pcre() && run("zmodload zsh/pcre") == 0;
+	}
 
 	std::string capture(std::string_view src) {
 		const std::string path = scratch.file("registry_capture.txt");
@@ -100,7 +104,8 @@ TEST_F(BuiltinRegistryTest, EveryClassifiedNameIsImplementedSomewhere) {
 // writes, a handler exactly when builtins.cpp implements it, and an executor
 // builtin exactly when the executor does.
 TEST_F(BuiltinRegistryTest, OneLookupAnswersWhatTheSeparateQuestionsDid) {
-	load_modules();
+	if (!load_modules())
+		GTEST_SKIP() << "no libpcre on this system";
 	for (const auto& descriptor : kBuiltinRegistry) {
 		const builtin_lookup found = find_builtin(state, descriptor.name);
 		EXPECT_EQ(found.kind, classify_builtin(state, descriptor.name)) << descriptor.name;
@@ -122,7 +127,8 @@ TEST_F(BuiltinRegistryTest, OneLookupAnswersWhatTheSeparateQuestionsDid) {
 }
 
 TEST_F(BuiltinRegistryTest, NameIndexResolvesExactlyTheRegistryNames) {
-	load_modules();
+	if (!load_modules())
+		GTEST_SKIP() << "no libpcre on this system";
 	// The lookup is a perfect hash (#321), so a name that lands on a builtin's slot
 	// is told apart only by the final compare. Every registry name must resolve to
 	// its own row's kind, and every near miss - prefix, superset, one byte off, a
@@ -287,7 +293,8 @@ TEST_F(BuiltinRegistryTest, SpecialBuiltinsAreExactlyThePosixList) {
 // an unknown name is reported without stopping the rest.
 
 TEST_F(BuiltinRegistryTest, HelpWithNoOperandListsEveryCoreBuiltinSorted) {
-	load_modules();
+	if (!load_modules())
+		GTEST_SKIP() << "no libpcre on this system";
 	std::vector<std::string> expected;
 	for (const auto& d : kBuiltinRegistry)
 		expected.emplace_back(d.name);
@@ -342,7 +349,8 @@ TEST_F(BuiltinRegistryTest, LeshperWithoutAnEditorIsNotEditingAndRegular) {
 }
 
 TEST_F(BuiltinRegistryTest, HelpAnswersForEveryRegisteredName) {
-	load_modules();
+	if (!load_modules())
+		GTEST_SKIP() << "no libpcre on this system";
 	// The static_assert holds each name to exactly one source of help; this is
 	// the running half - every name `help` lists, `help` describes.
 	for (const auto& d : kBuiltinRegistry) {

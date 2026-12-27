@@ -918,10 +918,20 @@ TEST(SignalWindow, TheCommandsOwnGroupSignalIsTheBodysAndTheShells) {
 	}
 }
 
+// Darwin has one slot for who sent a signal, and a child's exit, stop or
+// continue writes over it (#445). Linux queues it with the signal.
+#if defined(__APPLE__)
+constexpr bool kExitWritesTheSenderOver = true;
+#else
+constexpr bool kExitWritesTheSenderOver = false;
+#endif
+
 TEST(SignalWindow, ASignalTheCommandsExitWroteOverIsBoths) {
 	// #445 C, #463: sent, and before the shell takes it the command exits
 	// normally, writing the sender over. The shell's is not lost, and the body
 	// ends, as it must if the command sent it.
+	if (!kExitWritesTheSenderOver)
+		GTEST_SKIP() << "Linux keeps the sender: a signal of one's own is an outsider's";
 	const signal_state table;
 	const counted term{SIGTERM};
 	spawn_signal_window window{bit(SIGTERM)};
@@ -969,6 +979,8 @@ TEST(SignalWindow, AnInterruptWrittenOverIsTheShellsWhenTheCommandHeardOne) {
 TEST(SignalWindow, ASignalAJobsExitWroteOverIsBoths) {
 	// #445 D: the same with a background job's exit, which is no child of the
 	// window's and, once reaped, no process at all.
+	if (!kExitWritesTheSenderOver)
+		GTEST_SKIP() << "Linux keeps the sender: a signal of one's own is an outsider's";
 	const signal_state table;
 	const counted term{SIGTERM};
 	spawn_signal_window window{bit(SIGTERM)};
@@ -998,6 +1010,8 @@ TEST(SignalWindow, ASigchldIsTheShellsWhoeverSentIt) {
 TEST(SignalWindow, ACommandStoppedAndContinuedIsNoSender) {
 	// The group stopped and continued around an outsider's signal: what the
 	// slot holds is the command's stop, which says nothing of who sent.
+	if (!kExitWritesTheSenderOver)
+		GTEST_SKIP() << "Linux keeps the sender: a signal of one's own is an outsider's";
 	const signal_state table;
 	const counted usr1{SIGUSR1};
 	spawn_signal_window window{bit(SIGUSR1)};

@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstring>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -216,8 +217,16 @@ constexpr std::string_view kSayUp = "echo up-$((1 + 1)) >&2; ";
 // The same for a command a test STOPS, whose `sh` stays: macOS now and then loses
 // a SIGTSTP that lands while the process is in exec - measured, 4 in 60 under
 // lesh and 2 in 40 under bash - and the time right after the mark is that time.
+//
+// Not on Linux, where that signal stops the process. There it is the `sh` that a
+// stop may miss: dash starts a command with vfork, and a child stopped before its
+// exec leaves dash waiting where it cannot stop - 2 in 300. A `( )` is a fork.
 [[nodiscard]] std::string announced_to_stop(std::string_view command) {
+#if defined(__APPLE__)
 	return "/bin/sh -c '" + std::string{kSayUp} + std::string{command} + "; :'";
+#else
+	return "/bin/sh -c '(" + std::string{kSayUp} + "exec " + std::string{command} + "); :'";
+#endif
 }
 
 // The prompt the rc file sets, distinctive enough that nothing else in this file
@@ -3698,7 +3707,7 @@ TEST_P(UiPtyJobs, AStoppedMiddleStageReturnsThePrompt) {
 	ASSERT_TRUE(shell->wait_until_up() && shell->wait_until_one_stopped()) << seen();
 	shell->type("\x1a");
 	ASSERT_TRUE(shell->wait_for("suspended") && run("echo st-$?")) << seen();
-	EXPECT_TRUE(shell->wait_for("st-146")) << seen();
+	EXPECT_TRUE(shell->wait_for("st-" + std::to_string(128 + SIGTSTP))) << seen();
 	ASSERT_TRUE(run("jobs -l | grep -c suspended | sed s/^/stages/")) << seen();
 	EXPECT_TRUE(shell->wait_for("stages3")) << seen();
 	shell->type("fg\r");
@@ -3838,11 +3847,14 @@ TEST_P(UiPtyJobs, TheBashAndShPresetsSayItTheirWay) {
 	ASSERT_TRUE(shell->wait_for("There are stopped jobs.")) << seen();
 	ASSERT_TRUE(run("emulate sh; PS1='lesh-test>'")) << seen();
 	ASSERT_TRUE(run("jobs")) << seen();
-	EXPECT_TRUE(shell->wait_for("[1] + Suspended: 18              /bin/sh -c")) << seen();
+	// The system's own words, as in dash: `Suspended: 18`, or Linux's `Stopped`.
+	std::string stopped = ::strsignal(SIGTSTP);
+	stopped.resize(27, ' ');
+	EXPECT_TRUE(shell->wait_for("[1] + " + stopped + "/bin/sh -c")) << seen();
 	shell->type("exit\r");
 	ASSERT_TRUE(shell->wait_for("You have stopped jobs.")) << seen();
 	shell->type("kill -9 %1\r");
-	EXPECT_TRUE(shell->wait_for("[1] + Killed: 9 ")) << seen();
+	EXPECT_TRUE(shell->wait_for("[1] + " + std::string{::strsignal(SIGKILL)} + " ")) << seen();
 }
 
 // `cat` and `tail -f` are builtins, and jobs all the same. No PATH, so that no
@@ -4047,6 +4059,9 @@ protected:
 			feeder feed{home.path() + "/p"};
 			feed.write(parts[0]);
 			ASSERT_TRUE(stopped(name) && prompt()) << seen();
+#if !defined(__APPLE__)
+			if (name != "grep")  // the system's there, a process of its own
+#endif
 			EXPECT_TRUE(shell->a_builtin_is_stopped());
 			shell->type("fg\r");
 			ASSERT_TRUE(shell->wait_for("continued  " + name)) << seen();
@@ -4091,7 +4106,7 @@ TEST_P(UiPtyStoppedReader, IsAJobLikeTheExternal) {
 	shell->type("cat small p\r");
 	ASSERT_TRUE(shell->wait_for("two\r\n")) << seen();
 	ASSERT_TRUE(stopped("cat small p") && run("echo st-$?")) << seen();
-	EXPECT_EQ(shell->count_of("st-146"), 1u) << seen();
+	EXPECT_EQ(shell->count_of("st-" + std::to_string(128 + SIGTSTP)), 1u) << seen();
 	ASSERT_TRUE(run("kill %1; wait %1; echo st-$?; jobs")) << seen();
 	EXPECT_EQ(shell->count_of("st-143"), 1u) << seen();
 	EXPECT_EQ(shell->count_of("two\r\n"), 1u) << seen();
@@ -4281,6 +4296,16 @@ TEST_P(UiPtyJobs, MonitorIsOnAtAPromptAndTurnsOffWhereItMay) {
 
 class UiPtyTypedAhead : public UiPtyJobs {
 protected:
+	// Whether a Ctrl-Z behind an Enter reaches the command when the shell left it
+	// unread. Darwin reads raw input again, signals and all, once the terminal is
+	// cooked; on Linux it stays a byte of input, as under zsh.
+	[[nodiscard]] static bool an_unread_stop_is_one() {
+#if defined(__APPLE__)
+		return true;
+#else
+		return g_typeahead == nullptr && lesh::ui::input_push_back_permitted();
+#endif
+	}
 	// Every case with both ways to read. `body` starts at a fresh prompt.
 	template <typename Body>
 	void both_ways(Body body) {
@@ -4306,6 +4331,9 @@ TEST_P(UiPtyTypedAhead, ControlZStopsTheCommandItsEnterStarted) {
 		// It can be ended before it has gone on, and it can go on.
 		ASSERT_TRUE(run("kill %1; wait %1; echo st-$?")) << seen();
 		EXPECT_TRUE(shell->wait_for("st-143")) << seen();
+		// The first line's was read, with what the terminal had to answer.
+		if (!an_unread_stop_is_one())
+			return;
 		ASSERT_TRUE(shell->type_while_held({"/bin/sh -c 'echo up-$((1 + 1))' | cat\r", "\x1a"}));
 		ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sh -c") && prompt()) << seen();
 		EXPECT_EQ(shell->count_of("up-2"), 0u) << seen();
@@ -4389,12 +4417,14 @@ TEST_P(UiPtyTypedAhead, ACommandFindsTheKeysAsTheUserHadThem) {
 	ASSERT_TRUE(shell->wait_until_editing());
 	shell->type("\x14");
 	EXPECT_TRUE(kept(2) && prompt()) << seen();
-	ASSERT_TRUE(shell->type_while_held({"(f)\r", "\x1a"}));
-	ASSERT_TRUE(shell->wait_for("suspended") && prompt()) << seen();
-	ASSERT_TRUE(run("f")) << seen();
-	EXPECT_TRUE(kept(3)) << seen();
-	ASSERT_TRUE(run("fg")) << seen();
-	EXPECT_TRUE(kept(4)) << seen();
+	if (an_unread_stop_is_one()) {
+		ASSERT_TRUE(shell->type_while_held({"(f)\r", "\x1a"}));
+		ASSERT_TRUE(shell->wait_for("suspended") && prompt()) << seen();
+		ASSERT_TRUE(run("f")) << seen();
+		EXPECT_TRUE(kept(3)) << seen();
+		ASSERT_TRUE(run("fg")) << seen();
+		EXPECT_TRUE(kept(4)) << seen();
+	}
 	// And the parent shell, when this one is gone.
 	shell->type("exit\r");
 	ASSERT_TRUE(shell->reap().has_value()) << seen();
@@ -12601,6 +12631,8 @@ TEST(UiPtyExecution, ARcFilesAndAHooksCommandHaveTheTerminalInBothLanes) {
 			shell_on_a_pty shell{home, "xterm-256color", execution};
 			ASSERT_TRUE(shell.alive()) << where;
 			ASSERT_TRUE(shell.wait_for(kPrompt)) << where << ": saw: " << shell.seen();
+			// Or the first Enter waits for it, and keeps what is typed meanwhile.
+			shell.type(kLegacyAnswer);
 			for (const char* expected : {"rc2=owns", "null2=owns", "sig2=default", "status-7", "missing-127",
 			                             "killed-143", "got-here-2", "inplace-2", "through", "hook2=owns"})
 				EXPECT_NE(shell.seen().find(expected), std::string::npos)

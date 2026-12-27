@@ -11,6 +11,9 @@
 #include <sys/wait.h>
 
 #include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <thread>
 
 extern char** environ;
 
@@ -64,6 +67,18 @@ public:
 			argv.push_back(one.data());
 		argv.push_back(nullptr);
 		EXPECT_EQ(::posix_spawn(&pid, path.c_str(), nullptr, nullptr, argv.data(), environ), 0);
+#ifndef __APPLE__
+		// Linux lets the parent go on in the middle of the exec, before the
+		// process has its new name and arguments.
+		const std::string about = "/proc/" + std::to_string(pid) + "/cmdline";
+		for (int tries = 0; tries < 1000; ++tries) {
+			std::ifstream in{about};
+			std::string first;
+			if (std::getline(in, first, '\0') && first == path)
+				break;
+			std::this_thread::sleep_for(std::chrono::milliseconds{1});
+		}
+#endif
 	}
 	~sleeper() {
 		::kill(pid, SIGKILL);
@@ -106,8 +121,9 @@ TEST_F(UiBackground, KillOffersProcessesByNumberAndByName) {
 
 	for (const char* line : {"kill leshzz", "kill -9 LESHZZ-n", "kill -s TERM leshzz"})
 		EXPECT_EQ(names(line), (strings{second.number(), first.number()})) << line;
+	// Where no number begins with 62, one that has the two digits in order matches.
 	for (const std::string& one : names("kill 62"))
-		EXPECT_TRUE(one.starts_with("62")) << "a number is that of a process, and no word of its command";
+		EXPECT_NE(one.find('2', std::min(one.find('6'), one.size())), std::string::npos) << "a number is that of a process, and no word of its command";
 	EXPECT_EQ(names("kill " + first.number() + " leshzz"), (strings{second.number()}));
 	EXPECT_TRUE(names("kill nothing-is-called-this").empty());
 	// The rest is as it was.
