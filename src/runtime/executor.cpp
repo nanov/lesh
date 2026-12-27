@@ -7751,10 +7751,14 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			break;
 		}
 		if (declaration.searching() && fields.size() > before) {
-			declaration.note_expanded_word(fields[before]);
-			if (declaration.may_declare() &&
-			    _state.current_emulation().shell == emulation::bash) [[unlikely]]
-				declaration.require_literal(fields[before], word);
+			const bool literal =
+				(t.token_at(t[child].first_token).flags & syntax::flag_literal) != 0;
+			if (declaration.note_expanded_word(fields[before], literal)) [[unlikely]] {
+				if (!_state.like_zsh())
+					declaration.settle_as_others(literal, _state.current_emulation().shell == emulation::bash);
+				else if (declaration.settle_as_zsh(literal))
+					ex.read_values();
+			}
 		}
 	}
 

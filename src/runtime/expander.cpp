@@ -8885,31 +8885,52 @@ bool declaration_scan::operand_is_assignment(std::string_view word) const noexce
 	return is_assignable_name(name);
 }
 
-void declaration_scan::note_expanded_word(std::string_view field) noexcept {
+bool declaration_scan::note_expanded_word(std::string_view field, bool literal) noexcept {
 	// The utility is settled by the first word that names one, and a later operand
 	// does not unname it: `export B A=$a` assigns `x y` in dash.
 	if (_state != state::searching)
-		return;
+		return false;
 	// zsh's and bash's declaration builtins are declaration utilities too (#285):
 	// `local x=$y` assigns `$y` whole.
 	if (syntax::posix_declaration(field) || syntax::declares_arrays(field)) {
 		_state = state::declaring;
-		return;
+		return !literal || _after_command || _after_builtin || _after_noglob;
 	}
-	// `command` bypasses function lookup; it does not change what the utility it
-	// runs IS. declutil-p.tst requires the rule to survive TWO of them, which is
-	// the assertion zsh fails and dash passes.
-	if (field == "command") {
-		_after_command = true;
-		return;
+	switch (field.size()) {
+		case 5:
+			if (field == "alias") {
+				_state = state::defining;
+				return true;
+			}
+			break;
+		case 6:
+			// zsh's `noglob` precommand modifier names no utility either; the
+			// executor drops it from argv.
+			if (field == "noglob") {
+				_after_noglob = true;
+				return false;
+			}
+			break;
+		case 7:
+			// `command` bypasses function lookup; it does not change what the
+			// utility it runs IS. declutil-p.tst requires the rule to survive TWO of
+			// them, which is the assertion zsh fails and dash passes.
+			if (field == "command") {
+				_after_command = true;
+				return true;
+			}
+			if (field == "builtin" && !_after_command) {
+				_after_builtin = true;
+				return true;
+			}
+			break;
+		default:
+			break;
 	}
-	// zsh's `noglob` precommand modifier names no utility either; the
-	// executor drops it from argv.
-	if (field == "noglob")
-		return;
 	if (_after_command && !field.empty() && field[0] == '-')
-		return;  // an option of that `command`, not the utility's name
+		return false;  // an option of that `command`, not the utility's name
 	_state = state::other;
+	return false;
 }
 
 // One VALUE rather than a field list, in the caller's own quoting rules.
@@ -9006,7 +9027,7 @@ expansion_status expander::expand_magic_equal(std::string_view text, expand_cont
                                               tl::arena_array<std::string_view>& out) noexcept {
 	// The bit that brought the word here is `disable -p`'s too.
 	static constexpr auto magic = static_cast<size_t>(zsh_opt::row("magicequalsubst"));
-	if (zsh_opt::patterns_off != 0 && !_params.option_flipped(magic))
+	if (!_values_read && !_params.option_flipped(magic))
 		return expand_text(text, ctx, out);
 	// The first `=` that is not quoted, past `'a b'` and `"q r"`.
 	size_t equals = 0;
@@ -9027,6 +9048,11 @@ expansion_status expander::expand_magic_equal(std::string_view text, expand_cont
 	if (head != expansion_status::ok)
 		return head;
 	ctx.mode = lex_mode::assignment_interior;
+	static constexpr auto whole = static_cast<size_t>(zsh_opt::row("kshtypeset"));
+	if (_params.option_flipped(whole)) {
+		ctx.split = false;
+		ctx.fields = false;
+	}
 	return expand_text(text.substr(equals + 1), ctx, out);
 }
 

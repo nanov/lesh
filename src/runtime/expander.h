@@ -485,19 +485,34 @@ public:
 	// an assignment operand. Only the words BEFORE the utility's name can change
 	// the answer: once a declaration utility has been named nothing takes it back,
 	// so `export B A=$a` still assigns `x y` as dash does.
-	void note_expanded_word(std::string_view field) noexcept;
-	// Whether the words so far leave a declaration possible, or made one.
-	[[nodiscard]] bool may_declare() const noexcept { return _state != state::other; }
-	// bash, after the word was noted: the name counts only `written` out,
-	// unquoted and first. `$m x=$w`, `\export x=$w` and `command export x=$w`
-	// split.
-	void require_literal(std::string_view field, std::string_view written) noexcept {
-		if (_after_command || (_state == state::declaring && written != field))
-			_state = state::other;
-	}
+	//
+	// `literal`: the word was written out, unquoted, and is not a reserved word that
+	// is disabled. True when the answer is the shell's: settle_as_zsh or
+	// settle_as_others then. A declaration written out and first is one in all.
+	[[nodiscard]] bool note_expanded_word(std::string_view field, bool literal) noexcept;
 	// Whether the name has not been seen yet: past it a word changes nothing,
 	// and the caller need not call.
 	[[nodiscard]] bool searching() const noexcept { return _state == state::searching; }
+
+	// zsh: only a reserved word declares, first and `literal`. As a builtin's name -
+	// `builtin local x=$w`, `$m x=$w`, `\typeset x=$w` - its operands are ordinary
+	// words, `alias`'s too, and true asks for the tildes of a value in them
+	// (expander::read_values).
+	[[nodiscard]] bool settle_as_zsh(bool literal) noexcept {
+		if (_state != state::declaring)
+			return _state == state::defining;
+		if (literal && !_after_builtin && !_after_noglob)
+			return false;
+		_state = state::other;
+		return true;
+	}
+	// The other shells: `builtin` names a utility like any other. In bash so do
+	// `command` and a name that is not `literal`: `$m x=$w`, `\export x=$w` and
+	// `command export x=$w` split.
+	void settle_as_others(bool literal, bool bash) noexcept {
+		if (_after_builtin || (bash && (_after_command || (_state == state::declaring && !literal))))
+			_state = state::other;
+	}
 
 private:
 	enum class state : uint8_t {
@@ -505,6 +520,8 @@ private:
 		searching,
 		// A declaration utility has been named. Sticky.
 		declaring,
+		// `alias` has been named.
+		defining,
 		// Some other utility has been named.
 		other,
 	};
@@ -514,6 +531,8 @@ private:
 	// tildes in dash. Tracked rather than assumed of any leading `-`, because in
 	// the command name's OWN position a word opening with `-` is the name.
 	bool _after_command = false;
+	bool _after_builtin = false;
+	bool _after_noglob = false;
 };
 
 enum class expansion_status {
@@ -610,6 +629,12 @@ public:
 	// which is otherwise a view into the source - so an argv can point at the
 	// fields themselves instead of copying each one a second time.
 	void terminate_fields() noexcept { _terminate_fields = true; }
+	// Every word from here on has the tildes of `name=value`, as under
+	// magicequalsubst: zsh's builtins that take assignments read theirs so.
+	void read_values() noexcept {
+		_values_read = true;
+		_options.bits |= zsh_opt::kMagicEqualNote;
+	}
 	// Gives `owner` the blocks behind every view this expander handed out, so
 	// the views outlive it: the argv's owner sits in the caller's scope.
 	void hand_blocks_to(tl::arena_blocks& owner) noexcept { owner.adopt(_blocks); }
@@ -1209,6 +1234,8 @@ private:
 	[[nodiscard, gnu::noinline, gnu::cold]] bool expand_flagged_rc(
 		std::string_view text, size_t end, std::string_view pbody, expand_context ctx,
 		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
+	bool _values_read = false;  // read_values was asked for
+	bool _evaluating = false;   // inside `${(e)x}`
 	[[nodiscard, gnu::noinline, gnu::cold]] expansion_status expand_magic_equal(
 		std::string_view text, expand_context ctx,
 		tl::arena_array<std::string_view>& out) noexcept;

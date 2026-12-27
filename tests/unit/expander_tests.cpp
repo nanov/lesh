@@ -1231,7 +1231,7 @@ TEST(DeclarationScanTest, TheAssignmentFormIsReadFromTheWordAsWritten) {
 	// halves: `export A=$a` is an assignment and is not split, `export $a` is an
 	// ordinary argument and is. dash reads the same text and answers the same way.
 	declaration_scan scan;
-	scan.note_expanded_word("export");
+	std::ignore = scan.note_expanded_word("export", true);
 	EXPECT_TRUE(scan.operand_is_assignment("A=$a"));
 	EXPECT_TRUE(scan.operand_is_assignment("A="));
 	EXPECT_TRUE(scan.operand_is_assignment("_x9=~:~"));
@@ -1248,7 +1248,7 @@ TEST(DeclarationScanTest, TheAssignmentFormIsReadFromTheWordAsWritten) {
 TEST(DeclarationScanTest, NothingIsAnAssignmentOperandUntilTheUtilityIsNamed) {
 	declaration_scan scan;
 	EXPECT_FALSE(scan.operand_is_assignment("A=$a")) << "this word is the command name";
-	scan.note_expanded_word("printf");
+	std::ignore = scan.note_expanded_word("printf", true);
 	EXPECT_FALSE(scan.operand_is_assignment("A=$a"))
 		<< "`printf A=$a` is an ordinary argument and splits";
 }
@@ -1256,7 +1256,7 @@ TEST(DeclarationScanTest, NothingIsAnAssignmentOperandUntilTheUtilityIsNamed) {
 TEST(DeclarationScanTest, BothDeclarationUtilitiesAreOne) {
 	for (const std::string_view name : {"export", "readonly"}) {
 		declaration_scan scan;
-		scan.note_expanded_word(name);
+		std::ignore = scan.note_expanded_word(name, true);
 		EXPECT_TRUE(scan.operand_is_assignment("A=$a")) << name;
 	}
 }
@@ -1264,17 +1264,17 @@ TEST(DeclarationScanTest, BothDeclarationUtilitiesAreOne) {
 TEST(DeclarationScanTest, ACommandPrefixDoesNotHideTheUtility) {
 	// declutil-p.tst's 'command command export', which zsh fails and dash passes.
 	declaration_scan scan;
-	scan.note_expanded_word("command");
-	scan.note_expanded_word("command");
-	scan.note_expanded_word("export");
+	std::ignore = scan.note_expanded_word("command", true);
+	std::ignore = scan.note_expanded_word("command", true);
+	std::ignore = scan.note_expanded_word("export", true);
 	EXPECT_TRUE(scan.operand_is_assignment("A=$a"));
 
 	// `command`'s own options come between the two, and dash keeps the rule
 	// through them: `command -p export A=~:~` expands both tildes.
 	declaration_scan with_option;
-	with_option.note_expanded_word("command");
-	with_option.note_expanded_word("-p");
-	with_option.note_expanded_word("readonly");
+	std::ignore = with_option.note_expanded_word("command", true);
+	std::ignore = with_option.note_expanded_word("-p", true);
+	std::ignore = with_option.note_expanded_word("readonly", true);
 	EXPECT_TRUE(with_option.operand_is_assignment("A=$a"));
 }
 
@@ -1282,8 +1282,8 @@ TEST(DeclarationScanTest, TheUtilityOnceNamedIsNotTakenBack) {
 	// `export B A=$a` assigns `x y` in dash: an operand that is not an assignment
 	// does not end the rule for the operands after it.
 	declaration_scan scan;
-	scan.note_expanded_word("export");
-	scan.note_expanded_word("B");
+	std::ignore = scan.note_expanded_word("export", true);
+	std::ignore = scan.note_expanded_word("B", true);
 	EXPECT_TRUE(scan.operand_is_assignment("A=$a"));
 }
 
@@ -1292,8 +1292,8 @@ TEST(DeclarationScanTest, AnOptionBeforeAnyCommandPrefixIsTheCommandName) {
 	// name's own position is the name, however unlikely, and must not leave the
 	// scan waiting for a utility that never comes.
 	declaration_scan scan;
-	scan.note_expanded_word("-p");
-	scan.note_expanded_word("export");
+	std::ignore = scan.note_expanded_word("-p", true);
+	std::ignore = scan.note_expanded_word("export", true);
 	EXPECT_FALSE(scan.operand_is_assignment("A=$a"));
 }
 
