@@ -68,6 +68,8 @@ public:
 	explicit source_map(std::string_view source) noexcept : _source(source) {}
 
 	[[nodiscard]] std::string_view source() const noexcept { return _source; }
+	// The same bytes and more after them (syntax::source_feed): the memo stands.
+	void extend(std::string_view source) noexcept { _source = source; }
 
 	[[nodiscard]] source_position at(uint32_t offset) const noexcept {
 		// CLAMPED rather than trusted. An offset above the input is an alias body's

@@ -2003,10 +2003,10 @@ private:
 	uint16_t _bits;
 };
 
-constexpr uint8_t kZshBits = alias_source::close_brace_ends_command |
+constexpr uint16_t kZshBits = alias_source::close_brace_ends_command |
                              alias_source::groups_in_words | alias_source::zsh_loop_forms |
                              alias_source::short_loops | alias_source::zsh_grammar |
-                             alias_source::amp_redirects;
+                             alias_source::amp_redirects | alias_source::brace_words;
 
 bool holds_kind(const tree& t, node_kind kind) {
 	for (node_index n = 0; n < t.node_count(); ++n)

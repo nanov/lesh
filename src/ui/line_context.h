@@ -70,7 +70,7 @@ public:
 	}
 
 	// The lesh preset's, for a context with no session.
-	std::uint16_t options = close_brace_ends_command | groups_in_words | zsh_loop_forms
+	std::uint16_t options = close_brace_ends_command | brace_words | groups_in_words | zsh_loop_forms
 	                        | short_loops | short_repeat | syntax::alias_source::zsh_grammar
 	                        | amp_redirects | process_substitution | equals_substitution
 	                        | posix_declarations_take_lists;

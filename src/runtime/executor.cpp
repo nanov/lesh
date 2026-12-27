@@ -39,6 +39,7 @@
 
 #include <unistd.h>
 #include <sys/resource.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <poll.h>
@@ -3557,6 +3558,66 @@ size_t script_input::resume_at(size_t fallback, size_t limit) noexcept {
 	return moved > limit ? limit : moved;
 }
 
+script_feed::script_feed(int fd) noexcept : _fd(fd) {
+	struct stat st;
+	if (fstat(fd, &st) != 0 ||
+	    !(S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || ::isatty(fd) != 0))
+		return;
+	void* const room = ::mmap(nullptr, kLargest, PROT_READ | PROT_WRITE,
+	                          MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+	if (room != MAP_FAILED)
+		_text = static_cast<char*>(room);
+}
+
+script_feed::~script_feed() {
+	if (_text == nullptr)
+		return;
+	(void)::munmap(_text, kLargest);
+	tl::memory_limit::count_mapping(-static_cast<ptrdiff_t>(_counted));
+}
+
+bool script_feed::more(std::string_view& source) noexcept {
+	if (_ended)
+		return false;
+	const size_t from = _size;
+	bool continued = true;
+	while (continued && !_ended) {
+		const size_t line = _size;
+		for (;;) {
+			// What the shell may hold (#493), and the room there is.
+			if (_size == _counted) [[unlikely]] {
+				if (_size + kStep >= kLargest || !tl::memory_limit::has_room(kStep)) {
+					tl::memory_limit::pass();
+					_ended = _too_large = true;
+					return false;
+				}
+				_counted += kStep;
+				tl::memory_limit::count_mapping(kStep);
+			}
+			char c;
+			const ssize_t got = ::read(_fd, &c, 1);
+			if (got < 0 && errno == EINTR)
+				continue;
+			if (got <= 0) {
+				_ended = true;
+				if (_size != line)
+					_text[_size++] = '\n';
+				break;
+			}
+			_text[_size++] = c;
+			if (c == '\n')
+				break;
+		}
+		// A line continued by the next one is read with it: a word may go on there.
+		size_t slashes = 0;
+		while (slashes + 1 < _size - line && _text[_size - 2 - slashes] == '\\')
+			++slashes;
+		continued = slashes % 2 != 0;
+	}
+	source = text();
+	return _size != from;
+}
+
 // Whether nothing executable follows `at`: blanks, newlines and `#` comments.
 // A comment can start here only where a word could, which is after a blank or
 // a newline - and where the parser stopped, a command ended.
@@ -3679,10 +3740,15 @@ bool tree_walking_executor::run_named_file(std::string_view path, int& status) {
 	std::fwrite(shown.data(), 1, shown.size(), stderr);
 }
 
-tree tree_walking_executor::next_typed(std::string_view source, size_t& at, tl::string& typed) {
+tree tree_walking_executor::next_typed(std::string_view source, size_t& at, tl::string& typed,
+                                       script_feed* feed) {
 	const size_t from = at;
 	typed.clear();
-	tree read = syntax::parse_next_command(_pool, source, at, &_state);
+	tree read = feed != nullptr
+	                ? syntax::parse_next_command(_pool, source, at, &_state, *feed)
+	                : syntax::parse_next_command(_pool, source, at, &_state);
+	if (feed != nullptr)
+		source = feed->text();
 	std::string_view line = source.substr(from, at - from);
 	while (line.starts_with('\n'))
 		line.remove_prefix(1);
@@ -3713,8 +3779,9 @@ tree tree_walking_executor::next_typed(std::string_view source, size_t& at, tl::
 }
 
 int tree_walking_executor::run_input(std::string_view source, bool echo_when_verbose,
-                                     script_input* input) {
-	keep_last_argument(source);
+                                     script_input* input, script_feed* feed) {
+	// What is not read yet may name it.
+	keep_last_argument(feed != nullptr ? std::string_view{"$_"} : source);
 	int status = _state.last_status();
 	size_t at = 0;
 	// Where each command's tree and everything it ran begins, and where the pool
@@ -3730,7 +3797,7 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 			at = source.size();
 	}
 	tl::string typed;  // next_typed's, which the tree views
-	while (at < source.size()) {
+	while (at < source.size() || (feed != nullptr && !feed->ended())) {
 		const size_t from = at;
 		// The tree dies with this command. A function it defines COPIES its body
 		// into storage the function owns (#234, syntax::owned_subtree), so nothing
@@ -3740,8 +3807,28 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// the end of the pass; the last hold to go sweeps the bodies the command
 		// retired (#359).
 		const shell_state::alias_hold hold{_state};
-		const tree parsed = _typed_on_pipe ? next_typed(source, at, typed)
-		                                   : syntax::parse_next_command(_pool, source, at, &_state);
+		const tree parsed =
+			_typed_on_pipe    ? next_typed(source, at, typed, feed)
+			: feed != nullptr ? syntax::parse_next_command(_pool, source, at, &_state, *feed)
+							  : syntax::parse_next_command(_pool, source, at, &_state);
+		if (feed != nullptr) [[unlikely]] {
+			source = feed->text();
+			if (feed->too_large()) {
+				_state.forget_origin(parsed);
+				break;
+			}
+			if (feed->ended() && at >= source.size() && parsed.holds_no_command() &&
+			    !parsed.has_errors()) {
+				echo_if_verbose(source.substr(from), echo_when_verbose);
+				// zsh's EXIT trap is past the last line then.
+				_state.set_command_origin(parsed, static_cast<uint32_t>(source.size()));
+				if (_state.like_zsh() && !_defer_exit_trap &&
+				    _state.signals().disposition_of(kExitTrap) == disposition::handler)
+					_state.pin_lineno();
+				_state.forget_origin(parsed);
+				break;
+			}
+		}
 		echo_if_verbose(source.substr(from, at - from), echo_when_verbose);
 		// BEFORE the command runs, not after: the whole point is that a command
 		// reading fd 0 finds it positioned at the byte after itself (#67).
@@ -3762,9 +3849,10 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// once this tree is gone. run_exit_trap's pin takes it over.
 		if ((_exit_requested || at >= source.size()) && !_defer_exit_trap &&
 		    _state.signals().disposition_of(kExitTrap) == disposition::handler) [[unlikely]] {
-			if (_state.like_zsh())
-				_state.pin_lineno();
-			else if (_state.current_emulation().shell == emulation::bash)
+			if (_state.like_zsh()) {
+				if (_exit_requested || feed == nullptr)
+					_state.pin_lineno();
+			} else if (_state.current_emulation().shell == emulation::bash)
 				_state.running_command(_exit_command);
 		}
 		_state.forget_origin(parsed);

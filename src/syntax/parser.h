@@ -40,6 +40,9 @@ public:
 	[[nodiscard]] virtual bool lookup_suffix_alias(std::string_view, std::string_view&) const {
 		return false;
 	}
+	// Text made for one parse, kept as long as an alias's body is. Null when the
+	// source has nowhere to keep it.
+	[[nodiscard]] virtual std::string_view keep_text(std::string_view) const { return {}; }
 	[[nodiscard]] virtual bool has_global_aliases() const noexcept { return false; }
 	[[nodiscard]] virtual bool lookup_global_alias(std::string_view,
 	                                               std::string_view&) const {
@@ -89,6 +92,10 @@ public:
 		// An alias was named like a reserved word or an operator, `{` or `&&`:
 		// lookup_token_alias may have an answer.
 		token_aliases = 1u << 13,
+		// ignorebraces is off: in zsh's grammar a `}` at the end of a group's
+		// word is a word of its own, also where ignoreclosebraces keeps it from
+		// ending the command.
+		brace_words = 1u << 14,
 	};
 	// zsh's alias of a reserved word or an operator, not under posixaliases.
 	// `anywhere`: only a global one will do.
@@ -104,6 +111,21 @@ public:
 		return false;
 	}
 	[[nodiscard]] virtual uint16_t grammar_options() const noexcept { return 0; }
+};
+
+// Input read a line at a time (#347): a script on a pipe, where what follows the
+// command being read is that command's. A parse that runs out inside a command
+// asks for the next line.
+class source_feed {
+public:
+	// No text is longer, so a tree's other text begins here.
+	static constexpr uint32_t kLargest = uint32_t{1} << 30;
+	// One more line at the end of `source`, whose bytes stay where they are. False
+	// at the end of the input.
+	[[nodiscard]] virtual bool more(std::string_view& source) noexcept = 0;
+
+protected:
+	~source_feed() = default;
 };
 
 // Which stack the parse runs on, and so how deep it may nest (#271 B-2).
@@ -145,6 +167,9 @@ tree parse(tl::buffer_pool& pool, std::string_view source,
 // spans stay offsets into the real input.
 tree parse_next_command(tl::buffer_pool& pool, std::string_view source, size_t& position,
                         const alias_source* aliases = nullptr) noexcept;
+// The same out of a `feed`, of which `source` is what was read so far.
+tree parse_next_command(tl::buffer_pool& pool, std::string_view source, size_t& position,
+                        const alias_source* aliases, source_feed& feed) noexcept;
 
 // True for one of the shell's reserved words.
 //

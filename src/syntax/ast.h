@@ -658,6 +658,15 @@ public:
 	// before any node referred to it (a zsh `case` pattern).
 	void set_token(uint32_t i, const token& t) noexcept { _tokens[i] = t; }
 
+	// The source grows while it is parsed (source_feed): the same bytes and more
+	// after them. What is not the input starts above all it can become.
+	void set_growing(uint32_t largest) noexcept { _region_end = largest; }
+	void extend_source(std::string_view source) noexcept { _source = source; }
+	void redraw_token(uint32_t i, const token& t) noexcept {
+		_process_subs |= (t.flags & flag_process_sub) != 0;
+		_tokens[i] = t;
+	}
+
 	// Registers text a token may point into that is NOT the input, and returns the
 	// virtual offset of its first byte.
 	//

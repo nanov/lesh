@@ -172,6 +172,15 @@ public:
 	[[nodiscard]] uint32_t group_end(uint32_t at) noexcept;
 	[[nodiscard]] constexpr std::string_view source() const noexcept { return _source; }
 
+	// The source may grow at its end (source_feed): then also a token the input
+	// ran out in front of or inside is incomplete().
+	constexpr void set_fed(bool on) noexcept { _fed = on; }
+	// The same bytes and more after them.
+	constexpr void extend(std::string_view source) noexcept {
+		_source = source;
+		_arith_unclosed = UINT32_MAX;
+	}
+
 	// The bytes a token spans. Borrowed from the source, never copied.
 	[[nodiscard]] constexpr std::string_view text(const token& t) const noexcept {
 		return _source.substr(t.offset, t.length);
@@ -204,11 +213,12 @@ private:
 	// it (#400): at the first, or `end` for none.
 	[[gnu::cold, gnu::noinline]] uint32_t end_before_process_sub(uint32_t start,
 	                                                            uint32_t end) const noexcept;
-	bool _incomplete = false;
+	mutable bool _incomplete = false;
 	// The last scan gave up for DEPTH rather than running out of input. Set by
 	// the const scan, read by whoever finishes the token, cleared by next(): the
 	// token's error is then nested_too_deeply, and it is not incomplete (#272).
 	mutable bool _too_deep = false;
+	bool _fed = false;
 	// The first `((` whose scan ran out of input (#347). Every `((` after it is
 	// read as two parens without a scan: the line is unfinished either way, and
 	// scanning each of 100,000 open parens to the end was quadratic.

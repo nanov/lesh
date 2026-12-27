@@ -1050,8 +1050,10 @@ uint32_t lexer::scan_arith_command(uint32_t at) const noexcept {
 	uint32_t inner_close = UINT32_MAX;
 	const uint32_t end = skip_quoted_or_expansion(at, false, &closed, false, &inner_close,
 	                                              /*bare_paren=*/true);
-	if (!closed)
+	if (!closed) {
 		_arith_unclosed = at;
+		_incomplete |= _fed;
+	}
 	if (!closed || inner_close == UINT32_MAX || past_continuations(inner_close + 1) != end - 1)
 		return 0;
 	return end;
@@ -1941,6 +1943,7 @@ token lexer::next(lex_mode mode) noexcept {
 	const bool skipped = skip_blanks();
 
 	if (at_end()) {
+		_incomplete = _fed;
 		token t;
 		t.kind = token_kind::end;
 		t.offset = _position;

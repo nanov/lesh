@@ -52,6 +52,9 @@ extern constinit std::size_t g_mapped;
 [[gnu::noinline]] void* resize_block(void* block, std::size_t size) noexcept;
 [[gnu::noinline]] void give_block(void* block) noexcept;
 
+// Memory taken from the system by other means, or given back: `bytes` more or less.
+void count_mapping(std::ptrdiff_t bytes) noexcept;
+
 // The limit was passed and nobody has reported it yet.
 extern constinit bool g_passed;
 [[nodiscard]] inline bool passed() noexcept { return g_passed; }

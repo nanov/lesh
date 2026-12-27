@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <utility>
+#include "leshtl/string.h"
 #include "leshtl/vector.h"
 
 namespace lesh::syntax {
@@ -253,8 +254,8 @@ public:
 		_amp_redirects = (grammar & alias_source::amp_redirects) != 0;
 		_posix_declarations = (grammar & alias_source::posix_declarations_take_lists) != 0;
 		_rare = static_cast<uint8_t>((global_aliases ? rare_global_aliases : 0) |
-		                             grammar / alias_source::words_disabled);
-		_brace_words = _close_braces && _zsh_grammar;
+		                             (grammar & rare_grammar) / alias_source::words_disabled);
+		_brace_words = (grammar & alias_source::brace_words) != 0 && _zsh_grammar;
 		// Of the presets that take `export a=(1)`, bash is the one without
 		// zsh's grammar.
 		_bash_grammar = _posix_declarations && !_zsh_grammar;
@@ -282,6 +283,24 @@ public:
 			_tree.set_out_of_stack(_no_stack);
 		}
 		return std::move(_tree);
+	}
+
+	// Made over the input as far as it is parsed, whose end the first token drawn
+	// is; the second one is the first of the command.
+	[[gnu::cold]] void start_feeding(source_feed& feed, std::string_view source) noexcept {
+		_feed = &feed;
+		_lexer.set_fed(true);
+		_lexer.extend(source);
+		_tree.extend_source(source);
+		_tree.set_growing(source_feed::kLargest);
+		fill();
+	}
+	// What is read from here on comes from the text there is.
+	void stop_feeding() noexcept {
+		if (_feed != nullptr) [[unlikely]] {
+			_feed = nullptr;
+			_lexer.set_fed(false);
+		}
 	}
 
 	void parse_program() noexcept {
@@ -387,10 +406,14 @@ private:
 				// rest of it away.
 				const bool ends_command = one_command && _alias_stack.empty() &&
 				                          peek().kind == token_kind::newline;
+				if (!ends_command) {
+					advance();
+					continue;
+				}
+				// The next line is not this command's to read.
+				stop_feeding();
 				advance();
-				if (ends_command)
-					break;
-				continue;
+				break;
 			}
 
 			const uint32_t before = _index;
@@ -2603,6 +2626,9 @@ private:
 				_tree.add_comment({t.offset + _alias_stack.back().base, t.length});
 				continue;
 			}
+			if (t.is_error() && t.end_offset() == _alias_stack.back().text.size() && read_past_alias(t))
+				[[unlikely]]
+				continue;
 			if (t.kind != token_kind::end) {
 				// The lexer reports offsets within the body it was handed; the tree
 				// addresses that body above the input. Without the shift a token from an
@@ -2646,12 +2672,12 @@ private:
 			drawn = _lexer.next(_lex_mode);
 		}
 		_index = _tree.add_token(drawn);
+		if (_lexer.incomplete()) [[unlikely]]
+			drawn = input_ran_out();
 		// Inside a group only, and only a word the lexer saw a `}` in.
 		if ((drawn.flags & flag_close_brace) != 0 && _brace_depth != 0 && _brace_words &&
 		    _lex_mode == lex_mode::command) [[unlikely]]
 			split_closing_brace();
-		if (_lexer.incomplete())
-			mark_incomplete();
 
 		// A here-doc body begins after the newline that ends the command line.
 		// Collect the pending ones and resume past them, so the body is never
@@ -2685,6 +2711,100 @@ private:
 			substitute_word();
 		else if ((_rare & (rare_global_aliases | rare_words_disabled)) != 0)
 			rare_word();
+	}
+
+	// One more line of the input. False when there is none.
+	[[nodiscard]] bool feed_line() noexcept {
+		std::string_view source = _lexer.source();
+		if (_feed == nullptr || !_feed->more(source))
+			return false;
+		_lexer.extend(source);
+		_tree.extend_source(source);
+		return true;
+	}
+
+	// The token just drawn, which the input ran out in front of or inside, drawn
+	// again with the lines it still needs. A line that cannot end it is added
+	// without a look at the token, so a long quoted text is not read once a line.
+	[[gnu::noinline, gnu::cold]] token input_ran_out() noexcept {
+		if (_feed == nullptr)
+			mark_incomplete();
+		while (_feed != nullptr && _lexer.incomplete()) {
+			const token t = peek();
+			const char closer = t.error == token_error::unterminated_single_quote ? '\''
+			                    : t.error == token_error::unterminated_double_quote ? '"'
+			                    : t.error == token_error::unterminated_backquote    ? '`'
+			                    : t.error == token_error::unterminated_parameter_expansion ? '}'
+			                    : t.kind == token_kind::end                         ? '\n'
+			                                                                        : ')';
+			size_t from = 0;
+			bool fed = false;
+			do {
+				from = _lexer.source().size();
+				if (!feed_line())
+					break;
+				fed = true;
+			} while (_lexer.source().find(closer, from) == std::string_view::npos);
+			if (!fed) {
+				if (t.is_error())
+					mark_incomplete();
+				break;
+			}
+			_lexer.seek(_input_cursor);
+			token again = _lexer.next(_lex_mode);
+			while (again.kind == token_kind::comment) {
+				_tree.add_comment({again.offset, again.length});
+				_input_cursor = _lexer.position();
+				again = _lexer.next(_lex_mode);
+			}
+			_tree.redraw_token(_index, again);
+		}
+		return peek();
+	}
+
+	// `alias foo='echo $('` and `foo date)`: what an alias's body opens ends in
+	// the text after the alias. The token's own bytes from both become the rest
+	// of the body, and what follows is read from where the token ended. False
+	// when nothing after the alias closes it either.
+	//
+	// preserve_most: fill, which every token goes through, saves nothing for it.
+	[[gnu::noinline, gnu::cold, clang::preserve_most]] bool read_past_alias(const token& t) noexcept {
+		tl::string joined{_alias_stack.back().text.substr(t.offset)};
+		const size_t own = joined.size();
+		for (size_t i = _alias_stack.size() - 1; i-- > 0;)
+			joined.append(_alias_stack[i].text.substr(_alias_stack[i].lex.position()));
+		joined.append(_lexer.source().substr(_lexer.position()));
+		lexer from = word_lexer(joined.view());
+		const token whole = from.next(_lex_mode);
+		if (whole.is_error() || whole.end_offset() <= own) {
+			if (from.incomplete() && feed_line())
+				return read_past_alias(t);
+			if (from.incomplete())
+				mark_incomplete();
+			return false;
+		}
+		const std::string_view kept =
+			_words->keep_text(joined.view().substr(0, whole.end_offset()));
+		if (kept.empty())
+			return false;
+		size_t taken = whole.end_offset() - own;
+		for (size_t i = _alias_stack.size() - 1; i-- > 0;) {
+			alias_frame& frame = _alias_stack[i];
+			const size_t step = std::min(taken, frame.text.size() - frame.lex.position());
+			frame.lex.seek(static_cast<uint32_t>(frame.lex.position() + step));
+			taken -= step;
+		}
+		_lexer.seek(static_cast<uint32_t>(_lexer.position() + taken));
+		alias_frame& top = _alias_stack.back();
+		uint32_t region = static_cast<uint32_t>(_tree.region_count() - 1);
+		while (region != 0 && _tree.region_at(region).base != top.base)
+			--region;
+		const auto site = _tree.region_at(region);
+		top.lex = word_lexer(kept);
+		top.text = kept;
+		top.base = _tree.add_text_region(kept, site.name, site.invoked_at);
+		top.trailing_blank = false;
+		return true;
 	}
 
 	// zsh's `{` and `}` inside words (close_brace_ends_command with its
@@ -3250,9 +3370,26 @@ private:
 			const uint32_t body_start = at;
 			// One logical line at a time - see find_here_doc_end, which the scan
 			// inside `$(...)` asks too, so the two cannot disagree.
-			const here_doc_extent extent = find_here_doc_end(
-				src, at, raw, n.aux != 0xFFFFFFFFu && _tree.here_doc_at(n.aux).strip_tabs,
-				/*joins_lines=*/!quoted);
+			const bool strip_tabs = n.aux != 0xFFFFFFFFu && _tree.here_doc_at(n.aux).strip_tabs;
+			here_doc_extent extent = find_here_doc_end(src, at, raw, strip_tabs,
+			                                           /*joins_lines=*/!quoted);
+			// An empty delimiter matches where the text stops.
+			while (base == 0 && _feed != nullptr &&
+			       (!extent.terminated || extent.body_end == src.size())) [[unlikely]] {
+				// Only a line as short as the delimiter can be it.
+				bool fed = false;
+				for (size_t length = SIZE_MAX; length > raw.size() + 1;) {
+					fed = feed_line();
+					if (!fed)
+						break;
+					const std::string_view line = _lexer.source().substr(src.size());
+					src = _lexer.source();
+					length = line.size() - std::min(line.find_first_not_of('\t'), line.size());
+				}
+				extent = find_here_doc_end(src, at, raw, strip_tabs, /*joins_lines=*/!quoted);
+				if (!fed)
+					break;
+			}
 			const uint32_t body_end = extent.body_end;
 			at = extent.resume;
 
@@ -3718,6 +3855,7 @@ private:
 	bool _open_here_doc = false;
 	tl::vector<alias_frame> _alias_stack;
 	const alias_source* _aliases = nullptr;  // null in an interior, which substitutes none
+	source_feed* _feed = nullptr;
 	const alias_source* _words = nullptr;    // the same source, for reserved_word_disabled
 	// The table had a global alias when this parse began (#347): only then is
 	// every word drawn looked up as one. See substitute_global.
@@ -3728,6 +3866,8 @@ private:
 	static constexpr uint8_t rare_suffix_aliases = alias_source::suffix_aliases / alias_source::words_disabled;
 	static constexpr uint8_t rare_token_aliases = alias_source::token_aliases / alias_source::words_disabled;
 	static constexpr uint8_t rare_global_aliases = 1u << 3;
+	static constexpr uint16_t rare_grammar =
+		alias_source::words_disabled | alias_source::suffix_aliases | alias_source::token_aliases;
 	uint8_t _rare = 0;
 	// A sole `}` ends the simple command it stands in (#347). See
 	// alias_source::close_brace_ends_command.
@@ -3812,6 +3952,17 @@ tree parse_next_command(tl::buffer_pool& pool, std::string_view source, size_t& 
                         const alias_source* aliases) noexcept {
 	parser_impl p{pool, source, aliases, static_cast<uint32_t>(position)};
 	p.parse_complete_command();
+	p.parse_sub_interiors();
+	position = p.input_cursor();
+	return p.take();
+}
+
+tree parse_next_command(tl::buffer_pool& pool, std::string_view source, size_t& position,
+                        const alias_source* aliases, source_feed& feed) noexcept {
+	parser_impl p{pool, source.substr(0, position), aliases, static_cast<uint32_t>(position)};
+	p.start_feeding(feed, source);
+	p.parse_complete_command();
+	p.stop_feeding();
 	p.parse_sub_interiors();
 	position = p.input_cursor();
 	return p.take();

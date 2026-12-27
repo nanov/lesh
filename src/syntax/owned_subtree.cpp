@@ -105,7 +105,7 @@ struct rebase {
 	[[nodiscard]] uint32_t operator()(uint32_t offset) const noexcept {
 		if (offset >= old_size)
 			return offset - old_size + new_size;
-		return offset >= start ? offset - start : 0;
+		return offset >= start ? std::min(offset - start, new_size) : 0;
 	}
 };
 
@@ -282,7 +282,9 @@ owned_subtree* owned_subtree::copy(const syntax::tree& from, node_index root, co
 	auto* self = ::new (tl::alloc_or_die(sizeof(owned_subtree)))
 	    owned_subtree(std::move(text), end - start, arena, e.sizes);
 	syntax::tree& into = self->_tree;
-	const rebase bytes{old_size, end - start, start};
+	// Not old_size: the regions of a growing source (source_feed) begin higher.
+	const uint32_t above = from.region_count() == 0 ? old_size : from.region_at(0).base;
+	const rebase bytes{above, end - start, start};
 
 	for (uint32_t i = 0; i < e.sizes.tokens; ++i) {
 		token t = from.token_at(e.first_token + i);

@@ -188,6 +188,10 @@ standing measure(bool exactly) noexcept {
 
 } // namespace
 
+void count_mapping(std::ptrdiff_t bytes) noexcept {
+	g_mapped_bytes += static_cast<std::size_t>(bytes);
+}
+
 bool ask(std::size_t more) noexcept {
 	if (g_passed)
 		return false;

@@ -1332,6 +1332,9 @@ public:
 		if (!seated_on(_lines[0], source)) {
 			if (seated_on(_lines[1], source)) {
 				std::swap(_lines[0], _lines[1]);
+			} else if (_lines[0].source().data() == source.data() &&
+			           _lines[0].source().size() < source.size()) {
+				_lines[0].extend(source);
 			} else {
 				_lines[1] = _lines[0];
 				_lines[0] = syntax::source_map{source};
@@ -2073,6 +2076,8 @@ public:
 			g |= ksh_groups_in_words;
 		if (!options.on(zsh_opt::opt::ignorebraces) && !options.on(zsh_opt::opt::ignoreclosebraces))
 			g |= close_brace_ends_command;
+		if (!options.on(zsh_opt::opt::ignorebraces))
+			g |= brace_words;
 		if (!options.on(zsh_opt::opt::shglob))
 			g |= groups_in_words;
 		// zsh's loop grammar (#344), which zsh keeps under every emulation. The
@@ -2201,6 +2206,7 @@ public:
 	                                      bool anywhere) const override;
 	[[nodiscard]] bool aliases_name_functions() const noexcept override;
 	[[nodiscard]] bool loops_end_with_end() const noexcept override;
+	[[nodiscard]] std::string_view keep_text(std::string_view text) const override;
 	[[nodiscard]] bool lookup_suffix_alias(std::string_view word,
 	                                       std::string_view& text) const override;
 

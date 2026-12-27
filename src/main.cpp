@@ -97,7 +97,7 @@ int run_shell(std::string_view source, lesh::tl::buffer_pool& pool,
               bool echo_when_verbose = true,
               lesh::runtime::script_input* input = nullptr, bool last_in_place = false,
               std::span<const lesh::tl::string> startup = {}, bool prompts = false,
-              bool typed = false) {
+              bool typed = false, lesh::runtime::script_feed* feed = nullptr) {
 	lesh::runtime::tree_walking_executor executor{pool, state};
 	for (const lesh::tl::string& file : startup) {
 		// $BASH_ENV, whose value is expanded first.
@@ -111,7 +111,7 @@ int run_shell(std::string_view source, lesh::tl::buffer_pool& pool,
 	executor.set_prompts_on_pipe(prompts);
 	executor.set_typed_on_pipe(typed);
 	executor.set_last_in_place(last_in_place);
-	return executor.run_input(source, echo_when_verbose, input);
+	return executor.run_input(source, echo_when_verbose, input, feed);
 }
 
 // Reads a whole stream. The bytes are still slurped up front - stdin is drained
@@ -146,8 +146,8 @@ lesh::tl::string read_all(int fd) {
 }
 
 // Whether read_all met the memory limit, reported.
-bool input_too_large() {
-	if (!lesh::tl::memory_limit::take()) [[likely]]
+bool input_too_large(bool was = false) {
+	if (!lesh::tl::memory_limit::take() && !was) [[likely]]
 		return false;
 	std::fprintf(stderr, "lesh: input: too large: the shell may hold %llu MiB of memory\n",
 	             lesh::tl::memory_limit::mebibytes());
@@ -721,6 +721,14 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		// begins, and read_all drains the descriptor to EOF on the next line.
 		// A pipe or a terminal leaves it inert and nothing below changes (#67).
 		lesh::runtime::script_input input{STDIN_FILENO};
+		// dash reads a pipe ahead.
+		if (state.current_emulation().shell != lesh::runtime::emulation::sh) {
+			if (lesh::runtime::script_feed feed{STDIN_FILENO}; feed.usable()) {
+				const int status = run_shell({}, pool, state, true, &input, false, startup,
+				                             prompts_on_pipe, interactive && state.like_zsh(), &feed);
+				return feed.too_large() && input_too_large(true) ? 2 : status;
+			}
+		}
 		const lesh::tl::string source = read_all(STDIN_FILENO);
 		if (input_too_large())
 			return 2;

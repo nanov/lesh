@@ -44,7 +44,7 @@ public:
 	[[nodiscard]] std::uint16_t grammar_options() const noexcept override {
 		return close_brace_ends_command | groups_in_words | zsh_loop_forms | short_loops | short_repeat
 		       | alias_source::zsh_grammar | amp_redirects | process_substitution | equals_substitution
-		       | posix_declarations_take_lists;
+		       | posix_declarations_take_lists | brace_words;
 	}
 	std::map<std::string, std::string> regular;
 };

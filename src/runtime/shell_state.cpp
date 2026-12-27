@@ -694,12 +694,16 @@ bool shell_state::lookup_suffix_alias(std::string_view word, std::string_view& t
 	tl::string whole{value};
 	whole.push_back(' ');
 	whole.append(word);
+	text = keep_text(whole.view());
+	return true;
+}
+
+std::string_view shell_state::keep_text(std::string_view text) const {
 	auto& self = const_cast<shell_state&>(*this);
-	alias_text* const made = self.make_alias_text(whole.view());
+	alias_text* const made = self.make_alias_text(text);
 	made->next = self._retired_aliases;
 	self._retired_aliases = made;
-	text = made->view();
-	return true;
+	return made->view();
 }
 
 void shell_state::set_alias(std::string_view name, std::string_view value) {

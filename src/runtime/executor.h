@@ -9,6 +9,7 @@
 #include "runtime/regex_cache.h"
 #include "runtime/shell_state.h"
 #include "syntax/ast.h"
+#include "syntax/parser.h"
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
 
@@ -55,6 +56,9 @@ namespace lesh::runtime {
 // `lesh < script` are two documented behaviours rather than one that happens to
 // depend on what fstat said.
 //
+// In bash and zsh a script on a pipe is read a line at a time instead: script_feed.
+// dash reads ahead there, and so does the sh preset.
+//
 // dash and zsh do not implement any of this; bash and yash do. ADR-0001 makes
 // dash authoritative for the POSIX floor and this is the case it cannot settle,
 // so the argument is POSIX plus the two shells that follow it.
@@ -92,6 +96,35 @@ private:
 	// True while fd still refers to the file the script was read from. Latches
 	// the descriptor closed when it does not, so the question is asked once.
 	[[nodiscard]] bool still_the_script() noexcept;
+};
+
+// A script on a pipe, read a line at a time and a byte at a read, as bash and zsh
+// read one: what follows the command being read is still in the pipe for that
+// command - `ssh host lesh <<X` with a `read` or another shell in it. The text
+// stays where it is as it grows, in room that is reserved and not yet taken.
+class script_feed final : public syntax::source_feed {
+public:
+	// Bound to `fd` when that is a pipe, a socket or a terminal; see usable.
+	explicit script_feed(int fd) noexcept;
+	~script_feed();
+	script_feed(const script_feed&) = delete;
+	script_feed& operator=(const script_feed&) = delete;
+
+	[[nodiscard]] bool usable() const noexcept { return _text != nullptr; }
+	[[nodiscard]] std::string_view text() const noexcept { return {_text, _size}; }
+	[[nodiscard]] bool ended() const noexcept { return _ended; }
+	// It ended because the shell may hold no more (#493).
+	[[nodiscard]] bool too_large() const noexcept { return _too_large; }
+	[[nodiscard]] bool more(std::string_view& source) noexcept override;
+
+private:
+	static constexpr size_t kStep = size_t{1} << 20;
+	int _fd;
+	char* _text = nullptr;
+	size_t _size = 0;
+	size_t _counted = 0;  // what of the room the memory limit knows about
+	bool _ended = false;
+	bool _too_large = false;
 };
 
 // Runs a parse tree. See issues #12 and #18.
@@ -187,7 +220,7 @@ public:
 	// `-c`, which has no input file, and for a script named as an operand, whose
 	// descriptor nothing else shares.
 	[[nodiscard]] int run_input(std::string_view source, bool echo_when_verbose = true,
-	                            script_input* input = nullptr);
+	                            script_input* input = nullptr, script_feed* feed = nullptr);
 
 	// THE INPUT IS ALL THE SHELL WILL RUN (#420): `lesh -c`, whose process ends
 	// with it. Its last command may then replace the shell instead of being
@@ -1958,7 +1991,8 @@ private:
 	[[nodiscard]] bool subshell_fits_layer() const noexcept;
 	int run_subshell_as_layer(const syntax::tree& t, syntax::node_index n);
 	// The next line under set_typed_on_pipe; `typed` holds it when it changed.
-	[[gnu::cold]] syntax::tree next_typed(std::string_view source, size_t& at, tl::string& typed);
+	[[gnu::cold]] syntax::tree next_typed(std::string_view source, size_t& at, tl::string& typed,
+	                                      script_feed* feed);
 	// Both's body, its last command claimed for a lazy fork's child (#306).
 	int run_layered_subshell_body(const syntax::tree& t, syntax::node_index n);
 	int run_layered_body(const syntax::tree& t, syntax::node_index body);
