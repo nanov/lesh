@@ -165,14 +165,14 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 	for (; *word != nullptr; ++word) {
 		const char* w = *word;
 		const bool minus = w[0] == '-';
+		if (ends_options(state, w)) {
+			++word;
+			break;
+		}
 		if ((!minus && w[0] != '+') || w[1] == '\0') {
 			// zsh's `typeset +`: the names and what they are, without values.
 			if (w[0] == '+' && state.like_zsh())
 				o.lists = (o.match_names = *++word == nullptr) == false;
-			break;
-		}
-		if (minus && w[1] == '-' && w[2] == '\0') {
-			++word;
 			break;
 		}
 		for (const char* letter = w + 1; *letter != '\0'; ++letter) {
@@ -1590,8 +1590,6 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			}
 		}
 		if (!shell_name::is(name)) {
-			if (state.like_zsh() && arg == "-")
-				continue;  // zsh ends the options at it, as at `--`
 			if (state.like_zsh() && !(name.size() > 2 && name.front() == '{' &&
 			                          name.back() == '}' &&
 			                          shell_name::is(name.substr(1, name.size() - 2))))
@@ -2513,8 +2511,8 @@ int run_emulate(shell_state& state, char** argv, source_runner run, void* self) 
 	constexpr std::string_view who = "emulate";
 	bool list = false, local = false, fully = false;
 	char** word = argv + 1;
-	for (; *word != nullptr && (*word)[0] == '-' && (*word)[1] != '\0'; ++word) {
-		if (std::strcmp(*word, "--") == 0) {
+	for (; is_option_word(state, *word); ++word) {
+		if (ends_options(state, *word)) {
 			++word;
 			break;
 		}

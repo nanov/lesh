@@ -165,6 +165,18 @@ inline constexpr uint64_t kPatternSyntaxHigh = [] {
                                   bool longest) noexcept;
 [[nodiscard]] size_t match_suffix(std::string_view pattern, std::string_view text,
                                   bool longest) noexcept;
+// Whether `pattern` may have a match found before its longest: with a group or a
+// repeat.
+[[nodiscard]] inline bool may_end_early(std::string_view pattern) noexcept {
+	for (const char c : pattern)
+		if (c == '(' || c == '#')
+			return true;
+	return false;
+}
+// Where the match of `pattern` at `at` ends, whose longest end is `longest`:
+// there, unless the pattern has a group or a repeat and the shell is zsh's (#347).
+[[nodiscard]] size_t first_end(std::string_view pattern, std::string_view text, size_t at,
+                               size_t longest, uint8_t dialect = 0) noexcept;
 // The two trims under a dialect, as pattern_match's overload above.
 [[nodiscard]] size_t match_affix_dialect(std::string_view pattern, std::string_view text,
                                          bool prefix, bool longest, uint8_t dialect,
@@ -235,7 +247,11 @@ struct match_span {
 	size_t length = 0;
 };
 
-// The LONGEST match starting exactly at `at`, which must be a character boundary,
+// Whether the pattern matches all of `text`.
+[[nodiscard]] bool matches_whole(const search_pattern& pattern, std::string_view text) noexcept;
+
+// The LONGEST match starting exactly at `at` - of an extended pattern the one
+// extended_pattern::match_end takes - which must be a character boundary,
 // or no_match. `text_ascii` is is_ascii_text(text).
 [[nodiscard]] size_t match_longest_at(const search_pattern& pattern, std::string_view text,
                                       size_t at, bool text_ascii) noexcept;

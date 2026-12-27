@@ -375,15 +375,22 @@ TEST(ZPattern, WholeMatchFlag) {
 	EXPECT_EQ(caps.match_end, 2u);
 }
 
-TEST(ZPattern, EndsGiveShortestAndLongest) {
+TEST(ZPattern, TheEndIsTheShortestOrTheFirstFound) {
 	extended_pattern p;
 	ASSERT_TRUE(p.compile("(*_)(#c2)", kExtended));
-	const auto e = p.match_ends("1_2_3_4_", 0, 8);
-	EXPECT_EQ(e.shortest, 4u);
-	EXPECT_EQ(e.longest, 8u);
+	EXPECT_EQ(p.match_end("1_2_3_4_", 0, 8, true), 4u);
+	EXPECT_EQ(p.match_end("1_2_3_4_", 0, 8, false), 8u);
 	ASSERT_TRUE(p.compile("s#", kExtended));
-	const auto s = p.match_ends("pws", 3, 3);
-	EXPECT_EQ(s.shortest, 3u);
+	EXPECT_EQ(p.match_end("pws", 3, 3, true), 3u);
+	// zsh takes the first alternative that matches, bash the longest (#347).
+	ASSERT_TRUE(p.compile("(a|ab)", pattern_groups));
+	EXPECT_EQ(p.match_end("xab", 1, 3, false), 2u);
+	EXPECT_EQ(p.match_end("xab", 0, 3, false), extended_pattern::no_end);
+	ASSERT_TRUE(p.compile("(ab|a)", pattern_groups));
+	EXPECT_EQ(p.match_end("xab", 1, 3, false), 3u);
+	EXPECT_EQ(p.match_end("xab", 1, 3, true), 2u);
+	ASSERT_TRUE(p.compile("@(a|ab)", pattern_ksh | pattern_bash));
+	EXPECT_EQ(p.match_end("xab", 1, 3, false), 3u);
 }
 
 TEST(ZPattern, PeriodIsSpecialForWildcardsOnly) {

@@ -97,15 +97,13 @@ public:
 		return match(text, 0, text.size(), false, nullptr);
 	}
 
-	// Every END a match starting at `from` can reach, at most `to`: the
-	// shortest and the longest, or no_end when there is none. For a trim and a
-	// search, which want one of the two.
+	// Where the match starting at `from` ends, at most at `to`, or no_end. For
+	// a trim and a search. The shortest is that. The long one is zsh's: the
+	// FIRST the walk reaches, alternatives in order and repeats greedy, so
+	// `${x##(a|ab)}` takes `a` from `ab` (#347). bash's is the longest there is.
 	static constexpr size_t no_end = static_cast<size_t>(-1);
-	struct ends {
-		size_t shortest = no_end;
-		size_t longest = no_end;
-	};
-	[[nodiscard]] ends match_ends(std::string_view text, size_t from, size_t to) const noexcept;
+	[[nodiscard]] size_t match_end(std::string_view text, size_t from, size_t to,
+	                               bool shortest) const noexcept;
 
 	[[nodiscard]] bool wants_captures() const noexcept { return _backrefs || _whole; }
 	[[nodiscard]] bool numbered_groups() const noexcept { return _groups != 0; }
@@ -138,6 +136,7 @@ private:
 	unsigned _groups = 0;
 	bool _backrefs = false;
 	bool _whole = false;
+	bool _longest = false;  // bash's reading: the longest end, not the first
 	bool _too_big = false;
 
 	// Scratch, kept between matches so a directory scan allocates once.

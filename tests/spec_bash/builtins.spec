@@ -40,3 +40,6 @@ x="1 2"; B=($x "a b"   'c') printenv B; echo "[${B[*]}]"; f() { echo "$B|${#B[@]
 
 --- subscripts given to unset, declare and read are expanded once more (#469)
 declare -A A; key='a b'; A[$key]=1 A['$key']=2; unset 'A[$key]'; echo "${!A[@]}"; unset "A[\\\$key]"; declare 'A["y y"]=1'; read 'A[$key]' <<< r; echo "${A['y y']}${A[$key]}${#A[@]}"; a=(1 2 3); i=1; unset 'a[$i]' 'a["2"]'; echo ${a[@]}
+
+--- a lone - is an operand, not the end of the options as in zsh (#347)
+echo l | { read - a; echo $?; } 2>/dev/null; umask - 022 2>/dev/null; echo $?; alias - x=1 2>/dev/null; echo $?

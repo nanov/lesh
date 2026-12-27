@@ -28,11 +28,12 @@ struct alias_letters {
 };
 
 // The first operand, or null with the refusal reported.
-char** read_letters(std::string_view who, char** argv, std::string_view known, alias_letters& o) {
+char** read_letters(const shell_state& state, std::string_view who, char** argv,
+                    std::string_view known, alias_letters& o) {
 	char** at = argv + 1;
 	for (; *at != nullptr; ++at) {
 		const std::string_view word{*at};
-		if (word == "--")
+		if (ends_options(state, *at))
 			return at + 1;
 		if (word.size() < 2 || (word[0] != '-' && word[0] != '+'))
 			break;
@@ -62,7 +63,7 @@ char** read_letters(std::string_view who, char** argv, std::string_view known, a
 builtin_result zsh_alias(shell_state& state, char** argv) {
 	constexpr std::string_view who{"alias"};
 	alias_letters o;
-	char** at = read_letters(who, argv, "Lmrgs+", o);
+	char** at = read_letters(state, who, argv, "Lmrgs+", o);
 	if (at == nullptr)
 		return kFailed;
 	if (o.global + o.regular + o.suffix > 1) {
@@ -136,7 +137,7 @@ builtin_result zsh_alias(shell_state& state, char** argv) {
 builtin_result zsh_unalias(shell_state& state, char** argv) {
 	constexpr std::string_view who{"unalias"};
 	alias_letters o;
-	char** at = read_letters(who, argv, "ams", o);
+	char** at = read_letters(state, who, argv, "ams", o);
 	if (at == nullptr)
 		return kFailed;
 	if (o.all) {

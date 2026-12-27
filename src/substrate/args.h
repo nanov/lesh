@@ -897,6 +897,7 @@ struct cursor {
 	char** argv = nullptr;
 	std::size_t word = 1;   // argv index; argv[0] is the utility's own name
 	std::size_t letter = 1; // index into argv[word]; 1 is just past the sigil
+	bool dash_ends = false; // a lone `-` ends the options as `--` does (zsh)
 };
 
 enum class step_kind : std::uint8_t { done, matched, failed };
@@ -1014,12 +1015,15 @@ struct step {
 				++c.word; // consumed: the operands begin after it
 				return step{};
 			}
-			// A lone `-` is an operand - cd's OLDPWD, trap's reset action - and a
-			// word starting with neither sigil ends the options. POSIX does not
+			// A lone `-` is an operand - cd's OLDPWD, trap's reset action - unless
+			// the caller reads it zsh's way, as another `--`. A word starting with neither sigil ends the options. POSIX does not
 			// permute: everything from here on is an operand.
 			// Length first: an empty word (`cd ''`) has no [0] to read.
-			if (word.size() < 2)
+			if (word.size() < 2) {
+				if (c.dash_ends && word == "-")
+					++c.word;
 				return step{};
+			}
 			const bool sigil = word[0] == '-' || (word[0] == '+' && admits_plus(rows));
 			if (!sigil)
 				return step{};
@@ -1107,18 +1111,20 @@ namespace detail {
 // compiled once for the program rather than once per utility - the property that
 // separates this design from every templated option library the note measured.
 [[nodiscard]] scan_result parse_core(std::span<const option> rows, leading_numeric_hook leading,
-                                     char** argv, void* into) noexcept;
+                                     char** argv, void* into, bool dash_ends = false) noexcept;
 
 } // namespace detail
 
 // `auto r = args::parse(kCd, argv);`
 //
 // A thin typed wrapper: it names the struct, hands the core a pointer to it, and
-// gets out of the way. `argv` is the utility's own, argv[0] included.
+// gets out of the way. `argv` is the utility's own, argv[0] included. With
+// `dash_ends` a lone `-` ends the options too.
 template <class T, std::size_t N>
-[[nodiscard]] result<T> parse(const spec_table<T, N>& s, char** argv) noexcept {
+[[nodiscard]] result<T> parse(const spec_table<T, N>& s, char** argv,
+                              bool dash_ends = false) noexcept {
 	result<T> out;
-	const scan_result r = detail::parse_core(s.view(), s.leading, argv, &out.opts);
+	const scan_result r = detail::parse_core(s.view(), s.leading, argv, &out.opts, dash_ends);
 	out.rest = r.rest;
 	out.err = r.err;
 	return out;

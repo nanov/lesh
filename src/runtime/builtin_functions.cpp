@@ -324,7 +324,7 @@ builtin_result typeset_functions(shell_state& state, char** argv) {
 	size_t i = 1;
 	for (; argv[i] != nullptr; ++i) {
 		const std::string_view word{argv[i]};
-		if (word == "--") {
+		if (ends_options(state, argv[i])) {
 			++i;
 			break;
 		}
@@ -458,7 +458,7 @@ builtin_result builtin_whence(shell_state& state, char** argv) {
 	size_t i = 1;
 	for (; argv[i] != nullptr; ++i) {
 		const std::string_view word{argv[i]};
-		if (word == "--") {
+		if (ends_options(state, argv[i])) {
 			++i;
 			break;
 		}

@@ -399,7 +399,7 @@ namespace detail {
 // conformance fails the build before it reaches a test - and everything here is
 // the store the grammar cannot do at compile time.
 scan_result parse_core(std::span<const option> rows, leading_numeric_hook leading, char** argv,
-                       void* into) noexcept {
+                       void* into, bool dash_ends) noexcept {
 	// THE OBSOLETE LEADING-NUMERIC WORD, BEFORE THE GRAMMAR SEES IT (#178). The
 	// gate is here rather than in the hook so that every spec that declares one is
 	// consulted under the same rule, and so that a spec that declares none pays a
@@ -414,7 +414,7 @@ scan_result parse_core(std::span<const option> rows, leading_numeric_hook leadin
 			first = 2; // consumed: the ordinary grammar starts after it
 		}
 	}
-	cursor c{argv, first, 1};
+	cursor c{argv, first, 1, dash_ends};
 	while (true) {
 		const step s = next(c, rows);
 		if (s.what == step_kind::failed)

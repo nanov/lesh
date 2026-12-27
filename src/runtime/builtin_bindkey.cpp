@@ -359,7 +359,7 @@ builtin_result bindkey_keymaps(shell_state& state, const binding_console& consol
 } // namespace
 
 builtin_result builtin_bindkey(shell_state& state, char** argv) {
-	const auto parsed = args::parse(kBindkey, argv);
+	const auto parsed = args::parse(kBindkey, argv, state.like_zsh());
 	if (parsed.err)
 		return {report_option_error("bindkey", parsed.err)};
 	const bindkey_opts& o = parsed.opts;
@@ -668,10 +668,14 @@ builtin_result builtin_zle(shell_state& state, char** argv) {
 	char** at = argv + 1;
 	const std::string_view first = *at != nullptr ? std::string_view{*at} : std::string_view{};
 	binding_console* const console = state.console();
+	// `zle - WIDGET` calls it.
+	if (first == "-" && at[1] != nullptr && ends_options(state, *at))
+		return zle_in_widget(state, at + 1);
+	if (first.size() == 2 && std::strchr("NADl", first[1]) != nullptr && first[0] == '-' &&
+	    at[1] != nullptr && ends_options(state, at[1]))
+		++at;
 
 	if (first == "-N") {
-		if (at[1] != nullptr && std::string_view{at[1]} == "--")
-			++at;
 		if (at[1] == nullptr) {
 			report("zle: not enough arguments for -N");
 			return failed();

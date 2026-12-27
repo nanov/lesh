@@ -1313,6 +1313,8 @@ builtin_result builtin_pcre(shell_state& state, char** argv);
 [[nodiscard]] int match_pcre_condition(shell_state& state, std::string_view text,
                                        std::string_view pattern);
 [[nodiscard]] bool has_pcre();
+// For the tests: from now on libpcre2 only, or the usual choice again.
+[[nodiscard]] bool use_pcre2(bool on);
 // zsh/zutil's `zregexparse`. `run` runs code and gives its status; false when
 // the code left - `return`, `exit`, an abandoned command.
 [[nodiscard]] int run_zregexparse(shell_state& state, char** argv,
@@ -1719,6 +1721,19 @@ struct builtin_lookup {
 // utilities that POSIX says have no grammar to fit.
 [[nodiscard]] constexpr size_t first_operand(char* const* argv) noexcept {
 	return argv[1] != nullptr && std::string_view{argv[1]} == "--" ? 2 : 1;
+}
+
+// zsh ends a builtin's options at a lone `-` as at `--` (#347), and so do the
+// lesh and zsh presets. Not for a builtin without options (`wait`, `return`,
+// `eval`), nor for `cd`, `pushd`, `popd`, `kill`, `trap` and `ulimit`, which
+// read `-` themselves. `args::parse` takes the same rule as its last argument;
+// these two are for the loops of a builtin's own.
+[[nodiscard]] inline bool ends_options(const shell_state& state, const char* word) noexcept {
+	return word[0] == '-' &&
+	       ((word[1] == '-' && word[2] == '\0') || (word[1] == '\0' && state.like_zsh()));
+}
+[[nodiscard]] inline bool is_option_word(const shell_state& state, const char* word) noexcept {
+	return word != nullptr && word[0] == '-' && (word[1] != '\0' || state.like_zsh());
 }
 
 // A NUMERIC OPERAND A BUILTIN WILL NOT TAKE. Reports it and answers the status to

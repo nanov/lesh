@@ -236,6 +236,7 @@ add_library(lesh_leshtl INTERFACE
 	src/leshtl/insertion_map.h
 	src/leshtl/libcpp_config.h
 	src/leshtl/memory_limit.h
+	src/leshtl/merge_sort.h
 	src/leshtl/name_table.h
 	src/leshtl/nul_terminated.h
 	src/leshtl/small_string.h

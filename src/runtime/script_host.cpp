@@ -3,6 +3,7 @@
 #include "runtime/builtins.h"
 #include "runtime/signals.h"
 #include "runtime/zsh_options.h"
+#include "substrate/collate.h"
 #include "substrate/numeric.h"
 
 #include <cerrno>
@@ -316,6 +317,7 @@ void reset_process_for_fresh_image() noexcept {
 	forget_pending_signals();
 	forget_scheduled();
 	forget_ptys();
+	collate::forget_categories();
 	zsh_opt::patterns_off = 0;
 
 	// stdio: whatever the parent left in a buffer was flushed before the fork,

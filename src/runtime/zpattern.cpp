@@ -587,6 +587,7 @@ bool extended_pattern::compile(std::string_view pattern, uint8_t dialect) noexce
 	_groups = ps.groups;
 	_backrefs = ps.any_backrefs;
 	_whole = ps.whole;
+	_longest = (dialect & pattern_bash) != 0;
 	if (_too_big) {
 		_nodes.clear();
 		return false;
@@ -603,7 +604,8 @@ struct extended_pattern::context {
 	size_t width;    // limit - base + 1
 	size_t visited;  // this context's first word in _visited
 	size_t ends;     // and in _ends, when recording
-	bool record;     // collect every end rather than accept one
+	bool record;     // take any end rather than `limit` alone
+	size_t* first;   // recording: where the first end goes, or null to collect them all
 	bool period;
 	bool ascii;
 };
@@ -684,6 +686,11 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 			switch (x.what) {
 				case node::kind::end:
 					if (c.record) {
+						if (c.first != nullptr) {
+							*c.first = pos;
+							_stack.resize(stack_base);
+							return true;
+						}
 						const size_t e = pos - c.base;
 						_ends[c.ends + e / 64] |= uint64_t{1} << (e % 64);
 						break;
@@ -786,7 +793,7 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 					const size_t width = c.limit - pos + 1;
 					region visited(_visited, _nodes.size() * width);
 					region ends(_ends, width);
-					context sub{text, pos, c.limit, width, visited.at, ends.at, true, c.period, c.ascii};
+					context sub{text, pos, c.limit, width, visited.at, ends.at, true, nullptr, c.period, c.ascii};
 					std::ignore = run(sub, x.alt, pos);
 					// ...that no exclusion also matches, the longest tried first.
 					for (size_t e = 0; e < width; ++e) {
@@ -796,7 +803,7 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 						for (uint64_t k = 0; k < x.high && !excluded; ++k) {
 							const size_t w = e + 1;
 							region seen(_visited, _nodes.size() * w);
-							context check{text, pos, pos + e, w, seen.at, 0, false, false, c.ascii};
+							context check{text, pos, pos + e, w, seen.at, 0, false, nullptr, false, c.ascii};
 							excluded = run(check, _exclusions[x.low + k], pos);
 						}
 						if (!excluded)
@@ -823,7 +830,7 @@ bool extended_pattern::match(std::string_view text, size_t from, size_t to, bool
 	const size_t width = to - from + 1;
 	region visited(_visited, _nodes.size() * width);
 	const bool ascii = pattern_detail::ascii(text);
-	context c{text, from, to, width, visited.at, 0, false, period_is_special, ascii};
+	context c{text, from, to, width, visited.at, 0, false, nullptr, period_is_special, ascii};
 	const uint32_t log_base = static_cast<uint32_t>(_log.size());
 	const bool matched = run(c, _start, from);
 	_log.resize(log_base);
@@ -843,23 +850,30 @@ bool extended_pattern::match(std::string_view text, size_t from, size_t to, bool
 	return matched;
 }
 
-extended_pattern::ends extended_pattern::match_ends(std::string_view text, size_t from,
-                                                     size_t to) const noexcept {
-	ends out;
+size_t extended_pattern::match_end(std::string_view text, size_t from, size_t to,
+                                   bool shortest) const noexcept {
+	size_t out = no_end;
 	if (_nodes.empty())
 		return out;
 	const size_t width = to - from + 1;
 	region visited(_visited, _nodes.size() * width);
-	region found(_ends, width);
 	const bool ascii = pattern_detail::ascii(text);
-	context c{text, from, to, width, visited.at, found.at, true, false, ascii};
+	if (!shortest && !_longest) {
+		context c{text, from, to, width, visited.at, 0, true, &out, false, ascii};
+		const uint32_t log_base = static_cast<uint32_t>(_log.size());
+		std::ignore = run(c, _start, from);
+		_log.resize(log_base);
+		return out;
+	}
+	region found(_ends, width);
+	context c{text, from, to, width, visited.at, found.at, true, nullptr, false, ascii};
 	std::ignore = run(c, _start, from);
 	for (size_t e = 0; e < width; ++e) {
 		if ((_ends[found.at + e / 64] & (uint64_t{1} << (e % 64))) == 0)
 			continue;
-		if (out.shortest == no_end)
-			out.shortest = from + e;
-		out.longest = from + e;
+		out = from + e;
+		if (shortest)
+			break;
 	}
 	return out;
 }

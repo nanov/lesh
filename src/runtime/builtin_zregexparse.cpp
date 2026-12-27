@@ -214,8 +214,8 @@ int run_zregexparse(shell_state& state, char** argv, bool (*run)(void*, std::str
                     void* ctx) {
 	bool completing = false;
 	char** args = argv + 1;
-	for (; *args != nullptr && (*args)[0] == '-' && (*args)[1] != '\0'; ++args) {
-		if (std::strcmp(*args, "--") == 0) {
+	for (; is_option_word(state, *args); ++args) {
+		if (ends_options(state, *args)) {
 			++args;
 			break;
 		}

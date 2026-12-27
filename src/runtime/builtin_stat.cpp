@@ -119,9 +119,10 @@ private:
 	}
 
 	bool options(char**& at) {
+		bool ended = false;  // by `-`, which `--` is not
 		for (bool open = true; *at != nullptr; ++at) {
 			const char* c = *at;
-			if (*c == '+') {
+			if (*c == '+' && !ended) {
 				if (_o.element != all || _element_given)
 					return true;
 				if (!element(c + 1))
@@ -137,6 +138,7 @@ private:
 			++c;
 			if (*c == '\0' || (*c == '-' && c[1] == '\0')) {
 				open = false;
+				ended = *c == '\0';
 				continue;
 			}
 			for (; *c != '\0'; ++c) {

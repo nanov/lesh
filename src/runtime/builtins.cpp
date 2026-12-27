@@ -241,7 +241,7 @@ tl::string physical_for_pwd(shell_state& state) {
 // that moved the shell and could not record it - `pwd` kept printing the directory
 // the shell had left (#51).
 builtin_result builtin_pwd(shell_state& state, char** argv) {
-	const auto parsed = args::parse(kPwd, argv);
+	const auto parsed = args::parse(kPwd, argv, state.like_zsh());
 	if (parsed.err)
 		return {report_option_error("pwd", parsed.err)};
 	if (zsh_refuses_count(state, "pwd", parsed.rest, 0, 0)) [[unlikely]]
@@ -1670,8 +1670,8 @@ builtin_result builtin_dirs(shell_state& state, char** argv) {
 		return bash_dirs(state, argv);
 	bool full = false, lines = false, numbered = false;
 	size_t i = 1;
-	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
-		if (std::strcmp(argv[i], "--") == 0) {
+	for (; is_option_word(state, argv[i]); ++i) {
+		if (ends_options(state, argv[i])) {
 			++i;
 			break;
 		}
@@ -2088,7 +2088,11 @@ builtin_result builtin_ttyctl(shell_state& state, char** argv) {
 	static bool frozen = false;
 	bool asked = true;
 	char** at = argv + 1;
-	for (; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0'; ++at) {
+	for (; is_option_word(state, *at); ++at) {
+		if (ends_options(state, *at)) {
+			++at;
+			break;
+		}
 		for (const char* c = *at + 1; *c != '\0'; ++c) {
 			if (*c != 'f' && *c != 'u') {
 				report_zsh("ttyctl", "bad option: -%c", *c);
@@ -2181,7 +2185,8 @@ bool wants_typeset(shell_state& state, char** argv) {
 	// zsh's `export` alone lists `name=value`, as its typeset does.
 	// `-p` adds the `export`.
 	if (state.like_zsh() &&
-	    (argv[1] == nullptr || (std::strcmp(argv[1], "-p") == 0 && argv[2] == nullptr)))
+	    (argv[1] == nullptr || std::strcmp(argv[1], "-") == 0 ||
+	     (std::strcmp(argv[1], "-p") == 0 && argv[2] == nullptr)))
 		return true;
 	for (const auto& op : state.declaration_operands())
 		for (size_t i = 1; argv[i] != nullptr; ++i)
@@ -2227,7 +2232,7 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 	// `--` ends the options: readonly-p.tst's 'separator preceding operand' is
 	// `readonly -- a=foo`, which without it assigned to a name of `--`. The table
 	// answers that once, for every utility, rather than once per loop.
-	const auto parsed = args::parse(kDeclaration, argv);
+	const auto parsed = args::parse(kDeclaration, argv, state.like_zsh());
 	if (parsed.err)
 		return {report_option_error(keyword, parsed.err)};
 	const bool print_only = parsed.opts.print_only;
@@ -2487,7 +2492,7 @@ static builtin_result builtin_builtin(shell_state& state, char** argv) {
 }
 
 builtin_result builtin_unset(shell_state& state, char** argv) {
-	const auto parsed = args::parse(kUnset, argv);
+	const auto parsed = args::parse(kUnset, argv, state.like_zsh());
 	if (parsed.err)
 		return {report_option_error("unset", parsed.err)};
 	size_t i = static_cast<size_t>(parsed.rest - argv);
@@ -4980,7 +4985,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// `-k 3`: the count stands before the options while they are parsed.
 	if (apart != 0) [[unlikely]]
 		std::rotate(argv + 1, argv + apart, argv + apart + 1);
-	auto parsed = args::parse(kRead, apart != 0 ? argv + 1 : argv);
+	auto parsed = args::parse(kRead, apart != 0 ? argv + 1 : argv, like_zsh);
 	if (apart != 0) [[unlikely]]
 		std::rotate(argv + 1, argv + 2, argv + apart + 1);
 	if (timeout_letter != nullptr) [[unlikely]]
@@ -6719,9 +6724,9 @@ constexpr builtin_result kShiftRefused{1, control_flow::normal, 1, failure_kind:
 [[gnu::cold]] builtin_result zsh_shift(shell_state& state, char** argv) {
 	bool pop = false;
 	size_t at = 1;
-	for (; argv[at] != nullptr && argv[at][0] == '-' && argv[at][1] != '\0'; ++at) {
+	for (; is_option_word(state, argv[at]); ++at) {
 		const std::string_view word{argv[at]};
-		if (word == "--") {
+		if (ends_options(state, argv[at])) {
 			++at;
 			break;
 		}

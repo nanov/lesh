@@ -52,6 +52,10 @@ LANG=en_US.UTF-8; p en; LC_ALL=de_DE.UTF-8; p de; unset LC_ALL; p unset; LC_TIME
 LC_ALL=C; p C; LC_ALL=; f() { local LC_ALL=de_DE.UTF-8; p local }; f; p after; LC_ALL=fr_FR.UTF-8 p prefix; p after
 LANG=de_DE.ISO8859-1; LC_NUMERIC=en_US.UTF-8; p mix; ( LC_ALL=es_ES.UTF-8; p sub ); x=$(LC_ALL=es_ES.UTF-8; p sub); print -r -- $x; p end; for k in DAY_2 CODESET DAY_3; print $langinfo[$k]
 
+--- a locale the system does not have changes nothing in $langinfo (#498)
+zmodload zsh/langinfo; p() { print -r -- "$1 $langinfo[CODESET] $langinfo[DAY_1]" }; p start; LC_ALL=zz_ZZ.x; p missing; LC_ALL=de_DE.UTF-8; p de; LC_ALL=zz; p kept
+f() { local LC_ALL=qq; p local }; f; LC_ALL=C; p C; LC_ALL=zz; p kept; unset LC_ALL; p unset; LANG=de_DE.UTF-8; p lang; LC_TIME=zz; p time; LC_CTYPE=en_US.ISO8859-1; p ctype; unset LC_CTYPE; p unset
+
 --- $terminfo
 TERM=xterm; print ${#terminfo} ${(t)terminfo} ${+terminfo[nope]} $terminfo[am] $terminfo[hs] $terminfo[colors] ${(qqqq)terminfo[khome]} ${(qqqq)terminfo[kcuu1]} ${(qqqq)terminfo[kUP5]} ${(qqqq)terminfo[flash]}; (terminfo[x]=1; print no)
 

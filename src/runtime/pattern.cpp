@@ -272,7 +272,7 @@ constexpr std::array<bool, 256> kSpecialByte = [] {
 // patterns and can blow the stack on input a user can type; this remembers the
 // last `*` and resumes there instead, which is linear in practice.
 [[gnu::always_inline]] inline bool match_bytes(std::string_view pattern, std::string_view text,
-                                              bool period_is_special) {
+                                              bool period_is_special, bool* grouped = nullptr) {
 	size_t p = 0, t = 0;
 	size_t star_p = std::string_view::npos, star_t = 0;
 
@@ -316,6 +316,8 @@ constexpr std::array<bool, 256> kSpecialByte = [] {
 					continue;
 				}
 			} else if (pc == '(') {
+				if (grouped != nullptr)
+					*grouped = true;
 				return match_groups(pattern, text, period_is_special);
 			} else if (p + 1 < pattern.size()) {  // a backslash
 				if (pattern[p + 1] == text[t]) {
@@ -343,8 +345,11 @@ constexpr std::array<bool, 256> kSpecialByte = [] {
 	// Trailing '*'s can match the empty string.
 	while (p < pattern.size() && pattern[p] == '*')
 		++p;
-	if (p < pattern.size() && pattern[p] == '(') [[unlikely]]
+	if (p < pattern.size() && pattern[p] == '(') [[unlikely]] {
+		if (grouped != nullptr)
+			*grouped = true;
 		return match_groups(pattern, text, period_is_special);
+	}
 	return p == pattern.size();
 }
 
@@ -932,9 +937,9 @@ bool pattern_match_dialect(std::string_view pattern, std::string_view text, bool
 	return e != nullptr && e->match(text, 0, text.size(), period_is_special, caps);
 }
 
-// The trims on the extended engine: a prefix is one pass collecting every end
-// from the start; a suffix tries each start, from the end inwards for the
-// shortest and from the start for the longest.
+// The trims on the extended engine: a prefix is one pass from the start; a
+// suffix tries each start, from the end inwards for the shortest and from the
+// start for the longest.
 size_t match_affix_dialect(std::string_view pattern, std::string_view text, bool prefix,
                            bool longest, uint8_t dialect, pattern_captures* caps) noexcept {
 	if (!needs_extended(pattern, dialect))
@@ -943,8 +948,7 @@ size_t match_affix_dialect(std::string_view pattern, std::string_view text, bool
 	if (e == nullptr)
 		return no_match;
 	if (prefix) {
-		const extended_pattern::ends ends = e->match_ends(text, 0, text.size());
-		const size_t end = longest ? ends.longest : ends.shortest;
+		const size_t end = e->match_end(text, 0, text.size(), !longest);
 		if (end == extended_pattern::no_end)
 			return no_match;
 		if (caps != nullptr && e->wants_captures())
@@ -1020,6 +1024,22 @@ struct plain_affix {
 
 } // namespace
 
+// Of a pattern with a group or a repeat zsh takes the match it finds first, not
+// the longest one (#347).
+size_t first_end(std::string_view pattern, std::string_view text, size_t at, size_t longest,
+                 uint8_t dialect) noexcept {
+	// Under shglob a `(` is itself.
+	if (zsh_opt::shell_flags == nullptr ||
+	    (*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::shglob)) == 0)
+		dialect |= pattern_groups;
+	if (!needs_extended(pattern, dialect))
+		return longest;
+	const extended_pattern* const e = extended_cached(pattern, dialect);
+	const size_t end =
+		e == nullptr ? extended_pattern::no_end : e->match_end(text, at, text.size(), false);
+	return end == extended_pattern::no_end ? longest : end;
+}
+
 // Both trims try every split point - shortest wants the first hit, longest the
 // last, and both must consider zero length because `*` matches empty. On ASCII
 // every byte is a split point; otherwise only character boundaries are, found
@@ -1042,8 +1062,9 @@ size_t match_prefix(std::string_view pattern, std::string_view text, bool longes
 	if (both_ascii(pattern, text)) {
 		for (size_t n = 0; n <= text.size(); ++n) {
 			const size_t len = longest ? text.size() - n : n;
-			if (match_bytes(pattern, text.substr(0, len), false))
-				return len;
+			bool grouped = false;
+			if (match_bytes(pattern, text.substr(0, len), false, &grouped))
+				return grouped && longest ? first_end(pattern, text, 0, len) : len;
 		}
 		return no_match;
 	}
@@ -1051,7 +1072,9 @@ size_t match_prefix(std::string_view pattern, std::string_view text, bool longes
 	size_t len = longest ? text.size() : 0;
 	for (;;) {
 		if (match_characters(pattern, text, len, false))
-			return len;
+			return longest && pattern.find('(') != std::string_view::npos
+			           ? first_end(pattern, text, 0, len)
+			           : len;
 		if (longest) {
 			if (len == 0)
 				return no_match;
@@ -1339,13 +1362,13 @@ search_pattern prepare_search(std::string_view pattern, char* scratch, uint8_t d
 
 namespace {
 
-// The longest match of an extended pattern starting at `at`, as a length.
-size_t extended_longest_at(const search_pattern& p, std::string_view text, size_t at) noexcept {
+// The match of an extended pattern starting at `at`, as a length.
+size_t extended_length_at(const search_pattern& p, std::string_view text, size_t at) noexcept {
 	const extended_pattern* e = extended_cached(p.text, p.dialect);
 	if (e == nullptr)
 		return no_match;
-	const extended_pattern::ends ends = e->match_ends(text, at, text.size());
-	return ends.longest == extended_pattern::no_end ? no_match : ends.longest - at;
+	const size_t end = e->match_end(text, at, text.size(), false);
+	return end == extended_pattern::no_end ? no_match : end - at;
 }
 
 } // namespace
@@ -1360,10 +1383,17 @@ bool search_captures(const search_pattern& p, std::string_view text, size_t star
 	return e->match(text, start, end, false, &caps);
 }
 
+bool matches_whole(const search_pattern& p, std::string_view text) noexcept {
+	if (!p.extended)
+		return pattern_match(p.text, text);
+	const extended_pattern* const e = extended_cached(p.text, p.dialect);
+	return e != nullptr && e->match(text);
+}
+
 size_t match_longest_at(const search_pattern& p, std::string_view text, size_t at,
                         bool text_ascii) noexcept {
 	if (p.extended) [[unlikely]]
-		return extended_longest_at(p, text, at);
+		return extended_length_at(p, text, at);
 	if (p.is_literal)
 		return text.substr(at).starts_with(p.literal) ? p.literal.size() : no_match;
 
@@ -1406,7 +1436,7 @@ match_span find_longest(const search_pattern& p, std::string_view text, size_t f
                         bool text_ascii) noexcept {
 	if (p.extended) [[unlikely]] {
 		for (size_t at = from; at <= text.size();) {
-			const size_t len = extended_longest_at(p, text, at);
+			const size_t len = extended_length_at(p, text, at);
 			if (len != no_match)
 				return {at, len};
 			if (at == text.size())

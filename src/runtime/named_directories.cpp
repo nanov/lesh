@@ -415,9 +415,9 @@ builtin_result builtin_unhash(shell_state& state, char** argv) {
 	char table = functions ? 'f' : 'c';
 	bool match = false;
 	size_t i = 1;
-	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
+	for (; is_option_word(state, argv[i]); ++i) {
 		const std::string_view word{argv[i]};
-		if (word == "--") {
+		if (ends_options(state, argv[i])) {
 			++i;
 			break;
 		}

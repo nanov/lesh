@@ -21,6 +21,7 @@
 
 #include "leshtl/decimal.h"
 #include "leshtl/find_byte.h"
+#include "leshtl/merge_sort.h"
 #include "syntax/lexer.h"
 
 #include <algorithm>
@@ -643,10 +644,11 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 // copy every byte twice. `sink` is called at least once, so an empty result
 // still reaches it.
 //
-// At each position the LONGEST match wins, and the search resumes after it: the
-// replacement is never rescanned, so `${x//a/aa}` terminates. An empty match
-// (`${x///X}`, `${x//$empty/X}`) inserts the replacement and steps over one
-// character, and the end of a non-empty value is never a match position - so
+// At each position the LONGEST match wins - in zsh, where the pattern has
+// `(a|b)` or a repeat, the first one found (first_end) - and the search resumes
+// after it: the replacement is never rescanned, so `${x//a/aa}` terminates. An
+// empty match (`${x///X}`, `${x//$empty/X}`) inserts the replacement and steps
+// over one character, and the end of a non-empty value is never a match position - so
 // zsh's `XaXbXc` for `abc`, and its `X` for an empty value. bash substitutes
 // nothing for an empty pattern; zsh is the parity target.
 template <class Sink>
@@ -655,10 +657,7 @@ void substitute(std::string_view value, const search_pattern& pattern, replace_k
 	const bool ascii = pattern.is_literal || is_ascii_text(value);
 	switch (kind) {
 		case replace_kind::whole:
-			if (pattern.extended) [[unlikely]]
-				sink(match_longest_at(pattern, value, 0, ascii) == value.size() ? replacement : value);
-			else
-				sink(pattern_match(pattern.text, value) ? replacement : value);
+			sink(matches_whole(pattern, value) ? replacement : value);
 			return;
 		case replace_kind::prefix: {
 			const size_t n = match_longest_at(pattern, value, 0, ascii);
@@ -1824,6 +1823,13 @@ int64_t expander::subscript_search(const subscript_flags& f, bool list, array_vi
 			bytes = trim_match(f.pattern, rest, true, backwards);
 			if (bytes == no_match)
 				continue;
+			// `(R)` takes the longest match here, whatever a trim takes.
+			if (backwards && f.pattern.find_first_of("(#^~") != std::string_view::npos)
+				for (size_t e = rest.size(); e > bytes; e = grapheme::character_before(rest, e))
+					if (pmatch(f.pattern, rest.substr(0, e))) {
+						bytes = e;
+						break;
+					}
 		}
 		if (--wanted != 0)
 			continue;
@@ -4167,7 +4173,7 @@ std::string_view expander::substitute_captured(std::string_view value,
 	const bool ascii = is_ascii_text(value);
 	switch (kind) {
 		case replace_kind::whole:
-			if (match_longest_at(pattern, value, 0, ascii) == value.size())
+			if (matches_whole(pattern, value))
 				replace(0, value.size());
 			else
 				put(value);
@@ -5322,6 +5328,8 @@ std::string_view expander::match_operator(std::string_view word, std::string_vie
 				stop = best;
 			}
 		}
+		if (start != no_match && longest && may_end_early(pattern)) [[unlikely]]
+			stop = first_end(pattern, word, start, stop, dialect_of(pattern));
 		if (start != no_match)
 			std::ignore = span_match(pattern, word, start, stop, true);
 	}
@@ -5405,7 +5413,9 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
 			if (e >= word.size())
 				break;
 		}
-		return best;
+		return best == no_match || f.substring || !may_end_early(pattern)
+		           ? best
+		           : first_end(pattern, word, s, best, dialect_of(pattern));
 	};
 	switch (kind) {
 		case replace_kind::whole:
@@ -7335,11 +7345,10 @@ operated:
 		words.truncate(kept);
 	}
 	// 19: ordering. The locale's order (#486), which is byte order without one
-	// and under C, and words that compare
-	// equal keep their order, as zsh's do: std::sort over (word, index)
-	// pairs, the index breaking ties, so the order is total and nothing
-	// allocates (std::stable_sort would, and the release link has no
-	// operator new for it).
+	// and under C, and words that compare equal keep their order, as zsh's do:
+	// std::sort over (word, index) pairs, the index breaking ties, so the order
+	// is total and nothing allocates (std::stable_sort would, and the release
+	// link has no operator new for it).
 	if (f.sort && !pattern_join && !one_string && is_array && words.size() > 1) {
 		if (f.sort_index) {
 			if (f.sort_descending)
@@ -7352,7 +7361,9 @@ operated:
 			};
 			const ::locale_t locale = collate::named(collate::sorting_name(
 				[this](std::string_view name, std::string_view& value) { return _params.lookup(name, value); }));
-			tl::arena_array<ranked> order{_pool, words.size()};
+			// Twice the words: the merge sort's spare half.
+			tl::arena_array<ranked> order{_pool, f.sort_numeric && locale != nullptr ? words.size() * 2
+			                                                                         : words.size()};
 			for (size_t i = 0; i < words.size(); ++i) {
 				const std::string_view word = words[i];
 				char* key = nullptr;
@@ -7370,7 +7381,7 @@ operated:
 			const bool fold = f.sort_fold;
 			const bool signed_numbers = f.sort_signed;
 			const bool descending = f.sort_descending;
-			std::sort(order.begin(), order.end(), [&](const ranked& a, const ranked& b) {
+			const auto compare = [&](const ranked& a, const ranked& b) {
 				bool by_number = false;
 				int c = numeric ? compare_numeric(a.word, b.word, fold, signed_numbers, by_number)
 				        : locale != nullptr ? 0
@@ -7379,9 +7390,15 @@ operated:
 				if (locale != nullptr && !by_number)
 					c = collate_values({a.key, a.word.size()}, {b.key, b.word.size()}, locale);
 				if (c == 0)
-					return a.index < b.index;
-				return descending ? c > 0 : c < 0;
-			});
+					return a.index < b.index ? -1 : 1;
+				return descending ? -c : c;
+			};
+			// Numbers and a locale together may be no order at all; see merge_sort.
+			if (numeric && locale != nullptr)
+				tl::merge_sort(order.begin(), order.size(), order.end(), compare);
+			else
+				std::sort(order.begin(), order.end(),
+				          [&](const ranked& a, const ranked& b) { return compare(a, b) < 0; });
 			for (size_t i = 0; i < words.size(); ++i)
 				words[i] = order[i].word;
 		}

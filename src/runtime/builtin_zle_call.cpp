@@ -438,7 +438,7 @@ builtin_result zle_in_widget(shell_state& state, char** at) {
 		return {0};
 	}
 	if (words) {
-		if (at[1] != nullptr && std::string_view{at[1]} == "--")
+		if (at[1] != nullptr && ends_options(state, at[1]))
 			++at;
 		if (at[1] == nullptr) {
 			report_zsh(kZle, "not enough arguments for %.*s", static_cast<int>(first.size()),
@@ -516,9 +516,9 @@ void split_elements(std::string_view text, tl::vector<tl::small_string>& out) {
 }
 
 // The words of `vared`, up to its name. False when it was refused, and said.
-[[nodiscard]] bool parse_vared(char**& at, vared_options& o) {
-	for (; *at != nullptr && (*at)[0] == '-' && (*at)[1] != '\0'; ++at) {
-		if (std::string_view{*at} == "--") {
+[[nodiscard]] bool parse_vared(const shell_state& state, char**& at, vared_options& o) {
+	for (; is_option_word(state, *at); ++at) {
+		if (ends_options(state, *at)) {
 			++at;
 			break;
 		}
@@ -563,7 +563,7 @@ void split_elements(std::string_view text, tl::vector<tl::small_string>& out) {
 builtin_result builtin_vared(shell_state& state, char** argv) {
 	vared_options o;
 	char** at = argv + 1;
-	if (!parse_vared(at, o))
+	if (!parse_vared(state, at, o))
 		return {1};
 	if (at[0] == nullptr || at[1] != nullptr) {
 		report_zsh(kVared, at[0] == nullptr ? "not enough arguments" : "too many arguments");

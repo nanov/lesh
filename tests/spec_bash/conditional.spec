@@ -90,3 +90,7 @@ set -- x y; for x in @ '*' 1 2 3 '1[1]' '@[2]' '*[1]'; do [[ -v $x ]]; echo "$x 
 
 --- [[ -v ]] of an element, and of brackets that do not close (#499)
 a=(1 2); s=x; for x in 'a[' 'a[1' 'a[]' 'a[1]' 'a[9]' 'a[1]x' 'a[1][1]' 'a[@]' 's[0]' 's[1]' 's['; do [[ -v $x ]]; echo "$x $?"; done
+
+--- [[ -v ]] of a hash's [@] is the key @, and of a number with blanks (#347)
+declare -A h=([k]=v) g=([@]=1 [*]=2); for x in 'h[@]' 'h[*]' 'g[@]' 'g[*]' 'h[k]'; do [[ -v $x ]]; echo "$x $?"; done
+set -- x; for x in ' 1' '1 ' ' 1 ' +1 01 $'\t1\n' 2 ' 2' 0x1 1x ' ' '- 1' '+ 1'; do [[ -v $x ]]; echo "$x $?"; done
