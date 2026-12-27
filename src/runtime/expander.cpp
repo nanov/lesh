@@ -3091,7 +3091,20 @@ bool expander::report_unset(std::string_view name, bool arithmetic) noexcept {
 // Worded as the parser words it, from the same table, so `echo $((1` and
 // `echo ${x-$((1}` - the same defect one nesting level apart - do not answer
 // differently depending on which layer noticed.
+//
+// zsh's text is a value read again, by `${(e)x}` or a prompt: a `${` that does
+// not end is its error abort, and in the flag anything else unfinished is
+// nothing, quietly.
 void expander::report_malformed(token_error error) noexcept {
+	if (_options.on(zsh_opt::opt::zshdiagnostics)) {
+		const bool parameter = error == token_error::unterminated_parameter_expansion;
+		if (_evaluating && !parameter)
+			return;
+		report_zsh({}, parameter ? "bad substitution" : "parse error");
+		_zsh_error = true;
+		_fatal_error = true;
+		return;
+	}
 	const char* phrase = syntax::error_phrase(error);
 	report("syntax error: %s",
 	       phrase != nullptr ? phrase : "malformed expansion");
@@ -6965,7 +6978,15 @@ operated:
 			e.mode = lex_mode::here_doc_body;
 			e.in_braces = false;
 			bool array = false;
+			const bool outer = std::exchange(_evaluating, true);
+			const size_t before = evaluated.size();
 			const expansion_status s = expand_to_list(w, e, evaluated, array);
+			_evaluating = outer;
+			if (s == expansion_status::malformed_expansion && !_fatal_error) {
+				evaluated.truncate(before);
+				evaluated.push({});
+				continue;
+			}
 			if (s != expansion_status::ok) {
 				status = s;
 				return true;
