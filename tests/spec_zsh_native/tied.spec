@@ -168,3 +168,6 @@ typeset -T S=l:o:c:a:l arr; typeset -U S; echo $S $arr; typeset -p S arr
 
 --- tying again with a new separator joins the array with it and splits again
 typeset -T V=a+b v; typeset -T V v +; echo $v; typeset -T W w=(a b a b); typeset -UuT W w +; echo $W
+
+--- tied: a NUL separator is listed as an empty one
+typeset -T S=$'l\0o' a $'\0'; typeset -p S a; typeset -T Q=1:2 q; typeset -p Q; typeset -T R=1+2 r +; typeset -p R; typeset -T Z=1 z ''; typeset -p Z

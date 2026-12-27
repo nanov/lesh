@@ -739,7 +739,8 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 		put_value(out, list, style);
 		if (d.separator != ':') {
 			out.put(' ');
-			put_quoted(out, std::string_view{&d.separator, 1});
+			// A NUL is an empty separator, as zsh writes it and as `typeset -T` reads it.
+			put_quoted(out, std::string_view{&d.separator, d.separator == 0 ? size_t{0} : size_t{1}});
 		}
 		out.put('\n');
 		return;
