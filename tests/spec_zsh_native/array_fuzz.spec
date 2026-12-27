@@ -57,3 +57,6 @@ unset 'h[ab]'; h[(e)a]=2; typeset -p h; unset 'h[a]'; h[(Item)]=3; typeset -p h
 
 --- (t) of a parameter named by a sign or a number
 print ${(t)@} ${(t)*} ${(t)?} ${(t)1} ${(t)0} ${(t)-} ${(t)$}
+
+--- character 0 of a scalar is unset
+s=x; print -r -- ${s[0]-a} ${+s[0]} ${s[2]-a} ${+s[2]} ${+s[-2]} ${s[0]:-b}; s=; print -r -- ${s[0]-a} ${s[1]-a}; set -u; print $s[0]; print not reached

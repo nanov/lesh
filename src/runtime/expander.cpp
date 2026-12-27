@@ -2431,6 +2431,8 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 			if (a == 0 && zero_is_first())
 				a = b = 1;
 			else {
+				if (g.a == 0 && k == 0 && given == nullptr)
+					now = state::unset;
 				value = {};
 				continue;
 			}
