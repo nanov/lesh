@@ -54,6 +54,8 @@ KNOWN = [
      "a write at or before the start: zsh prepends, lesh refuses (owner, spec_zsh/arrays.spec)"),
     ("zsh ksh", r"^\w+\[[^]]*\]=\S* p\b", "", "",
      "an element write before a command: lesh refuses (owner, spec_zsh/arrays.spec)"),
+    ("zsh ksh", r"\bprintf .*-v", "assignment to invalid subscript range", "assignment to invalid subscript range",
+     "printf -v to element 0: zsh says the error and ends with 0, lesh with 1"),
 ]
 
 
