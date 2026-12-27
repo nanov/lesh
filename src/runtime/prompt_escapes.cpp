@@ -340,8 +340,8 @@ private:
 			case '!': if (print) put_number(out, static_cast<std::int64_t>(_facts.history)); return true;
 			case 'i': if (print) put_number(out, _facts.lineno); return true;
 			case 'I': if (print) put_number(out, _facts.file_line); return true;
-			case 'N': if (print) out.append(_facts.script); return true;
-			case 'x': if (print) out.append(_facts.file); return true;
+			case 'N': if (print) put_file(_facts.script, arg, out); return true;
+			case 'x': if (print) put_file(_facts.file, arg, out); return true;
 			case 'e': if (print) out.push_back('0'); return true;
 			case 'v': if (print) out.append(psvar(have_arg ? arg : 1)); return true;
 			case 'T': if (print) put_clock("%K:%M", out); return true;
@@ -561,6 +561,17 @@ private:
 				std::strncpy(name, pw->pw_name, sizeof name - 1);
 		}
 		return name;
+	}
+
+	// %N and %x: `%1x` is the last component, as `%1/` is the directory's.
+	static void put_file(std::string_view name, int components, tl::string& out) {
+		if (components == 0) {
+			out.append(name);
+			return;
+		}
+		prompt_facts of;
+		of.pwd = name;
+		put_path(of, components, false, out);
 	}
 
 	// %m (`components` > 0 leading, < 0 trailing, of the dotted name) and %M.

@@ -105,7 +105,7 @@ struct rebase {
 	[[nodiscard]] uint32_t operator()(uint32_t offset) const noexcept {
 		if (offset >= old_size)
 			return offset - old_size + new_size;
-		return offset >= start ? std::min(offset - start, new_size) : 0;
+		return offset >= start ? offset - start : 0;
 	}
 };
 
@@ -256,6 +256,13 @@ owned_subtree* owned_subtree::copy(const syntax::tree& from, node_index root, co
 		start = newline == std::string_view::npos ? 0 : static_cast<uint32_t>(newline + 1);
 		end = std::max(high, low);
 	}
+	// The regions of a growing source (source_feed) begin above its end. A token
+	// may stand at that end, so the copy goes that far.
+	const uint32_t above = from.region_count() == 0 ? old_size : from.region_at(0).base;
+	if (above != old_size) [[unlikely]] {
+		start = low == kNone ? old_size : start;
+		end = old_size;
+	}
 	const uint32_t first_line = from.first_line() + (low == kNone ? 0 : lines.at(start).line - 1);
 
 	// The text: the input slice, then each alias body, then each alias name.
@@ -282,8 +289,6 @@ owned_subtree* owned_subtree::copy(const syntax::tree& from, node_index root, co
 	auto* self = ::new (tl::alloc_or_die(sizeof(owned_subtree)))
 	    owned_subtree(std::move(text), end - start, arena, e.sizes);
 	syntax::tree& into = self->_tree;
-	// Not old_size: the regions of a growing source (source_feed) begin higher.
-	const uint32_t above = from.region_count() == 0 ? old_size : from.region_at(0).base;
 	const rebase bytes{above, end - start, start};
 
 	for (uint32_t i = 0; i < e.sizes.tokens; ++i) {

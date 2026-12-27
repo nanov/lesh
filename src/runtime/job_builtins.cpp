@@ -571,6 +571,8 @@ job* tree_walking_executor::job_named(const job_table* table, const char* who, c
 	if (how == lookup::found)
 		return found;
 	if (style == job_style::zsh) {
+		if (_state.opts().on(zsh_opt::opt::posixbuiltins) && std::strcmp(who, "wait") == 0)
+			return nullptr;  // zsh's `wait` says nothing then
 		if (how == lookup::no_current)
 			report_zsh(who, "no current job");
 		else if (how == lookup::no_previous)

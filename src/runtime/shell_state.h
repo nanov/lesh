@@ -154,9 +154,9 @@ public:
 	[[nodiscard]] std::string_view home_directory() const override;
 	[[nodiscard]] directory_base directory_base_of(std::string_view path,
 	                                               std::string_view home) const override {
-		if (_zsh_tables == nullptr) [[likely]]
-			return {home, {}};
-		return named_base_of(path, home);
+		const directory_base best =
+			_zsh_tables == nullptr ? directory_base{home, {}} : named_base_of(path, home);
+		return names_directories() ? base_by_function(path, best) : best;
 	}
 	[[nodiscard]] bool home_directory_of(std::string_view user,
 	                                     std::string_view& out) const override;
@@ -2325,6 +2325,8 @@ public:
 	// Says which file `name` came from, empty for none: a stub's to come, and
 	// what `functions -c` copied.
 	void set_function_file(std::string_view name, std::string_view file);
+	// `name`'s text is a file's with a header line before it: its lines are the file's.
+	void uncount_header_line(std::string_view name);
 	static_assert(sizeof(function_definition) == 3 * sizeof(void*));
 
 	// A redefinition replaces the previous body, which is what POSIX requires and
@@ -2831,7 +2833,8 @@ public:
 	// and `unset_function`, so the event site asks a flag rather than the
 	// function table.
 	enum class hook_function : std::uint8_t {
-		preexec = 1, precmd = 2, chpwd = 4, periodic = 8, zshexit = 16
+		preexec = 1, precmd = 2, chpwd = 4, periodic = 8, zshexit = 16,
+		zsh_directory_name = 32  // called for a name, not run as a hook (#347)
 	};
 	[[nodiscard]] bool has_hook_function(hook_function which) const noexcept {
 		return (_hook_functions & static_cast<std::uint8_t>(which)) != 0;
@@ -2896,6 +2899,13 @@ public:
 			(void)code;
 			(void)status;
 			return true;
+		}
+		// zsh_directory_name's answer to `d` and a path (#347): the name, and the
+		// length of what it names. Empty for none.
+		virtual void name_of_directory(std::string_view path,
+		                               lesh::tl::vector<lesh::tl::small_string>& answer) {
+			(void)path;
+			(void)answer;
 		}
 		// A function a builtin calls (#488: `zle WIDGET`), with the status it
 		// returned. False when the line is over: `exit`, an interrupt, FUNCNEST.
@@ -3572,6 +3582,12 @@ private:
 	void remember_directory(std::string_view name, std::string_view path,
 	                        directory_source source) const;
 	[[nodiscard]] directory_base named_base_of(std::string_view path, std::string_view home) const;
+	// zsh_directory_name, or what $zsh_directory_name_functions lists.
+	[[nodiscard]] bool names_directories() const {
+		return has_hook(hook_function::zsh_directory_name) && like_zsh();
+	}
+	[[nodiscard, gnu::cold]] directory_base base_by_function(std::string_view path,
+	                                                         directory_base best) const;
 	lesh::tl::name_table<alias_entry> _aliases;
 	bool _suffix_aliases = false;  // `alias -s` was used, ever
 	uint16_t _rare_grammar = 0;    // words_disabled, suffix_aliases and token_aliases
@@ -3635,6 +3651,7 @@ private:
 	[[nodiscard]] bool answer_zsh_array(std::string_view name, parameter_value& out) const;
 	[[nodiscard]] bool answer_calls(std::string_view name, parameter_value& out) const;
 	[[nodiscard]] uint32_t line_of_call(const call_frame& frame) const noexcept;
+	[[nodiscard]] static bool called_from_trap(const call_frame& frame) noexcept;
 	int _status_before_return = 0;
 	uint8_t _gated_builtins = first_gated_builtin();
 	std::array<uint64_t, 2> _disabled_builtins{};  // a bit per registry row

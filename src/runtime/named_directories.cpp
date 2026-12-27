@@ -180,6 +180,29 @@ directory_base shell_state::named_base_of(std::string_view path, std::string_vie
 	return best;
 }
 
+// The function's name for the path wins when it covers more characters than the
+// best of the others saves, as in zsh's finddir.
+directory_base shell_state::base_by_function(std::string_view path, directory_base best) const {
+	static bool asking = false;  // a prompt in the function itself
+	static lesh::tl::string name;
+	if (asking || _hook_runner == nullptr || !path.starts_with('/'))
+		return best;
+	lesh::tl::vector<lesh::tl::small_string> answer;
+	asking = true;
+	_hook_runner->name_of_directory(path, answer);
+	asking = false;
+	if (answer.size() < 2)
+		return best;
+	const size_t covers = scan_digits(answer[1].view(), 10, path.size() + 1).value;
+	const size_t saved = under_directory(path, best.path) ? best.path.size() - best.name.size() : 0;
+	if (covers <= saved || covers > path.size())
+		return best;
+	name.assign("[");
+	name.append(answer[0].view());
+	name += "]";
+	return {path.substr(0, covers), name.view()};
+}
+
 // --- hash -d and unhash ---------------------------------------------------------
 
 namespace {

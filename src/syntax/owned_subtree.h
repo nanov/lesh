@@ -79,6 +79,7 @@ public:
 	// interned file names); 0 for nowhere.
 	[[nodiscard]] uint32_t file() const noexcept { return _tree.file(); }
 	void set_file(uint32_t file) noexcept { _tree.set_file(file); }
+	void set_first_line(uint32_t line) noexcept { _tree.set_first_line(line); }
 	// How many lines above the body a function's name was, for `declare -F`.
 	[[nodiscard]] uint32_t name_above() const noexcept { return _name_above; }
 	void set_name_above(uint32_t lines) noexcept { _name_above = lines; }

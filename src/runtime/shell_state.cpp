@@ -973,6 +973,11 @@ void shell_state::set_function_file(std::string_view name, std::string_view file
 		found->owner->set_file(file.empty() ? 0 : make_origin(file, 0).file);
 }
 
+void shell_state::uncount_header_line(std::string_view name) {
+	if (function_definition* const found = _functions.find(name); found != nullptr)
+		found->owner->set_first_line(found->tree->first_line() - 1);
+}
+
 bool shell_state::set_function_flags(std::string_view name, uint16_t set, uint16_t clear) {
 	note_function_write(name);
 	function_definition* const found = _functions.find(name);
@@ -1164,6 +1169,8 @@ std::uint8_t shell_state::hook_bit(std::string_view name) noexcept {
 		return static_cast<std::uint8_t>(hook_function::periodic);
 	if (name == "zshexit")
 		return static_cast<std::uint8_t>(hook_function::zshexit);
+	if (name == "zsh_directory_name")
+		return static_cast<std::uint8_t>(hook_function::zsh_directory_name);
 	return 0;
 }
 
@@ -1174,6 +1181,7 @@ std::string_view shell_state::hook_name(hook_function which) noexcept {
 		case hook_function::chpwd: return "chpwd";
 		case hook_function::periodic: return "periodic";
 		case hook_function::zshexit: return "zshexit";
+		case hook_function::zsh_directory_name: return "zsh_directory_name";
 	}
 	return {};
 }
@@ -4301,16 +4309,17 @@ shell_state::call_list shell_state::find_call_list(std::string_view name) const 
 	           : call_list::none;
 }
 
+bool shell_state::called_from_trap(const call_frame& frame) noexcept {
+	if (frame.pin.line == 0)
+		return false;
+	uint32_t level = 0;
+	for (const call_frame* f = frame.outer; f != nullptr; f = f->outer)
+		level += f->function != nullptr ? 1 : 0;
+	return frame.pin.level == level;
+}
+
 uint32_t shell_state::line_of_call(const call_frame& frame) const noexcept {
-	// A call from a trap is on the line the trap ran at.
-	if (frame.pin.line != 0) {
-		uint32_t level = 0;
-		for (const call_frame* f = frame.outer; f != nullptr; f = f->outer)
-			level += f->function != nullptr ? 1 : 0;
-		if (frame.pin.level == level)
-			return frame.pin.line - 1;
-	}
-	return line_of(*frame.caller);
+	return called_from_trap(frame) ? frame.pin.line - 1 : line_of(*frame.caller);
 }
 
 void shell_state::push_call_arguments(char* const* args) {

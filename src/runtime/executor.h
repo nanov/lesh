@@ -788,6 +788,8 @@ private:
 	// `name(args)` in arithmetic (#444).
 	glob_reply run_glob_code(std::string_view code, std::string_view name,
 	                         std::string_view context, tl::vector<tl::small_string>& replies);
+	void name_of_directory(std::string_view path,
+	                       tl::vector<tl::small_string>& answer) override;
 	math_call_end run_math_function(const math_function& f,
 	                                std::span<const tl::small_string> args) override;
 	// PROMPT_SUBST and %j (#370), for `runtime/prompt_escapes.cpp`.

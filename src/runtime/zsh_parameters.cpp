@@ -92,10 +92,12 @@ shell_state::traced_place shell_state::place_of(const call_frame& f, zsh_array w
 		        place_of(f, zsh_array::funcfiletrace).line};
 	}
 	const call_frame* const p = shown_frame(f.outer);
-	const uint32_t line = f.caller == nullptr ? 0 : line_of(*f.caller);
+	// A trap ran at a line its caller's origin does not say, counted as $LINENO is.
+	const bool trapped = f.caller != nullptr && called_from_trap(f);
+	const uint32_t line = f.caller == nullptr ? 0 : line_of_call(f);
 	if (p == nullptr)
 		return {_script_name.view(), line};
-	const uint32_t own = p->relative(line);
+	const uint32_t own = trapped ? line : p->relative(line);
 	if (which == zsh_array::functrace || p->what == kind::file)
 		return {p->name, own};
 	const traced_place start = place_of(*p, zsh_array::funcsourcetrace);

@@ -3351,6 +3351,15 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
 	return status == 0 ? glob_reply::keep : glob_reply::drop;
 }
 
+void tree_walking_executor::name_of_directory(std::string_view path,
+                                              tl::vector<tl::small_string>& answer) {
+	static constexpr std::string_view kAsk =
+		"() { local f; for f in zsh_directory_name $zsh_directory_name_functions; do "
+		"(( $+functions[$f] )) && $f d \"$1\" && return; done; return 1 } \"$REPLY\"";
+	if (run_glob_code(kAsk, path, "globqual", answer) != glob_reply::keep)
+		answer.clear();
+}
+
 // What a builtin runs as part of its own work, a style's code (#372): in this
 // shell, `$?` as it was after.
 [[gnu::cold, gnu::noinline]] bool tree_walking_executor::run_in_builtin(std::string_view code,
@@ -6291,7 +6300,10 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 	wrapped.append(text);
 	wrapped.append("\n}");
 	_next_aliases = aliases;
-	return run_source(wrapped, false, own.empty() ? file.view() : kOwnFunctionFile);
+	const int status = run_source(wrapped, false, own.empty() ? file.view() : kOwnFunctionFile);
+	if (_state.like_zsh())
+		_state.uncount_header_line(name);  // `%I` and $funcfiletrace name the file's lines
+	return status;
 }
 
 // The file `name` loads from: `dir/name` for the first directory that has one,
