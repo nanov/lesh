@@ -601,6 +601,9 @@ public:
 	[[nodiscard, gnu::noinline]] expansion_status flagged_write_subscript(
 		std::string_view name, std::string_view interior, int64_t& first, int64_t& last,
 		bool& range) noexcept;
+	// What `$name[...]` is, as one text appended to `out`.
+	[[nodiscard, gnu::noinline, gnu::cold]] expansion_status selected_text(
+		std::string_view name, std::string_view subscripts, tl::string& out) noexcept;
 
 	// True when an expansion reported an error POSIX makes FATAL to a
 	// non-interactive shell: `${x?message}` fired, or `set -u` met an unset

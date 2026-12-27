@@ -581,6 +581,7 @@ private:
 		int64_t index = 0;
 		bool indexed = false;
 		std::string_view key{};  // an associative array's; no data otherwise
+		bool searched = false;   // `key` is `[(I)x]`, flags and all
 	};
 
 	[[nodiscard]] bool zsh() const noexcept { return (_mode & arith_zsh) != 0; }
@@ -685,6 +686,10 @@ private:
 	[[gnu::noinline]] V read_element(const lvalue& lv) noexcept {
 		if (!_live)
 			return {};
+		if constexpr (Wide) {
+			if (lv.searched) [[unlikely]]
+				return read_searched(lv);
+		}
 		bool is_set = true;
 		std::string_view expression;
 		const arith_value value =
@@ -705,6 +710,16 @@ private:
 				return make_real(value.as_double());
 			return value;
 		}
+	}
+
+	[[gnu::cold, gnu::noinline]] V read_searched(const lvalue& lv) noexcept {
+		tl::string found;
+		if (!_vars.read_searched(lv.name, lv.key, found)) {
+			_refused = true;
+			fail("bad subscript");
+			return {};
+		}
+		return found.empty() ? V{} : evaluate_value(found.view());
 	}
 
 	// A VALUE THAT IS NOT A NUMBER, read the way zsh reads it: as an
@@ -972,6 +987,36 @@ private:
 		return value;
 	}
 
+	// One past the `]` of the subscript `_p` is in, or `_end`.
+	[[nodiscard]] const char* subscript_close() const noexcept {
+		int depth = 1;
+		const char* at = _p;
+		for (; at != _end; ++at) {
+			if (*at == '[')
+				++depth;
+			else if (*at == ']' && --depth == 0)
+				break;
+		}
+		return at;
+	}
+
+	// Whether `_p`, on a `(` that opens a subscript, starts zsh's flags; the
+	// expander's parse_subscript_flags reads them.
+	[[nodiscard, gnu::cold, gnu::noinline]] bool at_subscript_flags() const noexcept {
+		const std::string_view text = rest();
+		size_t at = 1;
+		for (; at < text.size() && text[at] != ')'; ++at) {
+			if (std::string_view{"rRiIkKewfp"}.find(text[at]) != std::string_view::npos)
+				continue;
+			if ((text[at] != 'n' && text[at] != 'b' && text[at] != 's') || at + 1 == text.size())
+				return false;
+			at = text.find(text[at + 1], at + 2);
+			if (at == std::string_view::npos)
+				return false;
+		}
+		return at < text.size() && at > 1;
+	}
+
 	// `[index]` after a name, `_p` just past the `[`. The index is
 	// evaluated here, once, whatever the name is then used for: `a[++x]++`
 	// steps x once.
@@ -979,14 +1024,10 @@ private:
 		if ((g_hashes_alive.load(std::memory_order_relaxed) != 0 || kZshHashNames.may_have(lv.name)) &&
 		    _vars.is_keyed(lv.name))
 			[[unlikely]] {
+			if (_p != _end && *_p == '(' && zsh() && at_subscript_flags())
+				return searched_subscript(lv);
 			const char* const start = _p;
-			int depth = 1;
-			for (; _p != _end; ++_p) {
-				if (*_p == '[')
-					++depth;
-				else if (*_p == ']' && --depth == 0)
-					break;
-			}
+			_p = subscript_close();
 			lv.key = {start, static_cast<size_t>(_p - start)};
 			// Quotes a variable's text still has: `x="m['a b']"; $((x))`.
 			if (bash() && lv.key.size() > 1 && (lv.key[0] == '\'' || lv.key[0] == '"') &&
@@ -1000,12 +1041,31 @@ private:
 			fail_words("expected ']'", "bad math expression: ']' expected");
 			return false;
 		}
+		if (_p != _end && *_p == '(' && zsh() && at_subscript_flags()) [[unlikely]]
+			return searched_subscript(lv);
 		lv.index = parse_comma().as_integer();
 		lv.indexed = true;
 		if (!take(']')) {
 			fail_words("expected ']'", "bad math expression: ']' expected");
 			return false;
 		}
+		return !_failed;
+	}
+
+	[[gnu::cold, gnu::noinline]] bool searched_subscript(lvalue& lv) noexcept {
+		if constexpr (!Wide) {
+			need_wide();
+			return false;
+		}
+		const char* const start = _p - 1;
+		_p = subscript_close();
+		if (_p == _end) {
+			fail_words("expected ']'", "bad math expression: ']' expected");
+			return false;
+		}
+		++_p;
+		lv.key = {start, static_cast<size_t>(_p - start)};
+		lv.indexed = lv.searched = true;
 		return !_failed;
 	}
 
@@ -1153,7 +1213,8 @@ private:
 			need_wide();
 			return;
 		} else {
-			switch (lv.key.data() != nullptr
+			switch (lv.searched ? _vars.set_searched(lv.name, lv.key, value)
+			        : lv.key.data() != nullptr
 			            ? _vars.set_keyed(lv.name, lv.key, value)
 			            : _vars.set_element_value(lv.name, lv.index, value)) {
 				case element_write::ok: return;

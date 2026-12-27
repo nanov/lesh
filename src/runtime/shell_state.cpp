@@ -2944,6 +2944,26 @@ bool shell_state::refuse_large() {
 	return false;
 }
 
+element_write shell_state::set_searched(std::string_view name, std::string_view subscript,
+                                        arith_value& value) {
+	if (is_keyed(name)) {
+		// `h[(e)k]` is the key; what a search finds in a hash is not written.
+		const size_t close = subscript.find(')');
+		if (subscript.substr(0, close).find_first_of("rRiIkK") != std::string_view::npos)
+			return element_write::ok;
+		return set_keyed(name, subscript.substr(close + 1, subscript.size() - close - 2), value);
+	}
+	int64_t first = 0;
+	int64_t last = 0;
+	bool range = false;
+	if (!find_subscript(name, subscript.substr(1, subscript.size() - 2), first, last, range))
+		return element_write::refused;
+	if (range)
+		return element_write::bad_subscript;
+	// find_subscript counts from 1, and the option may not.
+	return set_element_value(name, first - (_options.on(zsh_opt::opt::ksharrays) ? 1 : 0), value);
+}
+
 bool shell_state::take_readonly_report() noexcept {
 	const bool reported = t_readonly_reported;
 	t_readonly_reported = false;

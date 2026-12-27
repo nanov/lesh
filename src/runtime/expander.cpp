@@ -1978,6 +1978,16 @@ void expander::apply_flagged_group(const subscript_flags* fa, const subscript_fl
 				return;
 			}
 			const int64_t found = subscript_search(f, list, elements, first, n, value, nullptr);
+			if (!list && (n == 0 || (found == 0 && f.how == 'R'))) {
+				// An empty value has no character to find, nor one past its
+				// end, and an `(R)` that finds none is unset.
+				value = {};
+				if (f.how == 'i' || f.how == 'I')
+					value = "0";
+				else
+					now = subscript_state::unset;
+				return;
+			}
 			if ((f.how == 'i' || f.how == 'I') && !(list && _index_is_value)) {
 				// Not found is one past the end for `i` and 0 for `I`, which
 				// ksharrays does not shift: zsh's `(I)` is 0 there too.
@@ -2132,6 +2142,22 @@ bool expander::assign_subscripted(std::string_view name, std::string_view subscr
 	else if (first == 0 && last != 0 && !ksh)
 		first = 1;
 	return _assign->assign_element(name, first, last, value);
+}
+
+expansion_status expander::selected_text(std::string_view name, std::string_view subscripts,
+                                         tl::string& out) noexcept {
+	selection sel;
+	const expansion_status s = select_subscripts(name, subscripts, false, sel);
+	if (s != expansion_status::ok || !sel.found)
+		return s;
+	if (!sel.is_array)
+		out.append(sel.scalar);
+	for (uint32_t i = sel.first; sel.is_array && i < sel.last; ++i) {
+		if (i != sel.first)
+			out.push_back(' ');
+		out.append(sel.elements[i]);
+	}
+	return s;
 }
 
 // An assignment's subscript that opens with flags (#368, #394), resolved

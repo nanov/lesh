@@ -813,6 +813,8 @@ private:
 	bool expand_subscript(std::string_view text, lesh::tl::string& out) override;
 	bool find_subscript(std::string_view name, std::string_view text, int64_t& first, int64_t& last,
 	                    bool& range) override;
+	bool read_searched(std::string_view name, std::string_view subscript,
+	                   lesh::tl::string& found) override;
 	bool run_in_builtin(std::string_view code, int* status) override;
 	bool call_function(std::string_view name, std::span<const std::string_view> args,
 	                   int& status) override;

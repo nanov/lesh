@@ -416,6 +416,12 @@ public:
 	                                  int64_t& last, bool& range) {
 		return _hook_runner != nullptr && _hook_runner->find_subscript(name, text, first, last, range);
 	}
+	[[nodiscard]] bool read_searched(std::string_view name, std::string_view subscript,
+	                                 tl::string& found) override {
+		return _hook_runner != nullptr && _hook_runner->read_searched(name, subscript, found);
+	}
+	[[nodiscard]] element_write set_searched(std::string_view name, std::string_view subscript,
+	                                         arith_value& value) override;
 	[[nodiscard]] bool attribute_letters(std::string_view name, tl::string& out) const override;
 	void declaration_of(std::string_view name, tl::string& out) const override;
 	void names_starting(std::string_view prefix, tl::string& names) const override;
@@ -2973,6 +2979,12 @@ public:
 		virtual bool find_subscript(std::string_view name, std::string_view text, int64_t& first,
 		                            int64_t& last, bool& range) {
 			(void)name, (void)text, (void)first, (void)last, (void)range;
+			return false;
+		}
+		// The text a subscript with flags selects, for arithmetic.
+		virtual bool read_searched(std::string_view name, std::string_view subscript,
+		                           lesh::tl::string& found) {
+			(void)name, (void)subscript, (void)found;
 			return false;
 		}
 		// A subscript a builtin or a nameref holds as text, expanded as the word

@@ -140,3 +140,16 @@ p() { print -r -- $#; print -rl -- "$@"; }
 typeset -A h; h=(k abc); p $#h[(k)k] ${#h[(r)a*]} "${#h[(re)abc]}" ${(c)#h[(k)k]} ${#h[(k)x]} ${#h[(i)k]} ${#h[k]}
 p ${h[(k)k][1]} "${h[(r)a*][2]}" "${h[(k)k]:1}" "${h[(k)k]:0:1}" "${h[(k)k]#a}" "${${h[(k)k]}[1]}" a$h[(k)k]b; x=$h[(r)a*]; p $x ${(kv)h[(r)a*]}
 h=(k ''); p $#h[(k)k] "${h[(k)k]}"; p ${h[(k)k]} ${h[(k)k]:-n} "${h[(k)k]:-n}"
+
+--- (( a[(I)x] )): a subscript's flags in arithmetic
+p() { print -r -- $#; print -rl -- "$@"; }
+a=(x y x); p $((a[(I)x])) $((a[(i)y])) $((a[(I)q])) $((a[(i)q])) $((a[(Ie)y])) $((a[(in:2:)x])) $((a[(I)[xy]])) $((a[a[(I)y]-1] + 1))
+k=y; (( a[(I)$k] )) && p yes; (( ! a[(I)z] )) && p no; let 'a[(I)y]' && p let; p ${a[a[(I)y]]} $((0 && a[(I)y]))
+b=(3 5 7); p $((b[(r)5])) $((b[(R)<4->])) $((b[(r)q]+1)); (( b[(r)5]+=2 )); (( b[(i)3]++ )); (( b[(i)q]=1 )); p $b
+typeset -A h; h=(k 3 j 4); p $((h[(i)k])) $((h[(r)3])) $((h[(k)k])) $((h[(e)k])); (( h[(e)k]=7 )); p $h[k] $#h
+s="1 22 3"; p $((s[(w)2])) $((s[(I)2])) $((s[(wr)2*])); (( s[(i)3]=4 )); p $s; unset u; p $((u[(I)x]))
+setopt ksharrays; p $((a[(I)y])) $((a[(i)y]))
+
+--- a search of an empty value finds no character, and (R) finding none is unset
+p() { print -r -- $#; print -rl -- "$@"; }
+s=; p ${s[(i)x]} ${s[(I)x]} ${+s[(r)x]} ${+s[(R)x]} ${s[(i)*]} "${s[(r)x]-d}"; s=ab; p ${s[(i)x]} ${s[(I)x]} ${+s[(r)x]} ${+s[(R)x]} "${s[(r)x]-d}" "${s[(R)x]-d}"
