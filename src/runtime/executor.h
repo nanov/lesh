@@ -881,6 +881,7 @@ private:
 	void look_at_jobs() noexcept;
 	void go_on_with_rest(job& one) noexcept;
 	void forget_job(job_table& table, const job& one, bool waited_for);
+	void forget_ended_jobs(job_table& table);
 	void start_job(const syntax::tree& t, syntax::node_index n, std::span<const pid_t> pids);
 	void fill_job(job& one, const syntax::tree& t, syntax::node_index n,
 	              std::span<const pid_t> pids);

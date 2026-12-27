@@ -76,3 +76,9 @@ wait 1; echo $?; wait abc; echo $?; wait %foo; echo $?
 
 --- a number no job can have
 sleep 9 & kill %1000000001; echo $?; jobs %1; kill %1
+
+--- a job that ended is not there for kill, jobs and disown
+: & repeat 900 { [[ $(ps -o state= -p $!) = (Z*|) ]] && break; }; kill %1; echo $?; jobs %1; echo $?; disown %1; echo $?
+
+--- the name in a complaint keeps its question mark
+f() { kill %?bar; wait %?bar; kill %foo; jobs %?bar; echo $?; }; f 2>&1
