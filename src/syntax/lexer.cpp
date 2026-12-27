@@ -2,7 +2,7 @@
 
 #include "substrate/numeric.h"
 
-#include "substrate/char_utils.h"
+#include "substrate/shell_name.h"
 
 #include <array>
 #include <cstring>
@@ -14,10 +14,6 @@ namespace {
 
 constexpr bool is_blank(char c) noexcept { return c == ' ' || c == '\t'; }
 constexpr bool is_digit(char c) noexcept { return c >= '0' && c <= '9'; }
-constexpr bool is_name_start(char c) noexcept {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-constexpr bool is_name_char(char c) noexcept { return is_name_start(c) || is_digit(c); }
 
 // What a word byte tells the flags, read with ONE table load per byte (#283).
 // A `byte_expands` byte means expansion or quote removal has work to do, and
@@ -118,7 +114,7 @@ bool lexer::starts_a_glob_flag(uint32_t p) const noexcept {
 	if (p == 0 || _source[p - 1] != '(' || (p >= 2 && _source[p - 2] == '$'))
 		return false;
 	uint32_t q = p + 1;
-	while (is_name_char(char_at(q)) || char_at(q) == ',')
+	while (shell_name::is_ascii_rest(char_at(q)) || char_at(q) == ',')
 		++q;
 	return q > p + 1 && char_at(q) == ')';
 }
@@ -1736,15 +1732,14 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 			}
 			return finish(token_kind::seg_parameter);
 		}
-		if (lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(next))) {
-			_position = at_next + 1;
+		if (shell_name::starts(_source, at_next)) {
+			_position = static_cast<uint32_t>(shell_name::end(_source, at_next));
 			for (;;) {
 				const uint32_t at = past_continuations(_position);
-				if (at >= _source.size() ||
-				    !lesh::string_utils::is_valid_var_name_non_first_char(
-				        static_cast<unsigned char>(_source[at])))
+				const auto end = static_cast<uint32_t>(shell_name::end(_source, at));
+				if (end == at)
 					break;
-				_position = at + 1;
+				_position = end;
 			}
 			return finish(token_kind::seg_parameter);
 		}
@@ -2036,13 +2031,14 @@ token lexer::next(lex_mode mode) noexcept {
 	// in. Not in sh, where dash reads a word `{name}`.
 	if (mode == lex_mode::command && c == '{' && _amp_redirects) [[unlikely]] {
 		uint32_t ahead = _position + 1;
-		if (ahead < _source.size() && (_zsh_operators ? is_name_char(_source[ahead])
-		                                                : is_name_start(_source[ahead]))) {
-			// A name, or in zsh a positional parameter's number.
-			const bool digits = !is_name_start(_source[ahead]);
-			while (ahead < _source.size() && is_name_char(_source[ahead]) &&
-			       (!digits || !is_name_start(_source[ahead])))
-				++ahead;
+		// A name, or in zsh a positional parameter's number.
+		if (shell_name::starts(_source, ahead) || (_zsh_operators && is_digit(char_at(ahead)))) {
+			if (is_digit(_source[ahead])) {
+				while (is_digit(char_at(ahead)))
+					++ahead;
+			} else {
+				ahead = static_cast<uint32_t>(shell_name::end(_source, ahead));
+			}
 			if (ahead + 1 < _source.size() && _source[ahead] == '}' &&
 			    (_source[ahead + 1] == '<' || _source[ahead + 1] == '>')) {
 				token t;

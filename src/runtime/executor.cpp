@@ -23,8 +23,8 @@
 #include "leshtl/find_byte.h"
 #include "leshtl/nul_terminated.h"
 #include "substrate/assert.h"
-#include "substrate/char_utils.h"
 #include "substrate/fork_guard.h"
+#include "substrate/shell_name.h"
 #include "syntax/deparse.h"
 #include "syntax/parser.h"
 
@@ -2426,15 +2426,6 @@ bool tree_walking_executor::has_redirections(const tree& t, node_index command) 
 	return false;
 }
 
-static bool is_plain_name(std::string_view name) noexcept {
-	const auto letter = [](char c) {
-		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-	};
-	return !name.empty() && letter(name[0]) &&
-	       std::all_of(name.begin(), name.end(),
-	                   [&](char c) { return letter(c) || (c >= '0' && c <= '9'); });
-}
-
 static bool has_assignment_child(const tree& t, node_index command) noexcept {
 	const node& self = t[command];
 	for (uint32_t i = 0; i < self.children_count; ++i)
@@ -3736,8 +3727,7 @@ bool names_last_argument(std::string_view source) noexcept {
 	for (size_t at = source.find('_'); at != std::string_view::npos; at = source.find('_', at + 1)) {
 		if (at == 0 || std::string_view{"${)#=~^+"}.find(source[at - 1]) == std::string_view::npos)
 			continue;
-		if (at + 1 == source.size() ||
-		    !string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(source[at + 1])))
+		if (!shell_name::goes_on(source, at + 1))
 			return true;
 	}
 	return false;
@@ -5500,7 +5490,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		joined_text(t.text_of_token(t.token_at(name_token)), blocks);
 
 	// bash finds out only here; the other presets' grammar refuses such a name.
-	if (_state.current_emulation().shell == emulation::bash && !is_plain_name(var)) [[unlikely]] {
+	if (_state.current_emulation().shell == emulation::bash && !shell_name::is(var)) [[unlikely]] {
 		report("`%.*s': not a valid identifier", static_cast<int>(var.size()), var.data());
 		return 1;
 	}
@@ -8293,13 +8283,9 @@ bool literal_subscripts(std::string_view text, size_t& i) noexcept {
 // quotes or after a backslash is judged as if it expanded, which can only send
 // a command to the fork it would have taken anyway.
 bool expands_without_effects(std::string_view text, bool nounset) noexcept {
-	const auto is_valid_var_name_first_char = string_utils::is_valid_var_name_first_char;
-	const auto is_valid_var_name_non_first_char = string_utils::is_valid_var_name_non_first_char;
-	const auto at = [&](size_t k) { return static_cast<unsigned char>(text[k]); };
 	const auto take_name = [&](size_t& k) {
 		const size_t start = k;
-		while (k < text.size() && is_valid_var_name_non_first_char(at(k)))
-			++k;
+		k = shell_name::end(text, k);
 		return text.substr(start, k - start);
 	};
 	size_t i = 0;
@@ -8317,12 +8303,12 @@ bool expands_without_effects(std::string_view text, bool nounset) noexcept {
 		// `${#name}`: a length, and nothing may follow the name. `${#}` and
 		// `${#-...}` are the special parameter.
 		const bool length = braced && text[i] == '#' && i + 1 < text.size() &&
-		                    (is_valid_var_name_first_char(at(i + 1)) ||
+		                    (shell_name::starts(text, i + 1) ||
 		                     (text[i + 1] >= '0' && text[i + 1] <= '9'));
 		if (length)
 			++i;
 		std::string_view name;
-		if (is_valid_var_name_first_char(at(i))) {
+		if (shell_name::starts(text, i)) {
 			name = take_name(i);
 		} else if (text[i] >= '0' && text[i] <= '9') {
 			++i;
@@ -8330,8 +8316,7 @@ bool expands_without_effects(std::string_view text, bool nounset) noexcept {
 				++i;
 		} else if (std::string_view{"?#@*!$-"}.find(text[i]) != std::string_view::npos) {
 			// zsh's unbraced `$#name` counts the name.
-			if (text[i++] == '#' && !braced && i < text.size() &&
-			    is_valid_var_name_first_char(at(i)))
+			if (text[i++] == '#' && !braced && shell_name::starts(text, i))
 				name = take_name(i);
 		} else {
 			return false;
@@ -8450,10 +8435,7 @@ bool tree_walking_executor::bash_target_may_split(std::string_view text) const {
 		} else if (c == '$') {
 			const bool braced = i + 1 < text.size() && text[i + 1] == '{';
 			const size_t first = i + (braced ? 2 : 1);
-			size_t end = first;
-			while (end < text.size() &&
-			       string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(text[end])))
-				++end;
+			size_t end = shell_name::end(text, first);
 			if (!braced && end > first && text[first] >= '0' && text[first] <= '9')
 				end = first + 1;
 			if (end == first || (braced && (end == text.size() || text[end] != '}')))
@@ -8559,12 +8541,9 @@ bool tree_walking_executor::read_simple_target(std::string_view text, tl::arena_
 		const bool brace = ++i < text.size() && text[i] == '{';
 		i += brace ? 1 : 0;
 		const size_t from = i;
-		if (i >= text.size() ||
-		    !string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[i])))
+		if (!shell_name::starts(text, i))
 			return false;
-		while (i < text.size() &&
-		       string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(text[i])))
-			++i;
+		i = shell_name::end(text, i);
 		const std::string_view name = text.substr(from, i - from);
 		std::string_view piece;
 		// $RANDOM gives another number the second time.
@@ -8609,16 +8588,12 @@ bool tree_walking_executor::read_simple_target(std::string_view text, tl::arena_
                                                            size_t at) const noexcept {
 	const bool brace = text[at + 1] == '{';
 	const size_t from = at + (brace ? 2 : 1);
-	size_t end = from;
-	while (end < text.size() && string_utils::is_valid_var_name_non_first_char(
-	                                static_cast<unsigned char>(text[end])))
-		++end;
+	size_t end = shell_name::end(text, from);
 	char after = end < text.size() ? text[end] : '\0';
 	if (end == from) {
 		// `${#name}` is a number.
 		if (brace && after == '#') {
-			while (++end < text.size() && string_utils::is_valid_var_name_non_first_char(
-			                                  static_cast<unsigned char>(text[end]))) {}
+			end = shell_name::end(text, end + 1);
 			return end == from + 1 || end >= text.size() || text[end] != '}';
 		}
 		return brace || std::string_view{"@*=~^("}.find(after) != std::string_view::npos;
@@ -8685,12 +8660,9 @@ bool tree_walking_executor::may_glob(std::string_view text, word_splits splits) 
 					return true;
 				if (open != '{' && open != '(') {
 					++i;   // `$?`, `$#`, `$*`, or the first byte of a name
-					if (!string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(open)))
+					if (!shell_name::starts(text, i))
 						break;
-					while (i + 1 < text.size() &&
-					       string_utils::is_valid_var_name_non_first_char(
-							   static_cast<unsigned char>(text[i + 1])))
-						++i;
+					i = shell_name::end(text, i) - 1;
 					// zsh's unbraced `$f[1]` is a subscript.
 					if (i + 1 < text.size() && text[i + 1] == '[' &&
 					    !_state.opts().on(zsh_opt::opt::ksharrays)) {
@@ -11898,11 +11870,7 @@ int tree_walking_executor::run_wait_with_options(char* const* argv) {
 		}
 	}
 	if (name != nullptr) {
-		if (const std::string_view n{name}; n.empty() || (n[0] >= '0' && n[0] <= '9') ||
-		                                   !std::ranges::all_of(n, [](char c) {
-			                                   return string_utils::is_valid_var_name_non_first_char(
-												   static_cast<unsigned char>(c));
-		                                   })) {
+		if (!shell_name::is(name)) {
 			report("wait: `%s': not a valid identifier", name);
 			return 1;
 		}
@@ -14246,9 +14214,8 @@ bool printf_evaluates_nothing(const shell_state& state, char* const* argv) {
 		    operand.find("--") == std::string_view::npos)
 			continue;
 		std::string_view value;
-		for (const char c : operand)
-			if (!string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)))
-				return false;
+		if (!shell_name::is_run(operand))
+			return false;
 		if (state.lookup(operand, value) &&
 		    value.find_first_not_of("0123456789.") != std::string_view::npos)
 			return false;

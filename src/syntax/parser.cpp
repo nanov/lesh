@@ -4,7 +4,7 @@
 
 #include "substrate/numeric.h"
 
-#include "substrate/char_utils.h"
+#include "substrate/shell_name.h"
 
 #include <atomic>
 #include <utility>
@@ -22,30 +22,27 @@ uint64_t next_tree_serial() noexcept {
 
 namespace {
 
+// Where the NAME a word begins with ends, 0 when it begins with none.
+size_t assigned_name_end(std::string_view text) noexcept {
+	if (!shell_name::starts(text))
+		return 0;
+	size_t i = shell_name::end(text);
+	// A line continuation inside the NAME is removed before the input is
+	// tokenised, so `fo\<newline>o=bar` is an assignment to `foo`. Read as a
+	// backslash it was not an assignment at all and `foo=bar` ran as a command
+	// (quote-p.tst's 'line continuation in assignment').
+	while (i + 1 < text.size() && text[i] == '\\' && text[i + 1] == '\n')
+		i = shell_name::end(text, i + 2);
+	return i;
+}
+
 // A word is an assignment when it is NAME=anything and it appears in the command
 // prefix. POSIX is specific: the part before '=' must be a NAME, so `a-b=c` is an
 // ordinary word and `PATH=/x` is an assignment. Once a command name has been
 // seen, later NAME=value words are ordinary arguments.
 bool looks_like_assignment(std::string_view text) noexcept {
-	if (text.empty() || !lesh::string_utils::is_valid_var_name_first_char(
-	                        static_cast<unsigned char>(text[0])))
-		return false;
-	for (size_t i = 1; i < text.size(); ++i) {
-		// A line continuation inside the NAME is removed before the input is
-		// tokenised, so `fo\<newline>o=bar` is an assignment to `foo`. Read as a
-		// backslash it was not an assignment at all and `foo=bar` ran as a command
-		// (quote-p.tst's 'line continuation in assignment').
-		if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '\n') {
-			++i;
-			continue;
-		}
-		if (text[i] == '=')
-			return i > 0;
-		if (!lesh::string_utils::is_valid_var_name_non_first_char(
-		        static_cast<unsigned char>(text[i])))
-			return false;
-	}
-	return false;
+	const size_t end = assigned_name_end(text);
+	return end != 0 && end < text.size() && text[end] == '=';
 }
 
 // THE HEAD OF AN ASSIGNMENT POSIX HAS NO SPELLING FOR (#283): `NAME+=...`,
@@ -66,20 +63,9 @@ struct assignment_head {
 
 assignment_head classify_head(std::string_view text) noexcept {
 	assignment_head head;
-	if (text.empty() || !lesh::string_utils::is_valid_var_name_first_char(
-	                        static_cast<unsigned char>(text[0])))
+	size_t i = assigned_name_end(text);
+	if (i == 0)
 		return head;
-	size_t i = 1;
-	for (; i < text.size(); ++i) {
-		// A line continuation inside the name, as looks_like_assignment reads it.
-		if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '\n') {
-			++i;
-			continue;
-		}
-		if (!lesh::string_utils::is_valid_var_name_non_first_char(
-		        static_cast<unsigned char>(text[i])))
-			break;
-	}
 	if (i < text.size() && text[i] == '[') [[unlikely]] {
 		const uint32_t close = subscript_end(text, static_cast<uint32_t>(i), false);
 		if (close == i)
@@ -1608,12 +1594,9 @@ private:
 		const std::string_view text = text_of_token(_index);
 		size_t open = 0;
 		if (!element) {
-			if (text.empty() || !lesh::string_utils::is_valid_var_name_first_char(
-			                        static_cast<unsigned char>(text[0])))
+			if (!shell_name::starts(text))
 				return;
-			for (open = 1; open < text.size() && lesh::string_utils::is_valid_var_name_non_first_char(
-			                                         static_cast<unsigned char>(text[open]));)
-				++open;
+			open = shell_name::end(text);
 			if (open == text.size() || text[open] != '[') [[likely]]
 				return;
 		}
@@ -2180,10 +2163,7 @@ private:
 		const std::string_view name = text_of_token(name_token);
 		if (name == ":" || name == ".")
 			return false;
-		bool good = !name.empty() && !(name[0] >= '0' && name[0] <= '9');
-		for (const char c : name)
-			good = good && string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
-		return !good;
+		return !shell_name::is(name);
 	}
 
 	node_index parse_function_definition() noexcept {

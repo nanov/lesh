@@ -8,6 +8,7 @@
 #include "syntax/cursor.h"
 #include "syntax/lexer.h"
 #include "substrate/file_watch.h"
+#include "substrate/shell_name.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
@@ -48,11 +49,6 @@ using syntax::cursor_role;
 // at the start of a word and a `#` only where a word begins, so escaping them
 // mid-name would insert a backslash the shell would then keep.
 constexpr std::string_view kAlwaysSpecial = " \t\n\v\f\r\"'\\$`&|;<>()*?[]{}!";
-
-[[nodiscard]] bool is_name_byte(char c) noexcept {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-	       || c == '_';
-}
 
 // `text` from `at` on. A named helper only so the expression above reads as one
 // thing rather than as arithmetic on two offsets.
@@ -625,7 +621,7 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor,
 		if (name_at < typed.size() && typed[name_at] == '{')
 			++name_at;
 		const std::string_view name = typed.substr(name_at);
-		if (std::all_of(name.begin(), name.end(), is_name_byte)) {
+		if (shell_name::is_run(name)) {
 			found.source = completion_source::variable;
 			found.from = at.word.offset + name_at;
 			return found;

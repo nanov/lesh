@@ -20,6 +20,7 @@
 #include "runtime/shell_state.h"
 #include "runtime/shopt.h"
 #include "substrate/grapheme.h"
+#include "substrate/shell_name.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -1318,7 +1319,7 @@ builtin_result builtin_compgen(shell_state& state, char** argv) {
 		return {status};
 	const std::string_view to = asked.variable;
 	if (asked.has_variable) {
-		if (!names_a_variable(to)) {
+		if (!shell_name::is(to)) {
 			report("compgen: `%.*s': not a valid identifier", static_cast<int>(to.size()), to.data());
 			return {2};
 		}

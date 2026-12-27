@@ -23,6 +23,7 @@
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
 #include "runtime/shell_state.h"
+#include "substrate/shell_name.h"
 
 #include <string_view>
 
@@ -32,20 +33,11 @@ namespace {
 
 constexpr int kDeepest = 8;  // bash's NAMEREF_MAX
 
-bool plain_name(std::string_view text) noexcept {
-	if (text.empty() || (text[0] >= '0' && text[0] <= '9'))
-		return false;
-	for (const char c : text)
-		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
-			return false;
-	return true;
-}
-
 // `a[1]`: the name and what stands between the brackets.
 bool split_element(std::string_view target, std::string_view& name, std::string_view& subscript) {
 	const size_t open = target.find('[');
 	if (open == std::string_view::npos || !target.ends_with(']') || target.size() < open + 3 ||
-	    !plain_name(target.substr(0, open)))
+	    !shell_name::is(target.substr(0, open)))
 		return false;
 	name = target.substr(0, open);
 	subscript = target.substr(open + 1, target.size() - open - 2);
@@ -61,7 +53,7 @@ std::string_view shell_state::followed(std::string_view name) const {
 	const std::string_view first = name;
 	for (int depth = 0; depth < kDeepest; ++depth) {
 		const std::string_view target = v->value;
-		if (!plain_name(target))
+		if (!shell_name::is(target))
 			return name;  // an element, or none yet: the nameref itself
 		name = target;
 		if (name == first)
@@ -173,7 +165,7 @@ bool shell_state::set_reference(std::string_view name, std::string_view target) 
 		       name.data());
 		return false;
 	}
-	if (!target.empty() && !plain_name(target) && !split_element(target, array, subscript)) {
+	if (!target.empty() && !shell_name::is(target) && !split_element(target, array, subscript)) {
 		report("`%.*s': invalid variable name for name reference",
 		       static_cast<int>(target.size()), target.data());
 		return false;
