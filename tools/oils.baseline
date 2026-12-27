@@ -846,7 +846,7 @@ pass	common	bugs:263	autoconf arithmetic - relaxed eval_unsafe_arith (#1450)
 FAIL	zsh-specific	bugs:276	command execution $(echo 42 | tee PWNED) not allowed
 FAIL	sh-specific	bugs:298	process sub <(echo 42 | tee PWNED) not allowed
 pass	zsh-specific	bugs:298	process sub <(echo 42 | tee PWNED) not allowed
-FAIL	zsh-specific	bugs:323	unset doesn't allow command execution
+pass	zsh-specific	bugs:323	unset doesn't allow command execution
 pass	common	bugs:363	printf integer size bug
 pass	zsh-specific	bugs:374	(( status bug
 pass	common	bugs:392	autotools as_fn_arith bug in configure
