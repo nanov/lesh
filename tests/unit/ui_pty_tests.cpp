@@ -6197,6 +6197,52 @@ TEST(UiPtyCompletion, GitsOptionsFromLeshAndFromGitItself) {
 	}
 }
 
+// #519: an alias of a pack at a real prompt. It has the alias's colour, Tab behind
+// it offers what its command takes, a word left out is a word nobody knows, and a
+// reload takes the pack away. The git is a script that prints its arguments; the
+// branches are files.
+TEST(UiPtyCompletion, APacksAliasIsAnAliasAtThePrompt) {
+	for (const char* execution : kExecutionModes) {
+		const lesh::testing::working_directory_guard back;
+		const scratch_home home{"PS1='lesh-test>'\nLESH_COLOR_COMMAND_ALIAS=magenta\n"
+		                        "PATH=\"$HOME/bin:/usr/bin:/bin\"\n"};
+		home.write_config("init.lua", "lesh.plugins{ git = { except = { 'gss' } } }\n");
+		std::filesystem::create_directory(home.path() + "/bin");
+		const std::string git = home.path() + "/bin/git";
+		std::ofstream{git} << "#!/bin/sh\necho \"ran<$*>\"\n";
+		std::filesystem::permissions(git, std::filesystem::perms::owner_all);
+		const std::string repository = home.path() + "/work/.git";
+		std::filesystem::create_directories(repository + "/refs/heads");
+		std::filesystem::create_directories(repository + "/objects");
+		std::ofstream{repository + "/HEAD"} << "ref: refs/heads/main\n";
+		for (const char* const branch : {"main", "topic-seventeen"})
+			std::ofstream{repository + "/refs/heads/" + branch} << std::string(40, 'a') << "\n";
+		std::filesystem::current_path(home.path() + "/work");
+
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+		const std::size_t unknown = shell.count_of(kUnknown);
+		shell.type("gss");
+		ASSERT_TRUE(shell.wait_for(kUnknown, unknown + 1)) << "saw: " << shell.seen();
+		shell.type("\x15gco");
+		ASSERT_TRUE(shell.wait_for("38;5;5")) << "no alias's colour; saw: " << shell.seen();
+		shell.type(" to\t");
+		ASSERT_TRUE(shell.wait_for("pic-seventeen")) << "no branch; saw: " << shell.seen();
+		shell.type("\r");
+		ASSERT_TRUE(shell.wait_for("ran<checkout topic-seventeen>")) << "saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+
+		home.write_config("init.lua", "\n");
+		shell.type("leshper lua reload; alias gco || echo gone-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("gone-2")) << "saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << "saw: " << shell.seen();
+		const std::size_t still = shell.count_of(kUnknown);
+		shell.type("gco");
+		EXPECT_TRUE(shell.wait_for(kUnknown, still + 1)) << "saw: " << shell.seen();
+	}
+}
+
 // #407: Docker's containers come over its socket, here one of the test's own that
 // answers when the test lets it. The popup opens on the files meanwhile, and the
 // containers come into it by themselves.

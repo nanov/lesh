@@ -157,7 +157,7 @@ end
 -- does: the highest stack index it reads, its helpers included.
 
 local bodies, verbs = {}, {}
-for _, file in ipairs{ "api", "bindings", "jobs", "key_bindings", "reactors", "sound", "stdlib", "term",
+for _, file in ipairs{ "api", "bindings", "jobs", "key_bindings", "plugins", "reactors", "sound", "stdlib", "term",
 	"term_signals" } do
 	local text = assert(io.open(SOURCES .. "/" .. file .. ".cpp")):read("*a"):gsub("//[^\n]*", "")
 	for name, body in ("\n" .. text):gmatch("\n[%w_:<>&* ]-([%w_]+)%(lua_State%* L[^;{}]-%)[%w ]*(%b{})") do

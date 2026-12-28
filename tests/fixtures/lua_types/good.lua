@@ -26,6 +26,7 @@ lesh.env{ LESS = "-R", UNWANTED = false }
 lesh.env.UNWANTED = nil
 lesh.alias.ll = "ls -l"
 lesh.alias{ la = "ls -a" }
+lesh.plugins{ "git", "docker-compose", git = { except = { "g" } }, npm = {} }
 local editor = lesh.var.EDITOR or "vi"
 lesh.var.SHOUT = editor:upper()
 

@@ -352,7 +352,8 @@ TEST(UiCompleteProviders, LeshperOffersEveryVerbItHas) {
 		EXPECT_EQ(fixture::texts(f.run(before)), names) << before;
 	}
 	EXPECT_EQ(fixture::texts(f.run("leshper ")),
-	          (std::vector<std::string>{"accept-line", "convert", "import", "lua", "prompt", "reset-prompt"}));
+	          (std::vector<std::string>{"accept-line", "convert", "import", "lua", "plugins", "prompt",
+	                                    "reset-prompt"}));
 }
 
 // #502: the subcommands and options are the ones the builtin parses.
@@ -389,6 +390,16 @@ TEST(UiCompleteProviders, LeshperOffersFilesOnlyWhereItTakesOne) {
 	for (const char* line : {"leshper lua check notes.md ", "leshper lua reload ", "leshper lua types ",
 	                         "leshper accept-line ", "leshper nosuch "})
 		EXPECT_TRUE(fixture::texts(f.run(line)).empty()) << line;
+}
+
+// #519: the alias packs, each with what it is for, and one of them.
+TEST(UiCompleteProviders, LeshperPluginsOffersThePacks) {
+	fixture f;
+	EXPECT_EQ(fixture::texts(f.run("leshper plugins ")),
+	          (std::vector<std::string>{"brew", "docker", "docker-compose", "git", "kubectl", "npm"}));
+	EXPECT_EQ(fixture::texts(f.run("leshper plugins docker-")), (std::vector<std::string>{"docker-compose"}));
+	EXPECT_NE(fixture::description_of(f.run("leshper plugins g"), "git").find("gst"), std::string::npos);
+	EXPECT_TRUE(fixture::texts(f.run("leshper plugins git ")).empty());
 }
 
 // #514: the shipped themes and the user's files, from the folder the shell's

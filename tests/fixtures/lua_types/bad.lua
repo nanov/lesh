@@ -12,6 +12,7 @@ lesh.cdm("true") --> undefined-field
 lesh.cmd(42) --> param-type-mismatch
 opt.noclobber = "yes" --> assign-type-mismatch
 alias.ll = 3 --> assign-type-mismatch
+lesh.plugins("git") --> param-type-mismatch
 print(K.contrl) --> undefined-field
 print(S.boldd) --> undefined-field
 lesh.keymap.set(M.emacs, K(S.bold), A.yank) --> param-type-mismatch
