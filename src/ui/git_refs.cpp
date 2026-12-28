@@ -16,30 +16,11 @@ using leshper::pager_origin;
 
 constexpr std::string_view kRoots[] = {"refs/heads", "refs/remotes", "refs/tags"};
 constexpr std::size_t kChunk = std::size_t{64} * 1024;
-// No ref's line is as long; a file with one that is, is something else.
-constexpr std::size_t kLongestLine = 8192;
 constexpr std::size_t kLongestPath = 1024;
 // The branches that go on top.
 constexpr std::size_t kMostRecent = 64;
 constexpr int kDeepestInclude = 5;
 constexpr std::size_t kMostConfigFiles = 32;
-
-[[nodiscard]] std::string_view without_line_end(std::string_view text) noexcept {
-	while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
-		text.remove_suffix(1);
-	return text;
-}
-
-// `path` as it is meant in `directory`.
-void place_in(std::string_view directory, std::string_view path, tl::small_string& into) {
-	if (path.starts_with('/')) {
-		into.assign(path);
-		return;
-	}
-	into.assign(directory);
-	into.push_back('/');
-	into.append(path);
-}
 
 // `origin/HEAD` says which branch is the remote's own; it is no branch.
 [[nodiscard]] bool is_remote_head(std::string_view name) noexcept { return name.ends_with("/HEAD"); }
@@ -145,8 +126,24 @@ void parse_config(std::string_view text, Each&& each) {
 	}
 }
 
-// A remote's URL WITHOUT WHAT SIGNS IN THERE: `https://me:token@host/x` would put
-// the token on the screen, and `https://token@host/x` too.
+// The rows of one answer, up to the most it has.
+struct rows_put {
+	provider_sink& sink;
+	const name_matcher* match;  // null: all of them
+	std::size_t count = 0;
+
+	[[nodiscard]] bool full() const noexcept { return count >= git_refs::k_most_rows; }
+	[[nodiscard]] bool takes(std::string_view label) const noexcept {
+		return match == nullptr || (*match)(label);
+	}
+	void put(std::string_view label, std::string_view description) {
+		sink.add(label, pager_kind::word, description, pager_origin::branch);
+		++count;
+	}
+};
+
+} // namespace
+
 void append_url(std::string_view url, tl::small_string& into) {
 	const std::size_t scheme = url.find("://");
 	if (scheme != std::string_view::npos) {
@@ -165,24 +162,6 @@ void append_url(std::string_view url, tl::small_string& into) {
 	}
 	into.append(url);
 }
-
-// The rows of one answer, up to the most it has.
-struct rows_put {
-	provider_sink& sink;
-	const name_matcher* match;  // null: all of them
-	std::size_t count = 0;
-
-	[[nodiscard]] bool full() const noexcept { return count >= git_refs::k_most_rows; }
-	[[nodiscard]] bool takes(std::string_view label) const noexcept {
-		return match == nullptr || (*match)(label);
-	}
-	void put(std::string_view label, std::string_view description) {
-		sink.add(label, pager_kind::word, description, pager_origin::branch);
-		++count;
-	}
-};
-
-} // namespace
 
 git_refs::~git_refs() { stop(); }
 

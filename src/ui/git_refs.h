@@ -41,6 +41,10 @@
 
 namespace lesh::ui {
 
+// A remote's URL WITHOUT WHAT SIGNS IN THERE: `https://me:token@host/x` would put
+// the token on the screen, and `https://token@host/x` too.
+void append_url(std::string_view url, tl::small_string& into);
+
 class git_refs {
 public:
 	using clock = tl::steady_clock;

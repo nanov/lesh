@@ -876,6 +876,7 @@ add_library(lesh_ui STATIC
 	src/ui/spec_completion.cpp
 	src/ui/ssh_hosts.cpp
 	src/ui/git_changes.cpp
+	src/ui/git_stand_in.cpp
 	src/ui/prompt_git.cpp
 	src/ui/git_completion.cpp
 	src/ui/git_refs.cpp

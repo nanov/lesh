@@ -18,19 +18,15 @@
 // the prompt after the line asks anew. A question that takes longer than
 // `k_seconds` is stopped, and the repository is left alone for `k_rest`.
 //
-// A REPOSITORY CANNOT RUN ANYTHING HERE. `git status` starts programs that the
-// repository's own configuration names: a file system monitor, and the filters of
-// changed files. Its files may be somebody else's while their owner is the user (an
-// unpacked archive), so git's `safe.directory` does not help. Therefore TWO RUNS.
-// The first asks git which filters are configured, and where; the second is the
-// status with the monitor off and every filter off that the repository itself
-// brought. Those of the user and of the system, git-lfs for one, still run. Nothing
-// is fetched, by no protocol, for a promised object. Needs git 2.26; an older one
-// gives no marks.
+// A REPOSITORY CANNOT RUN ANYTHING HERE, for git reads a copy of its configuration
+// that names no program: git_stand_in.h. Making the copy takes a run of its own, at
+// the first question about a repository and when its configuration has changed.
+// Nothing is fetched, by no protocol, for a promised object. Needs git 2.26; an
+// older one gives no marks.
 
 #include "leshtl/clock.h"
 #include "leshtl/small_string.h"
-#include "leshtl/vector.h"
+#include "ui/git_stand_in.h"
 #include "ui/prompt/module.h"
 
 #include <chrono>
@@ -51,8 +47,6 @@ public:
 	using clock = tl::steady_clock;
 	static constexpr double k_seconds = 5;
 	static constexpr std::chrono::seconds k_rest{60};
-	// A repository with more filters of its own than this is not asked about.
-	static constexpr std::size_t k_most_filters = 32;
 
 	// A prompt is drawn in `directory`, with modules that need `needs`. `anew`: a
 	// command has run, so git is to be asked again. True when the program that runs
@@ -64,11 +58,11 @@ public:
 	// A run is owed. `put` describes it, with the `git` of `path`; false when there is
 	// none, and then the question is over.
 	[[nodiscard]] bool owed() const noexcept {
-		return _stage == stage::owed || _stage == stage::filtered;
+		return _stage == stage::owed || _stage == stage::copied;
 	}
-	bool put(std::string_view path, local_paths& paths, lua::run_spec& run);
+	bool put(std::string_view path, local_paths& paths, git_stand_ins& stand_ins, lua::run_spec& run);
 	// It ended, or (null) did not start. The next run may be `owed`.
-	void answered(const lua::run_outcome* outcome);
+	void answered(const lua::run_outcome* outcome, git_stand_ins& stand_ins);
 	// The line is accepted: no question any more, and the facts stay.
 	void drop() noexcept { _stage = stage::none; }
 	// A question is owed or on its way.
@@ -83,11 +77,10 @@ public:
 	void set_clock(clock_fn now) noexcept { _now = now; }
 
 private:
-	enum class stage : std::uint8_t { none, owed, filters, filtered, status };
+	enum class stage : std::uint8_t { none, owed, settings, copied, status };
 
 	void find_top(std::string_view directory, local_paths& paths);
 	bool find_program(std::string_view path, local_paths& paths);
-	bool read_filters(std::string_view output);
 	void read_status(std::string_view output);
 
 	stage _stage = stage::none;
@@ -95,7 +88,8 @@ private:
 	prompt::git_facts _facts;
 	tl::small_string _top;       // the repository; empty outside one
 	tl::small_string _scratch;
-	tl::vector<tl::small_string> _filters;  // the repository's own, by name
+	git_place _place;            // its directories
+	tl::small_string _stand_in;  // what git reads for its common one
 	tl::small_string _path;      // the $PATH `_program` was found in
 	tl::small_string _program;
 	tl::small_string _slow;      // the repository that took too long

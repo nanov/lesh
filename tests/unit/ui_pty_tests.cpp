@@ -6240,7 +6240,8 @@ TEST(UiPtyCompletion, GitAddOffersWhatGitStatusNames) {
 		std::filesystem::create_directory(home.path() + "/bin");
 		const std::string git = home.path() + "/bin/git";
 		std::ofstream{git} << "#!/bin/sh\ncase \"$*\" in\n"
-							  "*rev-parse*) printf 'true\\n\\n';;\n"
+							  "*rev-parse*) printf 'true\\n/x/.git\\n.git\\n\\n';;\n"
+							  "*' config '*) ;;\n"
 							  "*status*) printf '? zebra-crossing\\0';;\n"
 							  "--no-pager*) exit 1;;\n"
 							  "*) echo \"ran<$*>\";;\nesac\n";

@@ -6,9 +6,9 @@
 #include "ui/git_program.h"
 #include "ui/local_paths.h"
 
-#include <algorithm>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 namespace lesh::ui {
 namespace {
@@ -65,7 +65,7 @@ bool prompt_git::at_prompt(std::string_view directory, std::uint8_t needs, bool 
 	_needs = needs;
 	if (!anew)
 		return false;
-	const bool runs = _stage == stage::filters || _stage == stage::status;
+	const bool runs = _stage == stage::settings || _stage == stage::status;
 	const bool rests = !_slow.empty() && _slow == _top && _now() < _rests_until;
 	_stage = _top.empty() || rests ? stage::none : stage::owed;
 	return runs;
@@ -95,11 +95,13 @@ bool prompt_git::find_program(std::string_view path, local_paths& paths) {
 	return !_program.empty();
 }
 
-bool prompt_git::put(std::string_view path, local_paths& paths, lua::run_spec& run) {
-	if (!find_program(path, paths)) {
-		_stage = stage::none;
+bool prompt_git::put(std::string_view path, local_paths& paths, git_stand_ins& stand_ins,
+                     lua::run_spec& run) {
+	const bool first = std::exchange(_stage, stage::none) == stage::owed;
+	if (!find_program(path, paths) || (first && !stand_ins.locate(_top, _place)))
 		return false;
-	}
+	if (first)
+		_stand_in = stand_ins.find(_place);
 	quiet_git(_program, _top, k_seconds, run);
 	// The repository the shell stands in, as the branch module sees it.
 	for (const std::string_view name : {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
@@ -107,25 +109,16 @@ bool prompt_git::put(std::string_view path, local_paths& paths, lua::run_spec& r
 		run.env.emplace_back(tl::small_string{name}, std::nullopt);
 	// An older git does not know GIT_NO_LAZY_FETCH.
 	run.env.emplace_back(tl::small_string{"GIT_ALLOW_PROTOCOL"}, tl::small_string{"none"});
+	if (_stand_in.empty()) {
+		_stage = stage::settings;
+		git_stand_ins::question(run);
+		return true;
+	}
+	git_stand_ins::use(_stand_in, run);
 	// A longer list has said by then that there are changes.
 	run.max_bytes = std::size_t{64} * 1024;
 	const auto say = [&](std::string_view word) { run.argv.emplace_back(word); };
-	if (_stage == stage::owed) {
-		_stage = stage::filters;
-		for (const std::string_view word :
-		     {"config", "--show-scope", "-z", "--name-only", "--get-regexp", "^filter\\."})
-			say(word);
-		return true;
-	}
 	_stage = stage::status;
-	for (const tl::small_string& name : _filters)
-		for (const std::string_view off : {".clean=", ".process=", ".required=false"}) {
-			say("-c");
-			tl::small_string setting{"filter."};
-			setting.append(name);
-			setting.append(off);
-			say(setting);
-		}
 	for (const std::string_view word :
 	     {"status", "--porcelain=v2", "-z", "--ignore-submodules=dirty", "--no-renames"})
 		say(word);
@@ -139,20 +132,22 @@ bool prompt_git::put(std::string_view path, local_paths& paths, lua::run_spec& r
 	return true;
 }
 
-void prompt_git::answered(const lua::run_outcome* outcome) {
+void prompt_git::answered(const lua::run_outcome* outcome, git_stand_ins& stand_ins) {
 	const stage was = std::exchange(_stage, stage::none);
 	const bool ran = outcome != nullptr && outcome->signal == 0 && !outcome->timed_out
-	                 && !outcome->interrupted;
-	// `git config` answers 1 when there is none.
-	if (ran && was == stage::filters && (outcome->code == 0 || outcome->code == 1)
-	    && !outcome->truncated && read_filters(outcome->out)) {
-		_stage = stage::filtered;
+	                 && !outcome->interrupted && outcome->code == 0;
+	if (ran && was == stage::settings && !outcome->truncated)
+		_stand_in = stand_ins.make(_place, outcome->out);
+	if (ran && was == stage::settings && !_stand_in.empty()) {
+		_stage = stage::copied;
 		return;
 	}
-	if (ran && was == stage::status && outcome->code == 0) {
+	if (ran && was == stage::status) {
 		read_status(outcome->out);
 		return;
 	}
+	if (outcome != nullptr && !ran && outcome->signal == 0)
+		stand_ins.forget(_stand_in);
 	_facts = {};
 	if (outcome == nullptr)
 		_program.clear();  // it may be gone
@@ -160,31 +155,6 @@ void prompt_git::answered(const lua::run_outcome* outcome) {
 		_slow = _top;
 		_rests_until = _now() + k_rest;
 	}
-}
-
-// Pairs of a scope and a name, `local` and `filter.lfs.clean`, a NUL after each.
-bool prompt_git::read_filters(std::string_view output) {
-	_filters.clear();
-	while (!output.empty()) {
-		const std::string_view scope = take(output, '\0');
-		std::string_view name = take(output, '\0');
-		if (scope == "system" || scope == "global" || scope == "command")
-			continue;
-		const std::size_t from = name.find('.') + 1;
-		const std::size_t to = name.rfind('.');
-		if (to < from)
-			continue;  // `filter.clean` is nobody's filter
-		name = name.substr(from, to - from);
-		// `-c` would end the name at the `=`, and the filter would run.
-		if (name.find('=') != std::string_view::npos)
-			return false;
-		if (std::find(_filters.begin(), _filters.end(), name) != _filters.end())
-			continue;
-		if (_filters.size() == k_most_filters)
-			return false;
-		_filters.emplace_back(name);
-	}
-	return true;
 }
 
 // Porcelain v2 with `-z`: the headers, the changed files, then the unknown ones.

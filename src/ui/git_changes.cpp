@@ -34,7 +34,7 @@ bool git_changes::resting(clock::time_point now) const noexcept {
 }
 
 void git_changes::begin(const place& where) {
-	_outdated = _outdated || _stage == stage::placing || _stage == stage::looking;
+	_outdated = _outdated || running();
 	_directory.assign(where.directory);
 	_inside.clear();
 	for (const std::string_view one : where.inside)
@@ -111,9 +111,16 @@ void git_changes::put(std::string_view program, lua::run_spec& run) {
 		_stage = stage::placing;
 		say("rev-parse");
 		say("--is-inside-work-tree");
+		say("--absolute-git-dir");
+		say("--git-common-dir");
 		say("--show-prefix");
+	} else if (_stage == stage::placed) {
+		_stage = stage::copying;
+		git_stand_ins::question(run);
+		return;
 	} else {
 		_stage = stage::looking;
+		git_stand_ins::use(_stand_in, run);
 		say("status");
 		say("--porcelain=v2");
 		say("-z");
@@ -138,15 +145,32 @@ bool git_changes::answered(const lua::run_outcome* outcome) {
 	const bool ran = outcome != nullptr && outcome->code == 0 && outcome->signal == 0
 	                 && !outcome->timed_out && !outcome->truncated && !outcome->interrupted;
 	if (ran && _stage == stage::placing) {
-		// `true`, and the prefix up to the last line's end: it may hold others.
+		// `true`, the directories, and the prefix up to the last line's end: it may hold
+		// others.
 		std::string_view out{outcome->out};
-		if (take(out, '\n') == "true" && !out.empty()) {
-			_prefix.assign(out.substr(0, out.size() - 1));
-			_stage = stage::placed;
+		if (take(out, '\n') == "true" && _stand_ins != nullptr) {
+			_place.git.assign(take(out, '\n'));
+			// Relative to somewhere, but for a linked worktree: then it is the same one.
+			const std::string_view common = take(out, '\n');
+			_place.common.assign(common.starts_with('/') ? common : std::string_view{_place.git});
+			if (!out.empty()) {
+				_prefix.assign(out.substr(0, out.size() - 1));
+				_stand_in = _stand_ins->find(_place);
+				_stage = _stand_in.empty() ? stage::placed : stage::copied;
+				return false;
+			}
+		}
+	}
+	if (ran && _stage == stage::copying) {
+		_stand_in = _stand_ins->make(_place, outcome->out);
+		if (!_stand_in.empty()) {
+			_stage = stage::copied;
 			return false;
 		}
 	}
 	const bool good = ran && _stage == stage::looking && read(outcome->out);
+	if (outcome != nullptr && !ran && _stage == stage::looking && outcome->signal == 0)
+		_stand_ins->forget(_stand_in);
 	_stage = good ? stage::known : stage::failed;
 	_at = _now();
 	if (outcome != nullptr && (outcome->timed_out || outcome->truncated)) {
@@ -157,7 +181,7 @@ bool git_changes::answered(const lua::run_outcome* outcome) {
 }
 
 void git_changes::command_boundary() noexcept {
-	_outdated = _outdated || _stage == stage::placing || _stage == stage::looking;
+	_outdated = _outdated || running();
 	_stage = stage::none;
 }
 

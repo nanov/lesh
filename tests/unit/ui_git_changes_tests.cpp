@@ -106,7 +106,13 @@ struct changes_fixture {
 	provider_registry providers;
 	shell_completer completer{&shell};
 	strings runs;  // the subcommands asked aside
+	int settings_asked = 0;  // and the one for git_stand_in.h
 	int ready = 0;
+	lesh::ui::local_paths paths;
+	lesh::ui::git_stand_ins stand_ins{
+		paths, [](const void* self) {
+			return lesh::tl::small_string{static_cast<const changes_fixture*>(self)->scratch.file("home")};
+		}, this};
 
 	struct pending {
 		git_completion::done_fn done = nullptr;
@@ -128,12 +134,15 @@ struct changes_fixture {
 					for (const auto& one : own.argv)
 						if (one == word)
 							me.runs.emplace_back(word);
+				for (const auto& one : own.argv)
+					me.settings_asked += one == "--show-scope";
 				lesh::lua::run_blocking(own, me.state, me.running.outcome);
 				me.running.done = done;
 				me.running.userdata = userdata;
 				return me.running.outcome.started;
 			},
 			this);
+		providers.git().set_stand_ins(&stand_ins);
 		providers.git().on_changes([](void* self) noexcept { ++static_cast<changes_fixture*>(self)->ready; },
 		                           this);
 		test_now = {};
@@ -476,9 +485,21 @@ TEST_F(UiGitChanges, TheRepositorysOwnProgramsDoNotStart) {
 	for (const char* key : {"core.fsmonitor", "core.pager", "pager.status", "core.editor", "core.askPass",
 	                        "core.sshCommand", "diff.external", "credential.helper"})
 		ASSERT_EQ(f.git(std::string{"config "} + key + " '" + program + "'"), 0);
+	f.put(".gitattributes", "* filter=pwn\n");
+	for (const char* key : {"filter.pwn.clean", "filter.pwn.process"})
+		ASSERT_EQ(f.git(std::string{"config "} + key + " '" + program + "'"), 0);
+	ASSERT_EQ(f.git("config filter.pwn.required true"), 0);
+	std::filesystem::last_write_time(f.repo + "/.gitattributes", std::filesystem::file_time_type::clock::now());
 	std::filesystem::remove(ran);
 	EXPECT_EQ(f.offered("git add mod"), (strings{"modified"}));
 	EXPECT_FALSE(std::filesystem::exists(ran)) << contents(ran);
+	// The copy is remembered: two runs and no more.
+	f.providers.command_boundary();
+	EXPECT_EQ(f.offered("git add mod"), (strings{"modified"}));
+	EXPECT_FALSE(std::filesystem::exists(ran)) << contents(ran);
+	EXPECT_EQ(f.settings_asked, 1);
+	(void)f.git("status");
+	EXPECT_TRUE(std::filesystem::exists(ran)) << "the test tests nothing";
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +625,11 @@ struct slow_git {
 	shell_in shell;
 	lesh::runtime::shell_state state;
 	provider_registry providers;
+	lesh::ui::local_paths paths;
+	lesh::ui::git_stand_ins stand_ins{
+		paths, [](const void* self) {
+			return lesh::tl::small_string{static_cast<const slow_git*>(self)->scratch.file("home")};
+		}, this};
 	shell_completer completer{&shell};
 	editor_host host{&shell, &completer};
 	lesh::testing::fake_tty tty;
@@ -619,7 +645,8 @@ struct slow_git {
 	slow_git() {
 		const std::string git = scratch.file("bin/git");
 		write_file(git, "#!/bin/sh\ncase \"$*\" in\n"
-		                "*rev-parse*) printf 'true\\n\\n';;\n"
+		                "*rev-parse*) printf 'true\\n/x/.git\\n.git\\n\\n';;\n"
+		                "*' config '*) ;;\n"
 		                "*' status '*) read go <'" + scratch.file("gate") + "'\n"
 		                "  printf '? one\\0? two\\0'; : >'" + scratch.file("told") + "';;\n"
 		                "*) exit 1;;\nesac\n");
@@ -629,6 +656,7 @@ struct slow_git {
 		EXPECT_GE(gate, 0);
 		write_file(scratch.file("dir/ordinary"), "");
 		write_file(scratch.file("dir/other"), "");
+		std::filesystem::create_directories(scratch.file("home"));
 		shell.variables = {{"PATH", scratch.file("bin")}, {"PWD", scratch.file("dir")},
 		                   {"HOME", scratch.file("home")}};
 		providers.set_fish(nullptr);
@@ -639,6 +667,7 @@ struct slow_git {
 				return me.loop.run_aside(spec, me.state, done, userdata);
 			},
 			this);
+		providers.git().set_stand_ins(&stand_ins);
 		providers.git().on_changes(
 			[](void* self) noexcept { static_cast<slow_git*>(self)->loop.completion_source_done(); }, this);
 		completer.set_providers(&providers);

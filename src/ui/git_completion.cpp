@@ -1327,6 +1327,7 @@ bool git_completion::state::may_ask(std::string_view path) const {
 	// Somebody may be waiting for this one.
 	if (s.changed.owed()) {
 		lua::run_spec run;
+		s.changed.set_stand_ins(_stand_ins);
 		s.changed.put(s.program, run);
 		if (s.program_slow)
 			start_from_a_shell(run);

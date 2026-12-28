@@ -66,6 +66,8 @@ public:
 		_run = run;
 		_runner = runner;
 	}
+	// What `git status` reads for the repository's configuration (git_stand_in.h).
+	void set_stand_ins(git_stand_ins* stand_ins) noexcept { _stand_ins = stand_ins; }
 	// Called when there is work for `step`.
 	using owe_fn = void (*)(void* userdata) noexcept;
 	void on_work(owe_fn owe, void* userdata) noexcept {
@@ -109,6 +111,7 @@ private:
 	fish_completions* _fish = nullptr;
 	run_fn _run = nullptr;
 	void* _runner = nullptr;
+	git_stand_ins* _stand_ins = nullptr;
 	owe_fn _owe = nullptr;
 	void* _owe_userdata = nullptr;
 	owe_fn _ready = nullptr;

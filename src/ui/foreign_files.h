@@ -115,6 +115,26 @@ enum class from_end : bool { no, yes };
 	return true;
 }
 
+// No line of git's own files is as long; a file with one that is, is something else.
+inline constexpr std::size_t kLongestLine = 8192;
+
+[[nodiscard]] inline std::string_view without_line_end(std::string_view text) noexcept {
+	while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+		text.remove_suffix(1);
+	return text;
+}
+
+// `path` as it is meant in `directory`.
+inline void place_in(std::string_view directory, std::string_view path, tl::small_string& into) {
+	if (path.starts_with('/')) {
+		into.assign(path);
+		return;
+	}
+	into.assign(directory);
+	into.push_back('/');
+	into.append(path);
+}
+
 // Whether every character of `name` may be shown: UTF-8 with no control or format
 // character, which is what turns text around or starts an escape sequence.
 [[nodiscard]] inline bool presentable(std::string_view name) noexcept {

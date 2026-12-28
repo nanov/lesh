@@ -592,6 +592,7 @@ private:
 	void stop_git(bool hidden = true);
 	void kill_git(bool hidden = true);
 	void hide_git_child();
+	static tl::small_string temporary_directory(const void* self);
 	void source_rc(std::string_view path);
 	// Scores a visit when the logical `$PWD` is not the one the last boundary
 	// saw (#251).
@@ -770,6 +771,8 @@ private:
 	ui::prompt::engine _prompt_engine;
 	prompt_facts _prompt_facts;
 	prompt_git _prompt_git;
+	// For the prompt's question to git and the completion's.
+	git_stand_ins _stand_ins{_slow.table(), &session::temporary_directory, this};
 	bool _git_anew = true;  // a command ran since git was asked
 	// AND THE LOOP LAST OF THE BIG THREE (#201). The actor used to be declared on
 	// the line above this one, because `~event_loop` recycled the pooled messages
@@ -1108,6 +1111,7 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 			return me._loop.run_aside(spec, me._state, done, userdata);
 		},
 		this);
+	_completion_providers.git().set_stand_ins(&_stand_ins);
 	_completion_providers.docker().set_watch(
 		[](void* self, int fd, void (*readable)(void*), void* userdata) {
 			event_loop& loop = static_cast<session*>(self)->_loop;
@@ -1563,7 +1567,7 @@ void session::settle_right_prompt() {
 
 void session::ask_git() {
 	lua::run_spec run;
-	if (_prompt_git.put(_state.search_path(), _slow.table(), run)
+	if (_prompt_git.put(_state.search_path(), _slow.table(), _stand_ins, run)
 	    && _loop.run_aside(
 			run, _state,
 			[](void* self, const lua::run_outcome& outcome) {
@@ -1576,12 +1580,18 @@ void session::ask_git() {
 	take_git(nullptr);
 }
 
+tl::small_string session::temporary_directory(const void* self) {
+	std::string_view directory;
+	(void)static_cast<const session*>(self)->_state.lookup(std::string_view{"TMPDIR"}, directory);
+	return tl::small_string{directory};
+}
+
 // ON THE LOOP'S OWN TURN at the prompt, as `job_news` is, so the shell's variables
 // may be read. Only the segments git is asked for are made again, and the frame is
 // drawn only when one of them is another text: over a line half typed, a list or a
 // second line, as after any other change to the prompt.
 void session::take_git(const lua::run_outcome* outcome) {
-	_prompt_git.answered(outcome);
+	_prompt_git.answered(outcome, _stand_ins);
 	if (_prompt_git.owed())
 		return ask_git();
 	if (_prompt_facts.git == _prompt_git.facts() || !_engine_owns_prompt)
