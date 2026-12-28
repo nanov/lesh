@@ -62,9 +62,8 @@ namespace lesh::leshnici::prompt {
 // `found` is the group's vote and the only field a caller must consult first:
 // false means "render nothing", whatever the reason - not a repo, an
 // unrecognized layout with the fallback declined or failed, or the budget spent.
-// The distinction between those matters to a test and to nobody else, so it is
-// deliberately not in the struct; a module that reported them differently would
-// be putting an error message in a prompt.
+// Only the first of those is told apart, as `nowhere`: git's marks go with the
+// repository they were about (#520), and stay where the look merely failed.
 //
 // The three states a `found` answer can be in are readable without a flag for
 // each: a branch (`branch` set), a detached HEAD (`detached`, `short_sha` set),
@@ -72,6 +71,7 @@ namespace lesh::leshnici::prompt {
 // before its first commit, which is a repo and does have a branch).
 struct git_head {
 	bool found = false;      // inside a git repo, and the head was read
+	bool nowhere = false;    // no `.git` up to the root
 	bool detached = false;
 	tl::small_string branch;      // symbolic HEAD: name after refs/heads/, or the full refname when it is not under refs/heads/; empty when detached
 	tl::small_string short_sha;   // detached: always (first 7 hex); symbolic: when the ref resolves (loose or packed); empty for an unborn branch

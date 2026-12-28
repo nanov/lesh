@@ -397,6 +397,7 @@ TEST_F(LeshniciGit, OutsideAnyRepositoryTheAnswerIsNotFound) {
 
 	const git_head head = read_git_head(plain);
 	EXPECT_FALSE(head.found);
+	EXPECT_TRUE(head.nowhere);
 	EXPECT_TRUE(head.branch.empty());
 	EXPECT_TRUE(head.short_sha.empty());
 }
@@ -498,6 +499,7 @@ TEST_F(LeshniciGit, ReftableWithoutSpawnIsNotFound) {
 	options.allow_spawn = false;
 	const git_head head = read_git_head(repo, options);
 	EXPECT_FALSE(head.found);
+	EXPECT_FALSE(head.nowhere) << "there is one, though its branch is not known";
 	EXPECT_TRUE(head.branch.empty());
 }
 

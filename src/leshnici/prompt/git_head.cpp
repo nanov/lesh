@@ -396,8 +396,10 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 			break;
 		}
 
-		if (scan == "/")
+		if (scan == "/") {
+			out.nowhere = true;
 			return layout_outcome::not_a_repo;
+		}
 		const std::size_t slash = scan.rfind('/');
 		if (slash == tl::small_string::npos)
 			return layout_outcome::not_a_repo;   // a relative path, run out of components
@@ -831,8 +833,8 @@ git_head read_git_head(std::string_view directory, const git_probe_options& opti
 	ui::local_paths paths;
 	switch (resolve_head(directory, deadline, head, paths)) {
 	case layout_outcome::answered:
-		return head;
 	case layout_outcome::not_a_repo:
+		return head;
 	case layout_outcome::expired:
 		return {};
 	case layout_outcome::unrecognized:
@@ -941,7 +943,7 @@ const git_head& git_head_cache::read(std::string_view directory,
 			}
 		} else if (first == layout_outcome::unrecognized && options.allow_spawn)
 			head = spawn_fallback(directory, options, deadline, _paths);
-		else if (first != layout_outcome::answered)
+		else if (!cacheable)
 			head = git_head{};
 		_head = std::move(head);
 		return _head;
@@ -964,8 +966,8 @@ const git_head& git_head_cache::read(std::string_view directory,
 	git_head second;
 	++_resolves;
 	const layout_outcome again = resolve_head(directory, deadline, second, _paths, &_scratch);
-	if ((again == layout_outcome::answered || again == layout_outcome::not_a_repo)
-	    && _scratch == _targets) {
+	const bool answered = again == layout_outcome::answered || again == layout_outcome::not_a_repo;
+	if (answered && _scratch == _targets) {
 		_head = std::move(second);
 		_valid = true;
 		return _head;
@@ -973,7 +975,7 @@ const git_head& git_head_cache::read(std::string_view directory,
 	// It moved while the watch went up. Answer what was just read, uncached;
 	// the next call starts over.
 	unwatch();
-	_head = again == layout_outcome::answered ? std::move(second) : git_head{};
+	_head = answered ? std::move(second) : git_head{};
 	return _head;
 }
 

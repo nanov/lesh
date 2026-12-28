@@ -1548,6 +1548,38 @@ TEST(UiPtyGitMarks, GitIsGoneWhileTheLineStillRuns) {
 	}
 }
 
+// #520: the marks are the last answer's until git has looked again, but the branch is
+// looked for in the frame itself.
+TEST(UiPtyGitMarks, NoMarkWhereTheBranchFoundNoRepository) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in;
+		in.home.write_config("init.lua", "lesh.prompt.preset('robbyrussell')\n");
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/repo; echo two >file\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, 1)) << shell.seen();
+		in.open_the_gate();
+		ASSERT_TRUE(shell.wait_for_uncoloured("git:(main) ✗")) << shell.seen();
+		shell.type("mv .git ../g; echo mo''ved\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("moved")) << shell.seen();
+		std::size_t from = shell.uncoloured().rfind("moved");
+		ASSERT_TRUE(wait_behind(shell, from, "➜  repo")) << shell.seen();
+		shell.type("echo th''ere\r");
+		ASSERT_TRUE(wait_behind(shell, from, "there")) << shell.seen();
+		EXPECT_EQ(shell.uncoloured().find("git:(", from), std::string::npos) << shell.uncoloured().substr(from);
+		EXPECT_EQ(shell.uncoloured().find("✗", from), std::string::npos) << shell.uncoloured().substr(from);
+		// Back again, and git is asked.
+		shell.type("mv ../g .git; echo ba''ck\r");
+		ASSERT_TRUE(wait_behind(shell, from, "back")) << shell.seen();
+		from = shell.uncoloured().rfind("back");
+		ASSERT_TRUE(in.wait_until_asked(shell, 2)) << shell.seen();
+		in.open_the_gate();
+		EXPECT_TRUE(wait_behind(shell, from, "git:(main) ✗")) << shell.seen();
+	}
+}
+
 TEST(UiPtyGitMarks, AWidgetThatRunsAProgramIsAskedAfter) {
 	const lesh::testing::working_directory_guard back;
 	for (const char* execution : kGitMarkModes) {

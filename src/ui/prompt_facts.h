@@ -25,6 +25,7 @@ struct prompt_facts {
 	tl::small_string home;
 	tl::small_string host;
 	ui::prompt::git_facts git;
+	bool* no_repository = nullptr;
 
 	int status = 0;
 	std::size_t jobs = 0;
@@ -45,6 +46,7 @@ struct prompt_facts {
 		facts.home = home;
 		facts.host = host;
 		facts.git = git;
+		facts.no_repository = no_repository;
 		// EMPTY, and deliberately: the vi-mode indicator's context tweak is v2's
 		// (§6.10, recorded on #156). A `mode` module placed today renders nothing
 		// rather than rendering a guess.

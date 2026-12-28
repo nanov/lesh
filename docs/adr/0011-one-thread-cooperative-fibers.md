@@ -580,6 +580,10 @@ walk of files: with git still running a `/usr/bin/true` took 0.4 ms longer and a
 18,000 files 2 ms. The rest is git's load on the machine: a `git status` that a script
 runs beside a shell without a mark costs that shell nearly the same.
 
+The branch module looks for the repository in the frame itself. Where it finds none, the
+marks of the last answer are not drawn (`state::no_repository`, #520), without a look of
+their own.
+
 A spawn copies every descriptor the shell has open, and on macOS 27 each file or
 directory costs it about 42,000 instructions, close-on-exec or not. The directories that
 are only watched are therefore made close-on-fork before the first question

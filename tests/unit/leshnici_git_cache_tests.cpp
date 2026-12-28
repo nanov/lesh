@@ -68,6 +68,7 @@ protected:
 		const git_head cached = cache.read(dir);
 		const git_head fresh = read_git_head(dir);
 		EXPECT_EQ(cached.found, fresh.found) << dir;
+		EXPECT_EQ(cached.nowhere, fresh.nowhere) << dir;
 		EXPECT_EQ(cached.detached, fresh.detached) << dir;
 		EXPECT_EQ(cached.branch, fresh.branch) << dir;
 		EXPECT_EQ(cached.short_sha, fresh.short_sha) << dir;

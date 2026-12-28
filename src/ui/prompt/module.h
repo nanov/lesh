@@ -124,6 +124,9 @@ struct state {
 	std::uint8_t seconds = 0;
 
 	git_facts git;
+	// Where the module that looks for a repository says that there is none, for the
+	// facts of `git` are of the last command's (#520). Null: nobody asks.
+	bool* no_repository = nullptr;
 
 	// Whether a module may touch the filesystem at all. False is what the
 	// compile-time default renders under, and it is not only a constexpr trick: a

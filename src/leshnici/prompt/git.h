@@ -58,8 +58,11 @@ protected:
 			.allow_spawn = true,
 			.git_command = "git",
 		});
-		if (!head.found)
+		if (!head.found) {
+			if (head.nowhere && facts.no_repository != nullptr)
+				*facts.no_repository = true;
 			return code(element_status::omitted);
+		}
 
 		out.append(head.detached ? head.short_sha : head.branch);
 		return code(element_status::ready);

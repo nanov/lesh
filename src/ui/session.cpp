@@ -590,6 +590,8 @@ private:
 	// the end of it.
 	void ask_git();
 	void take_git(const lua::run_outcome* outcome);
+	void render_prompt_facts();
+	void drop_stray_marks();
 	void stop_git(bool hidden = true);
 	void kill_git(bool hidden = true);
 	void hide_git_child();
@@ -775,6 +777,7 @@ private:
 	// For the prompt's question to git and the completion's.
 	git_stand_ins _stand_ins{_slow.table(), &session::temporary_directory, this};
 	bool _git_anew = true;  // a command ran since git was asked
+	bool _no_repository = false;  // the branch's module found none in this frame
 	// AND THE LOOP LAST OF THE BIG THREE (#201). The actor used to be declared on
 	// the line above this one, because `~event_loop` recycled the pooled messages
 	// back into the channel the actor owned; there is no channel and no actor, and
@@ -1510,7 +1513,7 @@ void session::render_prompt() {
 
 	if (_engine_owns_prompt) {
 		fill_prompt_facts();
-		_prompt_engine.render_full(_prompt_facts.view());
+		render_prompt_facts();
 	} else {
 		_providers.prompt->left(_prompt_left_scratch);
 		_providers.prompt->continuation(_prompt_continuation_scratch);
@@ -1604,12 +1607,31 @@ void session::take_git(const lua::run_outcome* outcome) {
 	_prompt_facts.tick = tick_now();
 	_prompt_facts.getvar = &session::prompt_variable;
 	_prompt_facts.getvar_ctx = &_state;
+	_no_repository = false;
 	if (!_prompt_engine.render_late(_prompt_facts.view(), ui::prompt::need_git))
 		return;
+	drop_stray_marks();
 	show_prompt();
 	settle_right_prompt();  // it may have had nothing on it till now
 	_loop.prompt_changed();
 	reconcile_prompt_timer();
+}
+
+void session::render_prompt_facts() {
+	_prompt_facts.no_repository = &_no_repository;
+	_no_repository = false;
+	_prompt_engine.render_full(_prompt_facts.view());
+	drop_stray_marks();
+}
+
+// THE MARKS ARE THE LAST ANSWER'S, and `prompt_git` looks for its repository behind the
+// frame. The branch is looked for in it: where that found none, no mark is drawn (#520).
+void session::drop_stray_marks() {
+	if (!_no_repository || !_prompt_facts.git.known) [[likely]]
+		return;
+	_prompt_git.forget();
+	_prompt_facts.git = {};
+	(void)_prompt_engine.render_late(_prompt_facts.view(), ui::prompt::need_git);
 }
 
 // Should the exec fail, the next prompt asks again.
@@ -1985,7 +2007,7 @@ bool session::job_news(tl::string& out) {
 			if (_prompt_git.again())
 				_loop.owe_idle_work();
 		}
-		_prompt_engine.render_full(_prompt_facts.view());
+		render_prompt_facts();
 	}
 	if (_providers.prompt != nullptr && !_engine_owns_right
 	    && !_state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row("promptsubst")))) {

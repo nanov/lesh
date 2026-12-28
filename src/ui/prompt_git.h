@@ -65,6 +65,8 @@ public:
 	bool put(std::string_view path, local_paths& paths, git_stand_ins& stand_ins, lua::run_spec& run);
 	// It ended, or (null) did not start. The next run may be `owed`.
 	void answered(const lua::run_outcome* outcome, git_stand_ins& stand_ins);
+	// The frame found no repository where they were from (#520).
+	void forget() noexcept { _facts = {}; }
 	// The line is accepted: no question any more, and the facts stay.
 	void drop() noexcept { _stage = stage::none; }
 	// A question is owed or on its way.
