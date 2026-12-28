@@ -83,3 +83,9 @@ setopt rcquotes; bindkey -s '^Xa' "a'b c"; bindkey '^Xa'; zmodload zsh/zutil; zs
 ( x='a!b'; typeset x; alias k='!x'; alias k; set -x; : 'a!b' '!' )
 ( x=$'a=\r'; print -r ${(q-)x} | od -c )
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- quotes at the ends of a listed value and between its runs (#503)
+for t in "'" "'a" "a'" "'a'" "a'b'c d" $'\'\u00e9 x\'' '$a`b`"c"\d' 'a!b'; do x=$t; typeset -p x; a=("$t" "$t"); typeset -p a; typeset -p1 a; alias q=$t; alias q; done; setopt rcquotes; x="'a''b'"; typeset -p x
+
+--- a listing longer than one write (#503)
+a=({1..3000}"it's"); b=1; typeset -p a b | cksum; x=$(typeset -p a); print ${#x}

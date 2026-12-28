@@ -343,6 +343,64 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 	return word;
 }
 
+// What the quotings below ask of a byte, answered for a whole value in one read:
+// the bits of all its bytes together.
+enum byte_class : uint8_t {
+	odd = 1,             // not a printing ASCII character
+	zsh_special = 2,     // quoted by zsh
+	bang = 4,            // and `!`, when it is special
+	bash_special = 8,    // quoted by bash's `set`, and in a hash's key
+	bash_escaped = 16,   // escaped inside bash's double quotes
+};
+constexpr auto kByteClasses = [] {
+	std::array<uint8_t, 256> t{};
+	const auto mark = [&](std::string_view bytes, byte_class with) {
+		for (const char c : bytes)
+			t[static_cast<unsigned char>(c)] |= with;
+	};
+	for (size_t u = 0; u < t.size(); ++u)
+		if (u < 0x20 || u >= 0x7f)
+			t[u] = odd;
+	mark("#$^*()=|{}[]`<>?~;& \\'\"", zsh_special);
+	mark("!", bang);
+	mark(" '\"\\|&;()<>!{}*[]?^$`", bash_special);
+	mark("\"$`\\", bash_escaped);
+	return t;
+}();
+
+uint8_t classes_of(std::string_view text) noexcept {
+	uint8_t all = 0;
+	for (const char c : text)
+		all |= kByteClasses[static_cast<unsigned char>(c)];
+	return all;
+}
+
+// Single quotes, each quote inside as `'\\''` - and, as zsh writes it, no
+// empty `''` left at either end by a quote there: `'a'` is `\''a'\'`.
+void put_zsh_single_quoted(output_sink& out, std::string_view text) {
+	const bool rc = zsh_opt::rc_quotes();
+	if (rc)
+		out.put('\'');
+	for (size_t from = 0;;) {
+		const size_t at = text.find('\'', from);
+		const std::string_view run = text.substr(from, at - from);
+		const bool last = at == std::string_view::npos;
+		if (rc) {
+			out.put(run);
+		} else if (!run.empty() || (from != 0 && !last)) {
+			out.put('\'');
+			out.put(run);
+			out.put('\'');
+		}
+		if (last)
+			break;
+		out.put(rc ? "''" : "\\'");
+		from = at + 1;
+	}
+	if (rc)
+		out.put('\'');
+}
+
 // zsh's quoting for a listed value (quotedzputs): bare when nothing in it is
 // special to the shell, `''` when empty, single quotes otherwise.
 void put_quoted(output_sink& out, std::string_view text) {
@@ -350,18 +408,8 @@ void put_quoted(output_sink& out, std::string_view text) {
 		out.put("''");
 		return;
 	}
-	bool plain = true;
-	bool odd = false;
-	for (const char c : text) {
-		const auto u = static_cast<unsigned char>(c);
-		if (u < 0x20 || u >= 0x7f) {
-			odd = true;
-		} else if (std::strchr("#$^*()=|{}[]`<>?~;& \\'\"", c) != nullptr ||
-		           (c == '!' && zsh_opt::bang_is_special())) {
-			plain = false;
-		}
-	}
-	if (odd) [[unlikely]] {
+	const uint8_t classes = classes_of(text);
+	if ((classes & odd) != 0) [[unlikely]] {
 		// A byte that does not print makes it `$'...'`; put_trace_word tells one
 		// from a character that does.
 		tl::string whole;
@@ -371,28 +419,10 @@ void put_quoted(output_sink& out, std::string_view text) {
 			return;
 		}
 	}
-	if (plain) {
+	if ((classes & zsh_special) != 0 || ((classes & bang) != 0 && zsh_opt::bang_is_special()))
+		put_zsh_single_quoted(out, text);
+	else
 		out.put(text);
-		return;
-	}
-	// Single quotes, each quote inside as `'\\''` - and, as zsh writes it, no
-	// empty `''` left at either end by a quote there: `'a'` is `\''a'\'`.
-	const bool rc = zsh_opt::rc_quotes();
-	tl::string quoted;
-	quoted.push_back('\'');
-	for (const char c : text) {
-		if (c == '\'')
-			quoted.append(rc ? "''" : "'\\''");
-		else
-			quoted.push_back(c);
-	}
-	quoted.push_back('\'');
-	std::string_view shown = quoted.view();
-	if (!rc && shown.starts_with("''"))
-		shown.remove_prefix(2);
-	if (!rc && shown.ends_with("''") && shown.size() >= 2 && text.back() == '\'')
-		shown.remove_suffix(2);
-	out.put(shown);
 }
 
 // What the listings need to know about one variable.
@@ -488,7 +518,7 @@ bool shows_exported(const described& d) noexcept {
 	return d.exported && (d.level != 0 || d.is_array) && !(d.tied && d.is_array);
 }
 
-void put_value(output_sink& out, const described& d, int style) {
+void put_value(listing_sink& out, const described& d, int style) {
 	if (!d.assigned || (d.display & shell_state::hide_value) != 0)
 		return;
 	out.put('=');
@@ -517,6 +547,7 @@ void put_value(output_sink& out, const described& d, int style) {
 			out.put("]=");
 			put_quoted(out, d.elements[i]);
 			out.put(style == 1 ? '\n' : ' ');
+			out.flush_if_long();
 		}
 		out.put(')');
 		return;
@@ -531,6 +562,7 @@ void put_value(output_sink& out, const described& d, int style) {
 			out.put("  ");
 			put_quoted(out, d.elements[i]);
 			out.put('\n');
+			out.flush_if_long();
 		}
 		out.put(')');
 		return;
@@ -541,6 +573,7 @@ void put_value(output_sink& out, const described& d, int style) {
 		if (i > 0)
 			out.put(' ');
 		put_quoted(out, d.elements[i]);
+		out.flush_if_long();
 	}
 	out.put(" )");
 }
@@ -550,29 +583,37 @@ void put_value(output_sink& out, const described& d, int style) {
 // bash's double quotes for a `declare -p` value: `"`, `$`, a backquote and a
 // backslash escaped; or `$'...'` when a byte does not print.
 void put_bash_quoted(output_sink& out, std::string_view text) {
-	if (tl::string quoted; modifier::append_ansi_c_quoted(text, quoted)) {
-		out.put(quoted.view());
-		return;
-	}
+	const uint8_t classes = classes_of(text);
+	if ((classes & odd) != 0)
+		if (tl::string quoted; modifier::append_ansi_c_quoted(text, quoted)) {
+			out.put(quoted.view());
+			return;
+		}
 	out.put('"');
-	for (const char c : text) {
-		if (c == '"' || c == '$' || c == '`' || c == '\\')
-			out.put('\\');
-		out.put(c);
-	}
+	size_t from = 0;
+	if ((classes & bash_escaped) != 0)
+		for (size_t i = 0; i < text.size(); ++i)
+			if ((kByteClasses[static_cast<unsigned char>(text[i])] & bash_escaped) != 0) {
+				out.put(text.substr(from, i - from));
+				out.put('\\');
+				from = i;
+			}
+	out.put(text.substr(from));
 	out.put('"');
 }
 
 // A hash key in bash's listing: bare unless a byte in it is special to the
 // shell, and `@` and `*`, which would read back as the whole array.
 void put_bash_key(output_sink& out, std::string_view key) {
-	bool plain = !key.empty() && key != "@" && key != "*" && key[0] != '~' && key[0] != '#';
-	for (const char c : key) {
-		const auto u = static_cast<unsigned char>(c);
-		if (u < 0x20 || u == 0x7f || std::strchr(" \t\n'\"\\|&;()<>!{}*[]?^$`", c) != nullptr)
-			plain = false;
-	}
-	if (plain)
+	const auto control = [&] {
+		for (const char c : key)
+			if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)
+				return true;
+		return false;
+	};
+	const uint8_t classes = classes_of(key);
+	if (!key.empty() && key != "@" && key[0] != '~' && key[0] != '#' &&
+	    (classes & bash_special) == 0 && ((classes & odd) == 0 || !control()))
 		out.put(key);
 	else
 		put_bash_quoted(out, key);
@@ -607,7 +648,7 @@ bool put_bash_letters(output_sink& out, const described& d) {
 }
 
 // `declare -p` under basharrays (#365): bash's form, `declare -Ar h=([k]="v" )`.
-void put_bash_elements(output_sink& out, const described& d) {
+void put_bash_elements(listing_sink& out, const described& d) {
 	out.put('(');
 	for (uint32_t i = 0; i < d.elements.count; ++i) {
 		if (i != 0 && !d.is_hash)
@@ -621,11 +662,12 @@ void put_bash_elements(output_sink& out, const described& d) {
 		put_bash_quoted(out, d.elements[i]);
 		if (d.is_hash)
 			out.put(' ');
+		out.flush_if_long();
 	}
 	out.put(')');
 }
 
-void put_bash_declaration(output_sink& out, const described& d) {
+void put_bash_declaration(listing_sink& out, const described& d) {
 	out.put("declare -");
 	if (!put_bash_letters(out, d))
 		out.put('-');
@@ -633,6 +675,7 @@ void put_bash_declaration(output_sink& out, const described& d) {
 	out.put(d.name);
 	if ((!d.assigned && !(d.reference && !d.value.empty())) || d.declared_only) {
 		out.put('\n');
+		out.flush();
 		return;
 	}
 	out.put('=');
@@ -641,18 +684,20 @@ void put_bash_declaration(output_sink& out, const described& d) {
 	else
 		put_bash_quoted(out, d.value);
 	out.put('\n');
+	out.flush();
 }
 
 // A value in bash's `set`: bare unless a byte in it is special to the shell.
 void put_bash_listed(output_sink& out, std::string_view text) {
-	if (tl::string quoted; modifier::append_ansi_c_quoted(text, quoted)) {
-		out.put(quoted.view());
-		return;
-	}
-	bool plain = text.empty() || text[0] != '#';
-	for (size_t i = 0; i < text.size() && plain; ++i)
-		plain = std::strchr(" \t\n'\"\\|&;()<>!{}*[]?^$`", text[i]) == nullptr &&
-		        (text[i] != '~' || (i != 0 && text[i - 1] != '=' && text[i - 1] != ':'));
+	const uint8_t classes = classes_of(text);
+	if ((classes & odd) != 0)
+		if (tl::string quoted; modifier::append_ansi_c_quoted(text, quoted)) {
+			out.put(quoted.view());
+			return;
+		}
+	bool plain = (classes & bash_special) == 0 && !text.starts_with('#');
+	for (size_t i = text.find('~'); plain && i != std::string_view::npos; i = text.find('~', i + 1))
+		plain = i != 0 && text[i - 1] != '=' && text[i - 1] != ':';
 	if (plain)
 		out.put(text);
 	else
@@ -661,7 +706,7 @@ void put_bash_listed(output_sink& out, std::string_view text) {
 
 // `typeset -p`: a declaration that reads back.
 // `posix_readonly` is `readonly -p`'s, which names itself under posixbuiltins.
-void put_declaration(output_sink& out, const shell_state& state, const described& d, int style,
+void put_declaration(listing_sink& out, const shell_state& state, const described& d, int style,
                      bool posix_readonly = false) {
 	if (state.opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
 		put_bash_declaration(out, d);
@@ -739,12 +784,14 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 			put_quoted(out, std::string_view{&d.separator, d.separator == 0 ? size_t{0} : size_t{1}});
 		}
 		out.put('\n');
+		out.flush();
 		return;
 	}
 	out.put(' ');
 	out.put(d.name);
 	put_value(out, d, style);
 	out.put('\n');
+	out.flush();
 }
 
 // `typeset +m`: the attribute words, then the name.
@@ -801,7 +848,7 @@ bool declares_unset(const shell_state& state) noexcept {
 
 enum class listing : uint8_t { declaration, value, names, full };
 
-void put_listing(output_sink& out, const shell_state& state, const described& d, listing how,
+void put_listing(listing_sink& out, const shell_state& state, const described& d, listing how,
                  int style, bool posix_readonly = false) {
 	switch (how) {
 		case listing::declaration:
@@ -811,17 +858,20 @@ void put_listing(output_sink& out, const shell_state& state, const described& d,
 			out.put(d.name);
 			put_value(out, d, 0);
 			out.put('\n');
+			out.flush();
 			return;
 		case listing::names:
 			put_attribute_words(out, d);
 			out.put(d.name);
 			out.put('\n');
+			out.flush();
 			return;
 		case listing::full:
 			put_attribute_words(out, d);
 			out.put(d.name);
 			put_value(out, d, 0);
 			out.put('\n');
+			out.flush();
 			return;
 	}
 }
@@ -1158,7 +1208,7 @@ constexpr builtin_result kAborts{1, control_flow::exit_shell, 1, failure_kind::a
 
 } // namespace
 
-void list_bash_variables(const shell_state& state, output_sink& out) {
+void list_bash_variables(const shell_state& state, listing_sink& out) {
 	for (const auto& row : state.variables()) {
 		if (!row.assigned && !row.is_reference)
 			continue;
@@ -1170,6 +1220,7 @@ void list_bash_variables(const shell_state& state, output_sink& out) {
 		else
 			put_bash_listed(out, d.value);
 		out.put('\n');
+		out.flush();
 	}
 	// `(set -o posix; set)` is how a bash script lists its variables alone.
 	if ((state.opts().shopts & shopt::kPosix) != 0)
@@ -1304,7 +1355,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		       (!export_builtin || row.exported);
 	};
 
-	output_sink out{state.captured_output()};
+	listing_sink out{state.captured_output()};
 
 	// +T: alone it lists the tied names, and with a name it is refused.
 	if (o.untie) {
@@ -2677,7 +2728,7 @@ void shell_state::declaration_of(std::string_view name, tl::string& out) const {
 	const variable_row* const row = find_row(rows, read_name(name));
 	if (row == nullptr)
 		return;
-	output_sink sink{&out};
+	listing_sink sink{&out};
 	put_bash_declaration(sink, describe(*this, *row));
 	out.pop_back();  // its newline
 }

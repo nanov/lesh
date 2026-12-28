@@ -73,7 +73,7 @@ size_t argc_of(char** argv) noexcept {
 
 // Defined further down, beside `trap`'s re-inputtable listing. `export` and
 // `readonly` need it, and they come first in the file.
-void print_single_quoted(std::string_view text);
+void put_single_quoted(output_sink& out, std::string_view text);
 
 // --- regular builtins --------------------------------------------------------
 
@@ -2145,37 +2145,43 @@ builtin_result builtin_ttyctl(shell_state& state, char** argv) {
 // `export x` - and printing `x=''` for it would create the variable on re-input,
 // naming something that does not exist. dash prints both forms bare (#71).
 // An Array's elements as a list a shell reads back (#283): `('a' 'b c' '')`.
-void print_array_list(const array_view& elements) {
-	std::fputc('(', stdout);
+void put_array_list(listing_sink& out, const array_view& elements) {
+	out.put('(');
 	for (uint32_t i = 0; i < elements.count; ++i) {
 		if (i > 0)
-			std::fputc(' ', stdout);
-		print_single_quoted(elements[i]);
+			out.put(' ');
+		put_single_quoted(out, elements[i]);
+		out.flush_if_long();
 	}
-	std::fputc(')', stdout);
+	out.put(')');
 }
 
-void print_declaration(std::string_view keyword, const shell_state::variable_row& row) {
+void put_declaration(listing_sink& out, std::string_view keyword,
+                     const shell_state::variable_row& row) {
 	// An Array is not in the environment, so `export -p` has nothing to say of
 	// it; `readonly -p` says it in two lines a shell reads back, since a
 	// declaration utility takes no list (#283).
 	if (row.is_array) {
 		if (keyword != "readonly")
 			return;
-		std::fwrite(row.name.data(), 1, row.name.size(), stdout);
-		std::fputc('=', stdout);
-		print_array_list(row.elements);
-		std::fputc('\n', stdout);
-		std::printf("readonly %.*s\n", static_cast<int>(row.name.size()), row.name.data());
+		out.put(row.name);
+		out.put('=');
+		put_array_list(out, row.elements);
+		out.put("\nreadonly ");
+		out.put(row.name);
+		out.put('\n');
+		out.flush_if_long();
 		return;
 	}
-	std::printf("%.*s %.*s", static_cast<int>(keyword.size()), keyword.data(),
-	            static_cast<int>(row.name.size()), row.name.data());
+	out.put(keyword);
+	out.put(' ');
+	out.put(row.name);
 	if (row.assigned) {
-		std::fputc('=', stdout);
-		print_single_quoted(row.value);
+		out.put('=');
+		put_single_quoted(out, row.value);
 	}
-	std::fputc('\n', stdout);
+	out.put('\n');
+	out.flush_if_long();
 }
 
 // `export` and `readonly` differ in one flag and one predicate, so they share a
@@ -2271,9 +2277,10 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 			char* listing[] = {list, letters, nullptr};
 			return builtin_typeset(state, listing);
 		}
+		listing_sink out;
 		for (const auto& row : state.variables())
 			if (make_readonly ? row.readonly : row.exported)
-				print_declaration(keyword, row);
+				put_declaration(out, keyword, row);
 		return {0};
 	}
 
@@ -2835,29 +2842,31 @@ void print_variables(const shell_state& state) {
 		       c == '_' || c == '/' || c == '.' || c == ',' ||
 		       c == ':' || c == '@' || c == '%' || c == '+' || c == '-' || c == '=';
 	};
+	listing_sink out;
 	for (const auto& row : state.variables()) {
 		if (!row.assigned)
 			continue;
-		std::fwrite(row.name.data(), 1, row.name.size(), stdout);
+		out.flush_if_long();
+		out.put(row.name);
 		if ((state.display_flags(row.name) & shell_state::hide_value) != 0) [[unlikely]] {
-			std::fputc('\n', stdout);
+			out.put('\n');
 			continue;
 		}
-		std::fputc('=', stdout);
+		out.put('=');
 		if (row.is_array) {
-			print_array_list(row.elements);  // #283
-			std::fputc('\n', stdout);
+			put_array_list(out, row.elements);  // #283
+			out.put('\n');
 			continue;
 		}
 		// dash quotes every value.
 		bool bare = !row.value.empty() && state.current_emulation().shell != emulation::sh;
-		for (const char c : row.value)
-			bare = bare && plain(static_cast<unsigned char>(c));
+		for (size_t i = 0; bare && i < row.value.size(); ++i)
+			bare = plain(static_cast<unsigned char>(row.value[i]));
 		if (bare)
-			std::fwrite(row.value.data(), 1, row.value.size(), stdout);
+			out.put(row.value);
 		else
-			print_single_quoted(row.value);
-		std::fputc('\n', stdout);
+			put_single_quoted(out, row.value);
+		out.put('\n');
 	}
 }
 
@@ -3055,7 +3064,7 @@ bool names_monitor(char** word) noexcept {
 builtin_result builtin_set(shell_state& state, char** argv) {
 	if (argv[1] == nullptr) {
 		if (state.current_emulation().shell == emulation::bash) {
-			output_sink out{state.captured_output()};
+			listing_sink out{state.captured_output()};
 			list_bash_variables(state, out);
 			return {0};
 		}
@@ -3269,15 +3278,14 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 // RE-INPUT, and a trap command containing a quote is the case that decides whether
 // it really can be. Printing the text raw produced a line that changed meaning
 // when it was sourced back.
-void print_single_quoted(std::string_view text) {
-	std::fputc('\'', stdout);
-	for (const char c : text) {
-		if (c == '\'')
-			std::fputs(zsh_opt::rc_quotes() ? "''" : "'\\''", stdout);
-		else
-			std::fputc(c, stdout);
+void put_single_quoted(output_sink& out, std::string_view text) {
+	out.put('\'');
+	for (size_t at = 0; (at = text.find('\'')) != std::string_view::npos; text.remove_prefix(at + 1)) {
+		out.put(text.substr(0, at));
+		out.put(zsh_opt::rc_quotes() ? "''" : "'\\''");
 	}
-	std::fputc('\'', stdout);
+	out.put(text);
+	out.put('\'');
 }
 
 // One `trap -- ACTION CONDITION` line.
@@ -3305,12 +3313,11 @@ void print_trap(const shell_state& state, int signo, bool include_default) {
 	const emulation shell = state.current_emulation().shell;
 	const bool zsh_quoting = shell == emulation::zsh || shell == emulation::lesh;
 	const auto put_action = [&](std::string_view action) {
-		if (zsh_quoting) {
-			output_sink out;
+		output_sink out;
+		if (zsh_quoting)
 			put_zsh_quoted(out, action);
-		} else {
-			print_single_quoted(action);
-		}
+		else
+			put_single_quoted(out, action);
 	};
 	// bash lists a signal with its SIG.
 	const bool prefix = signo != kExitTrap && signo < kMaxSignal &&
@@ -7836,17 +7843,16 @@ int report_bad_number(const shell_state& state, std::string_view builtin,
 
 void print_alias(const shell_state& state, std::string_view name, std::string_view value) {
 	const emulation shell = state.current_emulation().shell;
-	std::printf("%s%.*s=", 
-	            shell == emulation::bash && (state.opts().shopts & shopt::kPosix) == 0 ? "alias " : "",
-	             static_cast<int>(name.size()),
-	            name.data());
-	if (shell == emulation::zsh || shell == emulation::lesh) {
-		output_sink out;
+	listing_sink out;
+	if (shell == emulation::bash && (state.opts().shopts & shopt::kPosix) == 0)
+		out.put("alias ");
+	out.put(name);
+	out.put('=');
+	if (shell == emulation::zsh || shell == emulation::lesh)
 		put_zsh_quoted(out, value);
-	} else {
-		print_single_quoted(value);
-	}
-	std::fputc('\n', stdout);
+	else
+		put_single_quoted(out, value);
+	out.put('\n');
 }
 
 builtin_kind classify_builtin(std::string_view name) noexcept {

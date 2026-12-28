@@ -23,3 +23,9 @@ alias zz='a b'; type -t zz; command -v zz; echo $?; shopt -s expand_aliases; typ
 
 --- listings: only a declaration utility named literally keeps its operand whole
 w='a b'; m=export; $m n=$w; echo "$n"; command export n=$w; echo "$n"; \export n=$w; echo "$n"; export n=$w; echo "$n"
+
+--- escapes at the ends of a listed value and between its runs (#503)
+for t in '"' '""' '"a' 'a"' '$a`b`"c"\d' '\\' 'é"' '~' 'a:~' 'a=~b' 'a~b' '#a' 'a#' 'é' "it's"; do x=$t; declare -p x; a=("$t" "$t"); declare -p a; set | grep '^[ax]='; done; declare -A h; h['a$b']='"'; declare -p h
+
+--- a listing longer than one write (#503)
+a=({1..3000}'"x'); b=1; declare -p a b | cksum; x=$(declare -p a); echo ${#x}

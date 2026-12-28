@@ -121,6 +121,34 @@ private:
 	lesh::tl::string* _into;
 };
 
+// A sink for a listing, which is written in many small pieces. For stdout the
+// pieces are put together here and handed over by `flush`, one fwrite in place of
+// an fputc or fwrite each; a sink that is a string already takes them as they come.
+// Call `flush` after each line, so that a message on stderr stays in its place, and
+// `flush_if_long` after each element of a list, which may be of any length.
+class listing_sink : public output_sink {
+public:
+	explicit listing_sink(lesh::tl::string* into = nullptr) noexcept
+		: output_sink{into != nullptr ? into : &_text} {}
+	listing_sink(const listing_sink&) = delete;
+	listing_sink& operator=(const listing_sink&) = delete;
+	~listing_sink() { flush(); }
+
+	void flush() {
+		if (_text.empty())
+			return;
+		std::fwrite(_text.data(), 1, _text.size(), stdout);
+		_text.clear();
+	}
+	void flush_if_long() {
+		if (_text.size() >= 4096)
+			flush();
+	}
+
+private:
+	lesh::tl::string _text;
+};
+
 // As bash's `declare -p` quotes a value and a hash's key (builtin_typeset.cpp).
 void put_bash_quoted(output_sink& out, std::string_view text);
 void put_bash_key(output_sink& out, std::string_view key);

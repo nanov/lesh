@@ -70,7 +70,7 @@ builtin_result zsh_alias(shell_state& state, char** argv) {
 		report_zsh(who, "illegal combination of options");
 		return kFailed;
 	}
-	output_sink out{state.captured_output()};
+	listing_sink out{state.captured_output()};
 	const auto kind = o.suffix ? shell_state::alias_kind::suffix : shell_state::alias_kind::command;
 	const auto wanted = [&](std::string_view name) {
 		return (!o.global && !o.regular) || state.alias_is_global(name) == o.global;
@@ -79,6 +79,7 @@ builtin_result zsh_alias(shell_state& state, char** argv) {
 		if (o.names) {
 			put_zsh_quoted(out, row.name);
 			out.put('\n');
+			out.flush();
 			return;
 		}
 		if (o.list) {
@@ -95,6 +96,7 @@ builtin_result zsh_alias(shell_state& state, char** argv) {
 		out.put('=');
 		put_zsh_quoted(out, row.value);
 		out.put('\n');
+		out.flush();
 	};
 	if (*at == nullptr) {
 		for (const auto& row : state.aliases(kind))
