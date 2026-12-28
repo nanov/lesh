@@ -14472,6 +14472,22 @@ bool printf_evaluates_nothing(const shell_state& state, char* const* argv) {
 
 } // namespace
 
+// Whether `print` leaves nothing behind: `-v` assigns, `-s` and `-S` write the
+// history, `-z` the editor's buffer, and `-f`'s numbers are arithmetic. An operand
+// that looks like one of them costs the fork and nothing else.
+static bool print_only_writes(char* const* argv) noexcept {
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		if (argv[i][0] != '-') [[likely]]
+			continue;
+		const std::string_view letters{argv[i] + 1};
+		if (letters.empty() || letters == "-")
+			break;
+		if (letters.find_first_of("vsSzf") != std::string_view::npos)
+			return false;
+	}
+	return true;
+}
+
 // The builtins a `$( )` may run in the shell itself (#291): each reads the
 // shell's state and changes none of it, and writes its output through
 // output_sink. What the subshell would have seen differently is refused per
@@ -14480,7 +14496,9 @@ bool printf_evaluates_nothing(const shell_state& state, char* const* argv) {
 // /dev or /proc could reach the same files, so there `test` forks too.
 bool tree_walking_executor::builtin_fits_capture(char* const* argv) const {
 	const std::string_view name{argv[0]};
-	if (name == "echo" || name == "print" || name == "pwd" || name == "true" ||
+	if (name == "print")
+		return print_only_writes(argv);
+	if (name == "echo" || name == "pwd" || name == "true" ||
 	    name == "false" || name == ":")
 		return true;
 	if (name == "printf")
