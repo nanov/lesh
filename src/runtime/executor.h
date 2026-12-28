@@ -573,6 +573,9 @@ private:
 	// endtrapscope). `status` is the call's, and a `return` in the trap
 	// replaces it.
 	void run_function_exit_trap(int& status);
+	[[nodiscard]] bool is_modifier_at(const tl::arena_array<std::string_view>& fields,
+	                                  size_t at) const;
+	int no_command_to_redirect();
 	[[nodiscard]] uint32_t noglob_words(const syntax::tree& t, const syntax::node& self) const;
 	// `exec -c -l -a NAME` (zsh, bash).
 	struct exec_options {
@@ -676,6 +679,11 @@ private:
 	[[nodiscard]] int refuse_rm_star(const syntax::tree& t, syntax::node_index n,
 	                                 tl::arena_blocks& blocks);
 	enum class stage_place : uint8_t { process, shell, layer };
+	// What a last stage run in the shell leaves in zsh: a status, or none where
+	// nothing ran - an assignment, `$empty`, a `noglob` or an `exec` alone.
+	// $pipestatus has no element for it then, and $? is the stage's before it
+	// unless a command substitution gave one (#511).
+	enum class stage_left : uint8_t { status, nothing, substitution };
 	// Whether a stage is placed by the word past `noglob` and `-`: the presets
 	// with zsh's expansion. The ksh preset takes the two off as well, and places
 	// the stage by the word it begins with.
@@ -984,8 +992,7 @@ private:
 	int run_trap_action(int signo, bool function, const tl::string& command);
 	// A pipeline's statuses, one per stage. zsh leaves out a last stage the
 	// shell ran that was assignments alone.
-	void record_pipeline(const syntax::tree& t, syntax::node_index n, const int* statuses,
-	                     uint32_t count, bool last_in_shell);
+	void record_pipeline(int* statuses, uint32_t count, bool last_in_shell);
 	// zsh's and bash's `time` and `coproc` (job_keywords.cpp).
 	// Out of line under LTO too: run_node's frame is every command's.
 	[[gnu::noinline]] int run_timed(const syntax::tree& t, syntax::node_index n);
@@ -2153,6 +2160,16 @@ private:
 	const syntax::tree* _stage_tree = nullptr;
 	syntax::node_index _stage_command = syntax::no_node;
 	uint32_t _stage_pipes = 0;
+	// What the last stage was when it was no process and no builtin (#511).
+	stage_left _stage_left = stage_left::status;
+	// The last simple command that came to nothing to run.
+	struct {
+		const syntax::tree* tree = nullptr;
+		syntax::node_index node = syntax::no_node;
+	} _ran_nothing;
+	// Whether the words build_argv found no command in were `noglob`s: with a
+	// redirection they are zsh's error, and not its $NULLCMD.
+	bool _noglob_alone = false;
 	// The output of a builtin run by capture_in_process, kept for its capacity.
 	tl::string _capture_text;
 	// See captured_in_layer.

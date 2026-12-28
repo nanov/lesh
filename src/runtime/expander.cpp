@@ -9574,6 +9574,13 @@ bool declaration_scan::note_expanded_word(std::string_view field, bool literal) 
 		return !literal || _after_command || _after_builtin || _after_noglob;
 	}
 	switch (field.size()) {
+		case 1:
+			// zsh's `-`, which lets go of a `builtin`; the others have no such word.
+			if (field == "-" && !_after_command) {
+				_after_builtin = true;
+				return true;
+			}
+			break;
 		case 5:
 			if (field == "alias") {
 				_state = state::defining;
@@ -9585,7 +9592,7 @@ bool declaration_scan::note_expanded_word(std::string_view field, bool literal) 
 			// executor drops it from argv.
 			if (field == "noglob") {
 				_after_noglob = true;
-				return false;
+				return true;
 			}
 			break;
 		case 7:

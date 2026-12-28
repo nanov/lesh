@@ -645,6 +645,8 @@ public:
 	// which is otherwise a view into the source - so an argv can point at the
 	// fields themselves instead of copying each one a second time.
 	void terminate_fields() noexcept { _terminate_fields = true; }
+	// The words after a `noglob` that only expansion told.
+	void stop_globbing() noexcept { _glob_enabled = false; }
 	// Every word from here on has the tildes of `name=value`, as under
 	// magicequalsubst: zsh's builtins that take assignments read theirs so.
 	void read_values() noexcept {

@@ -2260,7 +2260,10 @@ TEST_F(ParserTest, NoglobIsMarkedAmongTheModifiers) {
 	EXPECT_EQ(marked("x=1 builtin noglob noglob a", zsh), words(3));
 	EXPECT_EQ(marked("exec noglob a", zsh), words(2));
 	EXPECT_EQ(marked("noglob a noglob b", zsh), words(1));
-	for (const char* src : {"a noglob b", "command noglob a", "noglob", "- noglob", "\\noglob a"})
+	// Alone it is a command that does nothing (#511).
+	EXPECT_EQ(marked("noglob", zsh), words(1));
+	EXPECT_EQ(marked("- noglob", zsh), words(2));
+	for (const char* src : {"a noglob b", "command noglob a", "\\noglob a"})
 		EXPECT_EQ(marked(src, zsh), 0u) << src;
 	// The ksh preset knows it as the first word alone.
 	EXPECT_EQ(marked("noglob a", ksh), words(1));

@@ -2372,16 +2372,14 @@ private:
 	}
 
 	// kSimpleNoglob and its count, when a literal `noglob` is among the precommand
-	// modifiers the command begins with and another word follows it.
+	// modifiers the command begins with.
 	[[gnu::noinline]] uint32_t noglob_modifier(uint32_t mark) const noexcept {
 		uint32_t words = 0;
-		uint32_t seen = 0;   // the words up to the last `noglob`
-		uint32_t found = 0;  // that, once a word followed it
+		uint32_t found = 0;  // the words up to the last `noglob`
 		for (uint32_t i = mark; i < _scratch.size(); ++i) {
 			const node& w = _tree[_scratch[i]];
 			if (w.kind != node_kind::word)
 				continue;
-			found = seen;
 			// The ksh preset, which has no timed stages either, knows the first word alone.
 			if (found != 0 && !_times_stages)
 				break;
@@ -2391,7 +2389,7 @@ private:
 			const std::string_view text = text_of_token(w.first_token);
 			++words;
 			if (text == "noglob")
-				seen = words;
+				found = words;
 			else if (!_times_stages || (text != "-" && text != "builtin" && text != "exec"))
 				break;
 		}
@@ -3364,7 +3362,7 @@ private:
 			record_missing(n.error, parse_error::missing_operand);
 		// The first child like `noglob` or a modifier before one, or not a word
 		// at all (an assignment or a redirection may come first): only then look.
-		if (_zsh_grammar && _scratch.size() > mark + 1) [[unlikely]] {
+		if (_zsh_grammar && _scratch.size() > mark) [[unlikely]] {
 			const node& head = _tree[_scratch[mark]];
 			if (head.kind != node_kind::word || may_be_modifier(text_of_token(head.first_token)))
 				n.aux = noglob_modifier(mark);

@@ -811,7 +811,7 @@ public:
 				return records_zsh | records_bash;
 			case node_kind::function_definition:
 				// `() { } args` runs the body now, with words.
-				return (n.aux & kFunctionAnonymous) != 0 ? records_zsh : 0;
+				return (n.aux & kFunctionAnonymous) != 0 && n.children_count > 1 ? records_zsh : 0;
 			case node_kind::for_loop:
 				if ((n.aux & for_select) != 0)
 					return records_zsh;

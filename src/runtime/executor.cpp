@@ -8154,6 +8154,27 @@ private:
 	fields.truncate(kept);
 }
 
+// Whether the field at `at` is read as a modifier: every one before it is, and
+// none of them is a function's name.
+[[gnu::cold]] bool tree_walking_executor::is_modifier_at(
+	const tl::arena_array<std::string_view>& fields, size_t at) const {
+	for (size_t i = 0; i <= at; ++i) {
+		const std::string_view word = fields[i];
+		if ((word != "noglob" && word != "-" && word != "builtin" && word != "exec") ||
+		    ((i == 0 || fields[i - 1] != "builtin") && _state.has_function(word)))
+			return false;
+	}
+	return true;
+}
+
+// zsh's answer to `noglob >f`, where a `>f` alone would run $NULLCMD.
+[[gnu::cold]] int tree_walking_executor::no_command_to_redirect() {
+	report_zsh({}, "redirection with no command");
+	_expansion_error = true;
+	_no_match = true;
+	return abort_to_eval();
+}
+
 // How many of the command's words are its precommand modifiers up to the last
 // `noglob` the parser found (kSimpleNoglob). A function named like one of them is
 // called instead, as in zsh, and what follows it is its operands.
@@ -8222,8 +8243,9 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	_saw_extended_assignment = false;
 	// Published to the state once argv holds their names - see below.
 	tl::vector<shell_state::declaration_operand> operands;
-	// Whether the command's name had expanded before a pattern failed (#338).
-	bool named_before_failure = false;
+	// The fields there were when a pattern failed (#338): with none, or modifiers
+	// alone, it was the command's name that did.
+	size_t before_failure = 0;
 
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node_index child = t.child_of(self, i);
@@ -8276,13 +8298,22 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 		// the scan where it was rather than settling it on nothing.
 		// zsh stops at the first pattern that matched nothing (#338).
 		if (ex.zsh_error()) [[unlikely]] {
-			named_before_failure = before != 0;
+			before_failure = before;
 			break;
 		}
 		if (declaration.searching() && fields.size() > before) {
 			const bool literal =
 				(t.token_at(t[child].first_token).flags & syntax::flag_literal) != 0;
 			if (declaration.note_expanded_word(fields[before], literal)) [[unlikely]] {
+				// `$c print a*` with c=noglob, and `"noglob"`: one the parser could
+				// not see (#511).
+				if (fields[before] == "noglob") {
+					if (reads_modifiers() && is_modifier_at(fields, before)) {
+						noglobs = static_cast<uint32_t>(before) + 1;
+						ex.stop_globbing();
+					}
+					continue;
+				}
 				if (!_state.like_zsh())
 					declaration.settle_as_others(literal, _state.current_emulation().shell == emulation::bash);
 				else if (declaration.settle_as_zsh(literal))
@@ -8299,19 +8330,20 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	// `/bin/echo [a`. `command` always names an external command. A builtin's or
 	// a function's words abort (#338).
 	// Not in bash, where failglob abandons the line whatever the command is.
-	if (named_before_failure && ex.glob_failed() &&
+	if (before_failure != 0 && ex.glob_failed() &&
 	    _state.opts().on(zsh_opt::opt::errorabort) &&
 	    !_state.opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
 		// Behind a `-` the command is the word after it, and `builtin` lets go
 		// before a `-` or a `command`.
 		size_t at = 0;
-		while (reads_modifiers() && at + 1 < fields.size() &&
-		       (fields[at] == "-" || (fields[at] == "builtin" &&
+		while (reads_modifiers() && at < before_failure &&
+		       (fields[at] == "-" || (fields[at] == "builtin" && at + 1 < before_failure &&
 		                              (fields[at + 1] == "-" || fields[at + 1] == "command"))))
 			++at;
-		const std::string_view name = fields[at];
-		if (name == "command" || (classify_builtin(_state, name) == builtin_kind::none &&
-		                          !_state.has_function(name))) {
+		if (at < before_failure &&
+		    (fields[at] == "command" ? at + 1 < before_failure
+		                             : classify_builtin(_state, fields[at]) == builtin_kind::none &&
+		                                   !_state.has_function(fields[at]))) {
 			_expansion_error = true;
 			_no_match = true;
 			return false;
@@ -8332,8 +8364,10 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	if (noglobs != 0) [[unlikely]]
 		drop_noglobs(fields, noglobs);
 
-	if (fields.empty())
+	if (fields.empty()) {
+		_noglob_alone = noglobs != 0 && !has_assignment_child(t, n);
 		return false;
+	}
 
 	// The fields ARE the words (#326): each is a NUL-terminated block, and the
 	// expander's blocks go to the CALLER's owner, because `argv` outlives this
@@ -10989,6 +11023,8 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
                                     const tl::arena_array<std::string_view>& assignments,
                                     bool demoted) {
 	const bool fatal = !demoted && !_state.interactive();
+	if (argv[1] == nullptr && !has_redirections(t, n))
+		_ran_nothing = {&t, n};
 
 	// `exec cmd` inside a layered `$( )` (#331 phase 4): the body forks
 	// before the redirections, and the child replaces itself. `exec` with
@@ -11297,7 +11333,7 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 	// zsh's precommand modifiers before a `command` (#A01): `-` runs the
 	// command with `-` before its argv[0], `builtin` runs a builtin, never a
 	// function. bash has `builtin` too; the sh preset has neither.
-	if (argv.size() > 2 && (argv[0][0] == '-' || argv[0][0] == 'b') &&
+	if ((argv[0][0] == '-' || argv[0][0] == 'b') &&
 	    _state.current_emulation().shell != emulation::sh) [[unlikely]] {
 		take_zsh_modifiers(argv, opts);
 	}
@@ -11342,7 +11378,8 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 		argv.truncate(argv.size() - here.operand);
 		opts.present = true;
 		opts.external = _state.like_zsh() && !_state.opts().on(zsh_opt::opt::posixbuiltins);
-		if (argv.empty() || argv[0] == nullptr)
+		// zsh's `command` names a program, and `command command x` the one of that name.
+		if (argv.empty() || argv[0] == nullptr || opts.external)
 			return opts;
 		// bash's `command builtin NAME`.
 		if (argv.size() > 2 && argv[0][0] == 'b' &&
@@ -11358,8 +11395,14 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
                                                command_prefix& opts) {
 	for (;;) {
 		const std::string_view word{argv[0]};
-		if (argv.size() <= 2 || (word != "-" && word != "builtin"))
+		if (word != "-" && word != "builtin")
 			return;
+		// Alone it is a command that does nothing in zsh.
+		if (argv.size() <= 2) {
+			if (argv.size() == 2 && reads_modifiers() && !_state.has_function(word))
+				argv.truncate(0);
+			return;
+		}
 		if (word == "-" && _state.current_emulation().shell == emulation::bash)
 			return;
 		// A function named `builtin` or `-` comes first in zsh (its run-help tests).
@@ -11381,8 +11424,10 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 		for (size_t i = 0; i + 1 < argv.size(); ++i)
 			argv[i] = argv[i + 1];
 		argv.truncate(argv.size() - 1);
-		if (lets_go)
+		if (lets_go) {
+			opts.present = false;  // of a `builtin` before it as well
 			continue;
+		}
 		if (word == "-") {
 			_argv0_text.assign("-");
 			_argv0_text.append(argv[0]);
@@ -11658,7 +11703,8 @@ inline int tree_walking_executor::run_eval_operands(char* const* argv) {
 	// builtin whose redirections must NOT be put back: `exec >log` redirects the
 	// shell for the rest of its life.
 	if (which == executor_builtin::exec) {
-		status = run_exec(t, n, argv, assignments, cmd.present);
+		// zsh's `builtin exec` is `exec`: what fails ends the shell (#511).
+		status = run_exec(t, n, argv, assignments, cmd.present && !reads_modifiers());
 		return true;
 	}
 
@@ -12329,6 +12375,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 
 	const bool redirected_only = !has_command && has_redirections(t, n);
 	// zsh's `>file` and `<file` with no command run $NULLCMD and $READNULLCMD.
+	if (redirected_only && _noglob_alone) [[unlikely]]
+		return no_command_to_redirect();
 	if (redirected_only && wants_null_command(t, n)) [[unlikely]] {
 		if (!push_null_command(t, n, argv, blocks))
 			return abort_to_eval();
@@ -12376,6 +12424,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			trace_command(traced, nullptr);
 		if (_keeps_last_argument) [[unlikely]]
 			note_last_argument(argv);
+		if (!redirected_only)
+			_ran_nothing = {&t, n};
 		return _substitutions != substitutions_before ? _state.last_status() : 0;
 	}
 
@@ -12468,8 +12518,12 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// check above, not before it: `readonly a=a; a=b command` is still an assignment
 	// error that kills a non-interactive shell, which is three of error-p.tst's
 	// assertions and the regression that returning early here caused.
-	if (argv.empty() || argv[0] == nullptr)
+	if (argv.empty() || argv[0] == nullptr) {
+		if (reads_modifiers() && has_redirections(t, n))
+			return no_command_to_redirect();
+		_ran_nothing = {&t, n};
 		return 0;
+	}
 
 	// The registry's answer for this name, ONCE (#326): the search below asks
 	// whether it is special, whether it is a builtin at all, which executor
@@ -12989,6 +13043,8 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage, b
 		// rather than through run_redirections_only, which forks one of its own.
 		// The stage used to be skipped entirely, so `echo a | >out` created no file.
 		// zsh's `<file | cmd` runs $READNULLCMD, as it does outside a pipeline.
+		if (_noglob_alone && has_redirections(t, stage)) [[unlikely]]
+			return no_command_to_redirect();
 		if (has_redirections(t, stage) && wants_null_command(t, stage)) [[unlikely]] {
 			if (!push_null_command(t, stage, argv, blocks))
 				return 1;
@@ -13015,7 +13071,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage, b
 	// stub-that-succeeds failure once more.
 	const command_prefix cmd = take_command_prefix(argv);
 	if (argv.empty() || argv[0] == nullptr)
-		return 0;
+		return reads_modifiers() && has_redirections(t, stage) ? no_command_to_redirect() : 0;
 	if (_state.opts().trace) [[unlikely]]
 		trace_command(tl::arena_array<std::string_view>{_pool, 1}, argv.data(), &t, stage);
 
@@ -13254,8 +13310,14 @@ int tree_walking_executor::run_last_stage_in_shell(const tree& t, node_index sta
 	_stage_tree = &t;
 	_stage_command = stage;
 	_stage_pipes = 1u;
+	_ran_nothing = {};
+	const uint64_t substitutions_before = _substitutions;
 	const int status =
 		place == stage_place::layer ? run_stage_in_layer(t, stage) : run_node(t, stage);
+	// Of the stage itself: `| { x=1 }` is a group, and leaves a status.
+	_stage_left = _ran_nothing.node != stage || _ran_nothing.tree != &t ? stage_left::status
+	              : _substitutions == substitutions_before              ? stage_left::nothing
+	                                                                    : stage_left::substitution;
 	_stage_tree = outer_tree;
 	_stage_command = outer_command;
 	_stage_pipes = outer_pipes;
@@ -13708,7 +13770,10 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	int rightmost_failure = 0;
 	uint64_t died_of = 0;
 	bool reaped = false;
+	const bool shells_last = runs_last_here && place == stage_place::shell;
 	for (size_t i = 0; i < pids.size(); ++i) {
+		if (shells_last && i + 1 == pids.size() && _stage_left == stage_left::nothing)
+			statuses[i] = last_status;
 		int status = statuses[i];
 		if (pids[i] > 0) {
 			int wait_status = 0;
@@ -13722,6 +13787,8 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 			rightmost_failure = status;
 		if (i + 1 == pids.size())
 			last_status = status;
+		else if (i + 2 == pids.size())
+			last_status = status;  // of the stage before the last one
 	}
 	if (streams_first && capture_pipe[1] >= 0) {
 		read_scratch_file(capture_pipe[1], *capture);
@@ -13734,8 +13801,7 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	}
 	if (reaped && capture != nullptr)
 		await_reaped_sigchld();
-	record_pipeline(t, n, statuses.data(), static_cast<uint32_t>(statuses.size()),
-	                runs_last_here && place == stage_place::shell);
+	record_pipeline(statuses.data(), static_cast<uint32_t>(statuses.size()), shells_last);
 	return _state.opts().pipefail ? rightmost_failure : last_status;
 }
 
@@ -14152,6 +14218,8 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// no wait status; with no terminal handed out, the note below has nothing
 	// to ask of it anyway.
 	if (in_shell_status >= 0) {
+		if (_stage_left == stage_left::nothing && _state.opts().on(zsh_opt::opt::lastpipe))
+			in_shell_status = last_status;
 		last_status = in_shell_status;
 		last_wait = 0;
 		statuses.push(in_shell_status);
@@ -14160,7 +14228,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			rightmost_failure_wait = 0;
 		}
 	}
-	record_pipeline(t, n, statuses.data(), static_cast<uint32_t>(statuses.size()),
+	record_pipeline(statuses.data(), static_cast<uint32_t>(statuses.size()),
 	                in_shell_status >= 0 && _state.opts().on(zsh_opt::opt::lastpipe));
 	// The option is read AFTER the pipeline ran. Under sh every stage is its own
 	// process, so a stage that turns it on cannot change the status of the
@@ -14224,20 +14292,10 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 // that caught the interrupt and went on writing.
 // --- $pipestatus and $PIPESTATUS (#421) ----------------------------------------
 
-void tree_walking_executor::record_pipeline(const tree& t, node_index n, const int* statuses,
-                                            uint32_t count, bool last_in_shell) {
-	// zsh gives a last stage the shell ran a slot only when it was a builtin,
-	// a function or a compound command: `true | x=1` records one status.
-	if (last_in_shell && count > 1 && _state.statuses_style() == shell_state::status_style::zsh) {
-		const node& last = t[t.child_of(t[n], t[n].children_count - 1)];
-		if (last.kind == node_kind::simple_command) {
-			bool named = false;
-			for (uint32_t i = 0; i < last.children_count && !named; ++i)
-				named = t[t.child_of(last, i)].kind == node_kind::word;
-			if (!named)
-				--count;
-		}
-	}
+void tree_walking_executor::record_pipeline(int* statuses, uint32_t count, bool last_in_shell) {
+	if (last_in_shell && count > 1 && _stage_left != stage_left::status &&
+	    _state.statuses_style() == shell_state::status_style::zsh)
+		--count;
 	_state.record_statuses({statuses, count});
 }
 
@@ -14538,8 +14596,8 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 		return false;
 	const char* name = argv[0];
 	// A function. An alias was substituted by the parse, from the same table
-	// the subshell would have read.
-	if (_state.has_function(name))
+	// the subshell would have read. And zsh's `-`, which the subshell takes off.
+	if (_state.has_function(name) || (name[0] == '-' && name[1] == '\0' && reads_modifiers()))
 		return false;
 	// A builtin from the short list that reads the shell and writes nothing to
 	// it, with no prefix and no redirection, runs right here; every other one -

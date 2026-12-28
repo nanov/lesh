@@ -159,7 +159,5 @@ EOF
 === expect
 [L1]
 
---- a bare assignment's status is its own [divergence: zsh answers the status of the stage before it, here 1; an assignment with no substitution is 0 everywhere else in both shells]
+--- a bare assignment leaves the status of the stage before it
 false | v=1; echo $? $v
-=== expect
-0 1
