@@ -1,6 +1,7 @@
 #include "ui/prompt_git.h"
 
 #include "lua/run.h"
+#include "substrate/numeric.h"
 #include "ui/git_changes.h"
 #include "ui/git_program.h"
 #include "ui/local_paths.h"
@@ -19,12 +20,10 @@ namespace {
 	return piece;
 }
 
-[[nodiscard]] std::uint32_t count_of(std::string_view digits) noexcept {
-	std::uint32_t value = 0;
-	for (const char c : digits)
-		if (c >= '0' && c <= '9')
-			value = value * 10 + static_cast<std::uint32_t>(c - '0');
-	return value;
+// `+3` or `-2`.
+[[nodiscard]] std::uint32_t count_of(std::string_view text) noexcept {
+	text.remove_prefix(text.empty() ? 0 : 1);
+	return static_cast<std::uint32_t>(scan_digits(text, 10, UINT32_MAX).value);
 }
 
 } // namespace

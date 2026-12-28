@@ -785,7 +785,7 @@ TEST_F(BuiltinRegistryTest, KillRefusesEXITBecauseItIsATrapConditionAndNotASigna
 // Kept as a test rather than a lint script because a lint script is a thing
 // someone has to remember to run, and #35's lesson is that the guard which works
 // is the one in the build. src/legacy/ used to be exempt from it; #28 deleted the
-// directory, so the guard now covers every line of src/ with no carve-out.
+// directory. The one file it leaves out is generated and holds only strings.
 
 namespace {
 
@@ -858,6 +858,9 @@ TEST(NumericParserGuard, NoSiteReadsANumberWithoutTheOneParser) {
 			continue;
 		// The mechanism itself is the one place these idioms are allowed to live.
 		if (path == mechanism)
+			continue;
+		// tools/order_file.py's list of the strings a start reads: names, and no code.
+		if (path == root / "src" / "start_strings.cpp")
 			continue;
 
 		std::ifstream in{path};
