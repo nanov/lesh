@@ -7,6 +7,7 @@
 #include "interactive_signal_guard.h"
 #include "session_run.h"
 #include "temp_path.h"
+#include "working_directory.h"
 
 #include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
@@ -586,6 +587,22 @@ public:
 		return read_until([&] { return count_of_uncoloured(needle) >= times; }, budget);
 	}
 
+	// The pieces of `rows`, a `|` between two, one behind the other.
+	[[nodiscard]] bool wait_for_in_order(std::string_view rows) {
+		return read_until([&] {
+			const std::string seen = uncoloured();
+			std::size_t at = 0;
+			for (std::size_t from = 0; from < rows.size();) {
+				const std::size_t end = std::min(rows.find('|', from), rows.size());
+				if ((at = seen.find(rows.substr(from, end - from), at)) == std::string::npos)
+					return false;
+				at += end - from;
+				from = end + 1;
+			}
+			return true;
+		}, std::chrono::seconds{10});
+	}
+
 	// `_seen` with the escape sequences dropped: ESC[ ... final, ESC] ... BEL,
 	// and any other two-byte ESC pair. Enough for what a frame of ours contains -
 	// SGR runs, ESC[K, cursor moves and the bracketed-paste toggles - and
@@ -1158,6 +1175,56 @@ TEST(UiPty, AnExplicitLeshPromptOutranksAZshPrompt) {
 	ASSERT_TRUE(shell.wait_for("ran-2")) << "saw: " << shell.seen();
 	EXPECT_TRUE(shell.wait_for_uncoloured("engine-won>", 2)) << "saw: " << shell.seen();
 	EXPECT_EQ(shell.uncoloured().find("zsh-lost"), std::string::npos) << shell.seen();
+}
+
+// #514: a theme by name, each at the first prompt of a real shell, in a repository.
+class UiPtyPromptTheme : public ::testing::TestWithParam<std::pair<const char*, const char*>> {};
+
+TEST_P(UiPtyPromptTheme, TheFirstPromptIsTheThemes) {
+	const auto& [name, rows] = GetParam();
+	const lesh::testing::working_directory_guard back;
+	const scratch_home home{""};
+	home.write_config("init.lua", "lesh.prompt.preset('" + std::string{name} + "')\n");
+	std::filesystem::create_directories(home.path() + "/work/site/.git");
+	std::ofstream{home.path() + "/work/site/.git/HEAD"} << "ref: refs/heads/topic\n";
+	std::filesystem::current_path(home.path() + "/work/site");
+	const terminal_env_scope user{{{"USER", "ann"}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for_in_order(rows)) << name << "; saw: " << shell.seen();
+	EXPECT_EQ(shell.seen().find("init.lua:"), std::string::npos) << shell.seen();
+	// And a line runs under it, and `leshper prompt` knows it.
+	shell.type("leshper prompt | grep '^[*]' | tr a-z A-Z\r");
+	std::string marked = "* " + std::string{name};
+	std::ranges::transform(marked, marked.begin(), [](unsigned char c) { return std::toupper(c); });
+	EXPECT_TRUE(shell.wait_for(marked)) << "saw: " << shell.seen();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+	Shipped, UiPtyPromptTheme,
+	::testing::Values(std::pair{"lesh", "~/work/site>"}, std::pair{"robbyrussell", "➜  site git:(topic)"},
+                      std::pair{"ys", "# ann @ |in ~/work/site on git:topic [|:|]|$"},
+                      std::pair{"bira", "╭─ann@|~/work/site ‹topic›|╰─$"},
+                      std::pair{"avit", "~/work/site topic|▶"},
+                      std::pair{"candy", "ann@|[|:|] [~/work/site] [topic]|-> %"}),
+	[](const auto& one) { return std::string{one.param.first}; });
+
+TEST(UiPty, AThemeOfTheUsersIsFoundUnderXdgConfigHomeAndSetWinsOverIt) {
+	const scratch_home home{""};
+	home.write_config("prompts/mine.lua", "return 'home-lost> '");
+	home.write_config("moved/lesh/prompts/mine.lua", "return 'xdg-won> '");
+	home.write_config("moved/lesh/init.lua", "lesh.prompt.preset('mine')\n");
+	const terminal_env_scope moved{{{"XDG_CONFIG_HOME", home.path() + "/.config/lesh/moved"}}};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for_uncoloured("xdg-won>")) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.uncoloured().find("home-lost"), std::string::npos) << shell.seen();
+	shell.type("PROMPT='zsh-lost> '\r");
+	ASSERT_TRUE(shell.wait_for_uncoloured("xdg-won>", 2)) << "ADR-0021; saw: " << shell.seen();
+	shell.type("prompt 'then-set> '\r");
+	ASSERT_TRUE(shell.wait_for_uncoloured("then-set>", 2)) << "saw: " << shell.seen();
+	shell.type("leshper prompt | grep -c '^[*]' | tr 0 N\r");
+	EXPECT_TRUE(shell.wait_for_uncoloured("\nN")) << "no theme is on; saw: " << shell.seen();
 }
 
 TEST(UiPty, AnIncompleteLineGetsTheContinuationPromptRatherThanRunning) {

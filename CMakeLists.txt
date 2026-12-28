@@ -1294,6 +1294,7 @@ add_executable(lesh_tests
 	tests/unit/parser_tests.cpp
 	tests/unit/syntax_cursor_tests.cpp
 	tests/unit/prompt_builtin_tests.cpp
+	tests/unit/prompt_themes_tests.cpp
 	tests/unit/print_builtin_tests.cpp
 	tests/unit/printf_builtin_tests.cpp
 	tests/unit/read_tests.cpp
