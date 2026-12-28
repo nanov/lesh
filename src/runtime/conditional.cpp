@@ -7,6 +7,7 @@
 // beyond the pool blocks one expander takes.
 
 #include "runtime/executor.h"
+#include "leshtl/vector.h"
 #include "substrate/unwind_canary.h"
 
 #include "runtime/arithmetic.h"
@@ -25,6 +26,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -111,8 +113,28 @@ private:
 namespace {
 
 constexpr int kExpansionError = 2;
-// Captures past this many are not reported; regexec still matches the whole.
-constexpr size_t kMaxCaptures = 64;
+
+// `count` of something kept for each group of a regex: on the stack for the
+// patterns people write, on the heap past 64 groups.
+template <typename T>
+class per_group {
+public:
+	explicit per_group(size_t count) {
+		if (count > std::size(_few)) [[unlikely]] {
+			_many.resize(count);
+			_at = _many.data();
+		}
+	}
+	per_group(const per_group&) = delete;
+	per_group& operator=(const per_group&) = delete;
+	[[nodiscard]] T* data() noexcept { return _at; }
+	T& operator[](size_t i) noexcept { return _at[i]; }
+
+private:
+	T _few[65];
+	tl::vector<T> _many;
+	T* _at = _few;
+};
 
 // A path for the system, NUL-terminated on the stack. False when it cannot be
 // one: longer than PATH_MAX, or holding a NUL - neither names a file.
@@ -615,18 +637,18 @@ int tree_walking_executor::condition_files(cond_op op, std::string_view left,
 		return _state.opts().on(zsh_opt::opt::rematcherrorstatus) ? 2 : 1;
 	}
 
-	regmatch_t m[kMaxCaptures + 1];
-	const size_t wanted = std::min<size_t>(re->re_nsub + 1, kMaxCaptures + 1);
+	const size_t wanted = re->re_nsub + 1;
+	per_group<regmatch_t> m{wanted};
 	int rc = 0;
 	{
 		const locale_scope scope{locale};
 #ifdef REG_STARTEND
 		m[0].rm_so = 0;
 		m[0].rm_eo = static_cast<regoff_t>(subject.size());
-		rc = regexec(re, subject.data(), wanted, m, REG_STARTEND);
+		rc = regexec(re, subject.data(), wanted, m.data(), REG_STARTEND);
 #else
 		_regex_subject.assign(subject);
-		rc = regexec(re, _regex_subject.c_str(), wanted, m, 0);
+		rc = regexec(re, _regex_subject.c_str(), wanted, m.data(), 0);
 #endif
 	}
 
@@ -644,12 +666,12 @@ int tree_walking_executor::condition_files(cond_op op, std::string_view left,
 		return subject.substr(static_cast<size_t>(m[i].rm_so),
 		                      static_cast<size_t>(m[i].rm_eo - m[i].rm_so));
 	};
-	std::string_view parts[kMaxCaptures + 1];
+	per_group<std::string_view> parts{wanted};
 	for (size_t i = 0; i < wanted; ++i)
 		parts[i] = part(i);
 
 	if (bash_style) {
-		(void)_state.set_array("BASH_REMATCH", std::span<const std::string_view>{parts, wanted});
+		(void)_state.set_array("BASH_REMATCH", std::span<const std::string_view>{parts.data(), wanted});
 		return 0;
 	}
 	// Positions from 0 under ksharrays, as its subscripts are.
@@ -661,21 +683,25 @@ int tree_walking_executor::condition_files(cond_op op, std::string_view left,
 	(void)_state.assign_integer("MEND", end);
 	if (wanted > 1) {
 		const size_t groups = wanted - 1;
-		char numbers[2][kMaxCaptures][24];
-		std::string_view begins[kMaxCaptures];
-		std::string_view ends[kMaxCaptures];
+		struct position {
+			char begin[24];
+			char end[24];
+		};
+		per_group<position> numbers{groups};
+		per_group<std::string_view> begins{groups};
+		per_group<std::string_view> ends{groups};
 		for (size_t g = 0; g < groups; ++g) {
 			const regmatch_t& r = m[g + 1];
 			const int64_t b = r.rm_so < 0 ? -1
 				: characters(subject.substr(0, static_cast<size_t>(r.rm_so))) + base;
 			const int64_t e = r.rm_so < 0 ? -1
 				: characters(subject.substr(0, static_cast<size_t>(r.rm_eo))) - 1 + base;
-			begins[g] = digits(b, numbers[0][g], sizeof numbers[0][g]);
-			ends[g] = digits(e, numbers[1][g], sizeof numbers[1][g]);
+			begins[g] = digits(b, numbers[g].begin, sizeof numbers[g].begin);
+			ends[g] = digits(e, numbers[g].end, sizeof numbers[g].end);
 		}
-		(void)_state.set_array("match", std::span<const std::string_view>{parts + 1, groups});
-		(void)_state.set_array("mbegin", std::span<const std::string_view>{begins, groups});
-		(void)_state.set_array("mend", std::span<const std::string_view>{ends, groups});
+		(void)_state.set_array("match", std::span<const std::string_view>{parts.data() + 1, groups});
+		(void)_state.set_array("mbegin", std::span<const std::string_view>{begins.data(), groups});
+		(void)_state.set_array("mend", std::span<const std::string_view>{ends.data(), groups});
 	}
 	return 0;
 }

@@ -207,3 +207,6 @@ a=(1 2 3 4); for s in 1,2 1,2,3 7 '(r)3' '(w)1' '(i)9' '*' '@'; do test -v "a[$s
 
 --- and ends as it does where the subscript does not evaluate
 a=(1); ( test -v 'a[1+]'; echo in ); echo $?; eval "test -v 'a[1+]'"; echo $?; test a = a -o -v 'a[1+]'; echo $?
+
+--- a regex may have more than 64 groups
+p=${(l:210::(a):):-}; [[ ${(l:70::a:):-} =~ $p ]]; echo $? $#match $#mbegin $mbegin[70] $mend[70]
