@@ -121,6 +121,9 @@ struct run_outcome {
 	}
 };
 
+// SIGKILL to what `child_run::drop` left. One `kill` takes 0.04 to 0.07 ms on macOS,
+// signal 0 as long as any other, so the host says when (#520).
+void kill_dropped() noexcept;
 // Waits for what `end_child` and `child_run::drop` left, 50 ms at most.
 void collect_dropped() noexcept;
 
@@ -156,10 +159,9 @@ public:
 	// A job whose owner ended (#261): SIGTERM to the group, SIGKILL after the
 	// grace.
 	void terminate();
-	// Nobody wants the answer any more (#515): SIGKILL to the group, and the run is
-	// over. A child that has not ended at once is waited for by a later start, or by
-	// `collect_dropped`; then the answer is false.
-	bool drop() noexcept;
+	// Nobody wants the answer any more (#515): the run is over. The child is killed,
+	// with its group, by `kill_dropped`, `collect_dropped` or the next start.
+	void drop() noexcept;
 	// `job:kill(sig)`: `signo` to the group. False once the child is reaped.
 	bool signal(int signo) noexcept;
 

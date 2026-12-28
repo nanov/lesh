@@ -541,6 +541,7 @@ struct spawn_attempt {
 
 	[[nodiscard]] bool may_lack_interpreter() const noexcept { return lacked_interpreter; }
 	bool start(const char* file, char** args) const {
+		work_begins();
 		const int rc = ::posix_spawn(&pid, file, nullptr, &attr, args, envp);
 		if (rc == 0) {
 			if (tty >= 0) {

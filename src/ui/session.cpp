@@ -1233,6 +1233,8 @@ session::~session() {
 	// behaviour. A `shell_state` that outlives this session goes back to being a
 	// non-interactive one.
 	_state.set_cooperation(runtime::noop_cooperation());
+	// The last line may have ended a question to git, and no turn came after it.
+	lua::kill_dropped();
 }
 
 void session::register_line_actions() {
@@ -1624,13 +1626,18 @@ void session::stop_git(bool hidden) {
 		kill_git(hidden);
 }
 
-// Killed and not waited for: Enter would wait for git to go. Only a CHLD trap wants
-// it gone first, the one that is set or the one that the next line sets.
+// Enter waits neither for git to go nor for the kill, which comes when the line
+// starts a process or reads a tree, or else behind the next frame. An inline line has no
+// turns beside it, and a `read` in it may wait for long: there it is done here. Only a
+// CHLD trap wants git gone first, the one that is set or the one that the next line sets.
 void session::kill_git(bool hidden) {
-	if (_loop.stop_aside(event_loop::aside_lane::prompt))
-		return hidden ? hide_git_child() : void();
+	_loop.stop_aside(event_loop::aside_lane::prompt);
 	if (!_state.traps_sigchld()) {
 		runtime::before_sigchld_trap = &lua::collect_dropped;
+		if (_loop.options().execution == execution_mode::inline_)
+			lua::kill_dropped();
+		else
+			runtime::before_work = &lua::kill_dropped;
 		return;
 	}
 	lua::collect_dropped();

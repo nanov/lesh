@@ -4,6 +4,7 @@
 
 #include "runtime/arithmetic.h"
 
+#include "runtime/cooperation.h"
 #include "runtime/diagnostic.h"
 #include "runtime/nul_values.h"
 #include "substrate/collate.h"
@@ -8505,6 +8506,7 @@ uint32_t g_extension_depth = 0;
 	// forked out of - its frames are on this stack - so nothing it runs may
 	// fork lazily from a layer open at its start (raise_lazy_floor).
 	const int write_failure = one.write_failure;
+	work_begins();
 	// A nested call refreshes the struct its caller is holding: the caller's
 	// facts are kept, and given back when it returns. Only a nested call pays.
 	const bool nested = g_extension_depth != 0;

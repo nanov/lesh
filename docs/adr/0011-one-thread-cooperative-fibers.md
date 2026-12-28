@@ -531,7 +531,9 @@ what git said and what it is asked next.
 - The prompt has a lane of its own beside the one for completions, so a slow
   repository holds up no Tab. Each lane runs one program at a time, and the prompt's
   is served only while a line is being edited.
-- An accepted line that is not empty kills the question's process group and does not wait for it; the
+- An accepted line that is not empty voids the question. Its process group is killed when
+  the line starts a process, expands a pattern, runs an extension's builtin or waits, and
+  else behind the next frame (`lua::kill_dropped`). Nobody waits for it; the
   child is collected later, also one that is stuck on a dead mount. Only with a CHLD
   trap does the line wait, 50 ms at most, and the child's signal is taken off again.
   So the trap sees only the user's children. The child is never in the job table.
@@ -569,6 +571,13 @@ In a repository of 18,000 files one Enter in twenty took 8 ms (12 ms at most) wh
 ran. The shell was waiting for a processor: git reads the index with up to 20 threads.
 System calls made beside it were as fast as ever. The shell's own git now has the
 utility QoS class, and with it takes as long as before (36 ms against 38 ms).
+
+A `:` entered while git ran still cost about 0.1 ms more (#520). 0.04 to 0.07 ms of it was
+the call of `kill`, which takes as long with signal 0, so it is not git's dying. For a
+builtin the kill now comes behind the frame. It is not left until later than a spawn or a
+walk of files: with git still running a `/usr/bin/true` took 0.4 ms longer and a glob over
+18,000 files 2 ms. The rest is git's load on the machine: a `git status` that a script
+runs beside a shell without a mark costs that shell nearly the same.
 
 A spawn copies every descriptor the shell has open, and on macOS 27 each file or
 directory costs it about 42,000 instructions, close-on-exec or not. The directories that

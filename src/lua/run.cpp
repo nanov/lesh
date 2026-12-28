@@ -94,64 +94,89 @@ tl::small_string signal_name(int signo) {
 
 namespace {
 
-// Killed children that had not gone yet, waited for when the next one starts.
-pid_t left_behind[16];
+// Children nobody waits for any more: to be killed, or killed and not gone yet.
+struct left {
+	pid_t pid = 0;
+	bool group = false;
+	bool to_kill = false;
+};
+left left_behind[16];
+bool kills_owed = false;
+
+void kill_child(pid_t pid, bool group) noexcept { (void)::kill(group ? -pid : pid, SIGKILL); }
 
 [[nodiscard]] bool gone(pid_t pid) noexcept {
 	int status = 0;
 	return ::waitpid(pid, &status, WNOHANG) != 0;  // or -1: somebody else's now
 }
 
-void leave(pid_t pid) noexcept {
-	for (pid_t& one : left_behind)
-		if (one == 0 || gone(one)) {
-			one = pid;
-			return;
-		}
+void collect_left_behind() noexcept {
+	kill_dropped();
+	for (left& one : left_behind)
+		if (one.pid != 0 && gone(one.pid))
+			one = {};
 }
 
-void collect_left_behind() noexcept {
-	for (pid_t& one : left_behind)
-		if (one != 0 && gone(one))
-			one = 0;
+void leave(left child) noexcept {
+	for (int tries = 0; tries < 2; ++tries) {
+		for (left& one : left_behind)
+			if (one.pid == 0) {
+				one = child;
+				kills_owed = kills_owed || child.to_kill;
+				return;
+			}
+		collect_left_behind();
+	}
+	if (child.to_kill)
+		kill_child(child.pid, child.group);
 }
 
 } // namespace
 
+void kill_dropped() noexcept {
+	if (!std::exchange(kills_owed, false)) [[likely]]
+		return;
+	for (left& one : left_behind) {
+		if (!std::exchange(one.to_kill, false))
+			continue;
+		// Not reaped before, for its group goes with it. In a child of a fork it is
+		// the parent's, and there the number may be anybody's by now.
+		::siginfo_t info{};
+		if (::waitid(P_PID, static_cast<::id_t>(one.pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0)
+			kill_child(one.pid, one.group);
+		else
+			one = {};
+	}
+}
+
 void end_child(pid_t pid, bool group) noexcept {
 	collect_left_behind();
-	(void)::kill(group ? -pid : pid, SIGKILL);
+	kill_child(pid, group);
 	for (int tries = 0; tries < 50; ++tries) {
 		if (gone(pid))
 			return;
 		(void)::poll(nullptr, 0, 1);
 	}
-	leave(pid);
+	leave({.pid = pid});
 }
 
 void collect_dropped() noexcept {
 	for (int tries = 0; tries < 50; ++tries) {
 		collect_left_behind();
-		if (std::ranges::all_of(left_behind, [](pid_t one) { return one == 0; }))
+		if (std::ranges::all_of(left_behind, [](const left& one) { return one.pid == 0; }))
 			return;
 		(void)::poll(nullptr, 0, 1);
 	}
 }
 
-bool child_run::drop() noexcept {
-	bool ended = true;
-	if (_pid > 0 && !_reaped) {
-		(void)::kill(_own_group ? -_pid : _pid, SIGKILL);
-		ended = gone(_pid);
-		if (!ended)
-			leave(_pid);
-	}
+void child_run::drop() noexcept {
+	if (_pid > 0 && !_reaped)
+		leave({.pid = _pid, .group = _own_group, .to_kill = true});
 	close_all();
 	_pid = -1;
 	_term_at.reset();
 	_kill_at.reset();
 	_leave_at.reset();
-	return ended;
 }
 
 child_run::~child_run() {
@@ -464,7 +489,7 @@ bool child_run::service(run_outcome& into) {
 		}
 	}
 	if (!_reaped && _leave_at.has_value() && now >= *_leave_at) {
-		leave(_pid);
+		leave({.pid = _pid});
 		_reaped = true;
 		_status = SIGKILL;
 		close_all();

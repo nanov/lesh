@@ -1407,6 +1407,10 @@ turn_result event_loop::turn(int timeout_ms) {
 	// and the render below are after it, so a batch that lands here is applied and
 	// painted without waiting for another poll.
 	tick_fibers();
+	// A QUESTION TO GIT THAT THE LINE ENDED is killed when the line waits or behind the
+	// next frame: `kill` alone was most of what Enter paid for it (#520).
+	if (_phase != phase::executing || _exec_done.empty())
+		lua::kill_dropped();
 
 	int at = 0;
 	int tty_at = -1, signal_at = -1;

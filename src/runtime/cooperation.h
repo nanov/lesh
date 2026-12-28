@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <span>
 #include <string_view>
+#include <utility>
 
 #include <sys/types.h>
 
@@ -17,6 +18,15 @@ inline void* g_give_stdin_back_data = nullptr;
 inline void want_stdin() {
 	if (g_give_stdin_back != nullptr) [[unlikely]]
 		g_give_stdin_back(g_give_stdin_back_data);
+}
+
+// Called once, when a line does more than a builtin's work: before a process of the
+// shell's, the walk of a pattern and an extension's builtin such as `grep -r`. The host
+// ends its own program beside the line then, which would be in their way (#520).
+inline void (*before_work)() noexcept = nullptr;
+inline void work_begins() noexcept {
+	if (before_work != nullptr) [[unlikely]]
+		std::exchange(before_work, nullptr)();
 }
 
 // WHAT THE RUNTIME WANTS OF WHATEVER IS HOSTING IT (#199, #145; ADR-0011).

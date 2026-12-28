@@ -2,6 +2,7 @@
 
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
+#include "runtime/cooperation.h"
 #include "runtime/expander.h"
 #include "runtime/pattern.h"
 #include "runtime/zpattern.h"
@@ -831,6 +832,7 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 		return false;
 	if (pattern.empty()) [[unlikely]]
 		return q != nullptr;  // `(N)` alone: no file has no name
+	work_begins();
 
 	const bool whole_sets = (flags & glob_whole_sets) != 0;
 	bool approximate = false;

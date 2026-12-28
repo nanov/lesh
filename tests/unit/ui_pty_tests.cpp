@@ -1501,6 +1501,37 @@ TEST(UiPtyGitMarks, AnExecLeavesNoFolderAndAFailedOneKeepsTheMark) {
 	}
 }
 
+// Git ends with the line that ended its question, whatever that line does (#520).
+TEST(UiPtyGitMarks, GitIsGoneWhileTheLineStillRuns) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in;
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/repo\r");
+		std::size_t asked = 0;
+		for (const char* line : {"/bin/sleep 60", "( read x </dev/tty )", "read x", ": *; read x",
+		                         "x=$(/bin/sleep 60)", "/bin/sleep 60 | cat", "/bin/sleep 60 & wait"}) {
+			SCOPED_TRACE(line);
+			ASSERT_TRUE(in.wait_until_asked(shell, ++asked)) << shell.seen();
+			std::ifstream file{in.home.path() + "/asked"};
+			pid_t git = 0;
+			for (pid_t one = 0; file >> one;)
+				git = one;
+			ASSERT_GT(git, 0);
+			const auto runs = [&] { return std::ranges::contains(session_members(shell.child()), git); };
+			ASSERT_TRUE(runs());
+			shell.type(line);
+			shell.type("\r");
+			for (int i = 0; i < 1000 && runs(); ++i)
+				shell.drain_for(std::chrono::milliseconds{5});
+			EXPECT_FALSE(runs()) << shell.seen();
+			shell.type("\x03");
+		}
+	}
+}
+
 TEST(UiPtyGitMarks, AWidgetThatRunsAProgramIsAskedAfter) {
 	const lesh::testing::working_directory_guard back;
 	for (const char* execution : kGitMarkModes) {

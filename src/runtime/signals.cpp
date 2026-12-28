@@ -1,4 +1,5 @@
 #include "runtime/signals.h"
+#include "runtime/cooperation.h"
 
 #include "substrate/numeric.h"
 #include "substrate/process_room.h"
@@ -1783,6 +1784,7 @@ void stop_before_start() noexcept {
 constinit void (*g_drop_own_handlers)() noexcept = nullptr;
 
 pid_t fork_shell() noexcept {
+	work_begins();
 	if (g_drop_own_handlers == nullptr) [[likely]] {
 		const pid_t pid = ::fork();
 		if (pid == 0) {

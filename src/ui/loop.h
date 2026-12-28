@@ -1099,9 +1099,9 @@ public:
 	using aside_done_fn = void (*)(void* userdata, const lua::run_outcome& outcome);
 	bool run_aside(const lua::run_spec& spec, runtime::shell_state& shell, aside_done_fn done,
 	               void* userdata, aside_lane lane = aside_lane::questions);
-	// Kills it, and `done` is not called. False when it has not ended yet.
-	bool stop_aside(aside_lane lane) noexcept {
-		return _asides[static_cast<std::size_t>(lane)].child.drop();
+	// `done` is not called. The next turn that does not hold up a line kills it.
+	void stop_aside(aside_lane lane) noexcept {
+		_asides[static_cast<std::size_t>(lane)].child.drop();
 	}
 	[[nodiscard]] bool aside_active(aside_lane lane = aside_lane::questions) const noexcept {
 		return _asides[static_cast<std::size_t>(lane)].child.active();
