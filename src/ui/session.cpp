@@ -916,6 +916,10 @@ private:
 	bool _has_jobs = false;
 	bool _warned_of_jobs = false;
 	bool stays_for_jobs();
+	[[gnu::cold]] std::string_view expand_typed_line(std::string_view line, std::string_view& runs,
+	                                                 tl::string& run, tl::string& shown);
+	bool record_line(std::string_view line);
+	bool typed_line_is_complete(std::string_view line);
 	bool leaves();
 	bool leave_jobs();
 
@@ -1912,6 +1916,58 @@ bool session::leave_jobs() {
 	return shell != runtime::emulation::bash && shell != runtime::emulation::sh;
 }
 
+// What `line` is for the history, `runs` what of it the shell runs. Empty when
+// nothing runs: the event is not there, `:p` asked to see it only, or histverify
+// put it on the next prompt.
+std::string_view session::expand_typed_line(std::string_view line, std::string_view& runs,
+                                            tl::string& run, tl::string& shown) {
+	static constexpr auto verify = static_cast<std::size_t>(runtime::zsh_opt::row("histverify"));
+	using runtime::history_answer;
+	const history_answer answer = _executor.expand_typed(line, run, shown);
+	if (answer == history_answer::unchanged)
+		return line;
+	if (answer == history_answer::failed) {
+		_state.set_last_status(1);
+		return {};
+	}
+	if (answer == history_answer::quiet) {
+		runs = run.view();
+		return shown.view();
+	}
+	if (_state.zsh_option_on(verify)) {
+		_state.push_buffer(shown.view());
+		return {};
+	}
+	// To the terminal and not to standard error, which may be a file: what is
+	// about to run is for the person who typed it.
+	tl::string text{shown.view()};
+	text.push_back('\n');
+	runtime::write_to_terminal(_state, text.view());
+	if (answer == history_answer::print_only) {
+		record_line(shown.view());
+		if (_providers.recorder != nullptr)
+			_providers.recorder->resolve_pending(_state.last_status());
+		return {};
+	}
+	runs = run.view();
+	return shown.view();
+}
+
+// The history's entry for a line about to run, pending until it has.
+bool session::record_line(std::string_view line) {
+	bool recorded = false;
+	if (_providers.recorder != nullptr && !runtime::bash_history_refuses(_state, line)) {
+		std::string_view pwd;
+		if (!_state.lookup(std::string_view{"PWD"}, pwd))
+			pwd = {};
+		recorded = _providers.recorder->add(line, pwd) != history::add_status::rejected;
+	}
+	// %h's number (#370): one more event, as this session counts them.
+	if (recorded)
+		_state.set_history_event(_state.history_event() + 1);
+	return recorded;
+}
+
 std::int32_t session::execute(std::string_view line) {
 	// The next line's first Alt-. puts a word in and takes none away.
 	_last_word.text.clear();
@@ -1941,6 +1997,14 @@ std::int32_t session::execute(std::string_view line) {
 	// module's floor already omits a zero.
 	_last_duration_ms = 0;
 
+	// `!!` and its like, before the line is anybody's: the history, `preexec` and
+	// the shell get what it stands for (#512).
+	tl::string expanded;
+	tl::string shown;
+	std::string_view runs = line;
+	if (runtime::editor_expands_history(_state, line)) [[unlikely]]
+		line = expand_typed_line(line, runs, expanded, shown);
+
 	if (!line.empty()) {
 		// F-34 and ADR-0010 §Recording: the entry goes in with its newlines,
 		// BEFORE it runs, so a command that ends the session is still in the
@@ -1953,16 +2017,7 @@ std::int32_t session::execute(std::string_view line) {
 		// `getcwd`. A directory reached through a symlink is the path the user
 		// typed, and a history that silently resolved it would be recording
 		// somewhere they have never been.
-		bool recorded = false;
-		if (_providers.recorder != nullptr && !runtime::bash_history_refuses(_state, line)) {
-			std::string_view pwd;
-			if (!_state.lookup(std::string_view{"PWD"}, pwd))
-				pwd = {};
-			recorded = _providers.recorder->add(line, pwd) != history::add_status::rejected;
-		}
-		// %h's number (#370): one more event, as this session counts them.
-		if (recorded)
-			_state.set_history_event(_state.history_event() + 1);
+		const bool recorded = record_line(line);
 
 		// AROUND `run_input` AND NOTHING ELSE, on the monotonic clock. Wall time is
 		// what a user means by "how long did that take", and it is measured here
@@ -1999,7 +2054,7 @@ std::int32_t session::execute(std::string_view line) {
 		_executor.begin_line();
 		if (called_off) [[unlikely]]
 			_state.set_last_status(128 + SIGINT);
-		const int status = called_off ? 128 + SIGINT : _executor.run_input(line);
+		const int status = called_off ? 128 + SIGINT : _executor.run_input(runs);
 		const auto elapsed = tl::steady_clock::now() - began;
 		runtime::close_line_for_keys();
 
@@ -2285,6 +2340,21 @@ std::int32_t session::edit_command_line() {
 
 // --- The actions ------------------------------------------------------------
 
+// Read with its `!` expanded: `echo !?it's?` is whole, and a line that names no
+// event is over, whatever else it lacks.
+bool session::typed_line_is_complete(std::string_view line) {
+	if (!runtime::editor_expands_history(_state, line)) [[likely]]
+		return syntax().line_is_complete(line);
+	ensure_history_open();
+	tl::string run;
+	tl::string shown;
+	switch (_executor.expand_typed(line, run, shown, /*trial=*/true)) {
+	case runtime::history_answer::failed: return true;
+	case runtime::history_answer::unchanged: return syntax().line_is_complete(line);
+	default: return syntax().line_is_complete(run.view());
+	}
+}
+
 std::int32_t session::accept_line(lesh_editor* editor, const lesh_invocation*, void* self) {
 	session& me = *static_cast<session*>(self);
 
@@ -2300,7 +2370,7 @@ std::int32_t session::accept_line(lesh_editor* editor, const lesh_invocation*, v
 	// F-35, and the whole of what the syntax layer is asked at a prompt. An
 	// incomplete line does not accept: it grows a newline and the continuation
 	// prompt appears, which is what `> ` has always meant.
-	if (!me._loop.editing_value() && !me.syntax().line_is_complete(me._accept_scratch)) {
+	if (!me._loop.editing_value() && !me.typed_line_is_complete(me._accept_scratch)) {
 		std::size_t cursor = 0;
 		if (lesh_cursor_get(editor, &cursor) != LESH_OK)
 			return LESH_ERR_INVAL;

@@ -1763,7 +1763,7 @@ public:
 		       "; exit\" HUP; trap \"echo kept >" + _said +
 		       "; exit\" USR1; echo up-$((1 + 1)) >/dev/tty; i=0; " +
 		       "while [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done' >/dev/null 2>&1 " +
-		       std::string{end} + " echo job-$!-\r";
+		       std::string{end} + " echo job-${!}-\r";
 	}
 	// "hup" or "kept". The shell has been reaped.
 	[[nodiscard]] std::string fate(const std::string& seen) const {
@@ -3365,6 +3365,62 @@ TEST(UiPtyExecution, RemovingEverythingInADirectoryAsksFirstInBothModes) {
 	}
 }
 
+TEST(UiPtyExecution, ATypedLineTakesFromTheHistoryInBothModes) {
+	// #512: `!!`, `!$` and the rest at the lesh preset's prompt, as in zsh.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{std::string{kRc} + "preexec() { print -r - \"pre<$1>\"; }\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = 1;
+		const auto run = [&](const std::string& line) {
+			shell.type(line + "\r");
+			ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << mode_name(execution) << line << shell.seen();
+		};
+		const auto says = [&](std::string_view what) {
+			EXPECT_NE(shell.seen().find(what), std::string::npos)
+				<< mode_name(execution) << what << "; saw: " << shell.seen();
+		};
+		run("print -r - one two");
+		run("print -r - x-!$ \"q-!$\" '!$' \\!");
+		says("lprint -r - x-two \"q-two\" '!$' \\!\r\n");  // shown before it runs,
+		says("pre<print -r - x-two \"q-two\" '!$' \\!>");   // what preexec gets,
+		says("\nx-two q-two !$ !\r\n");
+		run("fc -ln -1");
+		says("\nprint -r - x-two \"q-two\" '!$' \\!\r\n");  // and what is kept
+		run("false");
+		run("print !nosuch");
+		says("event not found: nosuch");
+		run("print st-$?");
+		says("\nst-1\r\n");
+		run("print -r - \"hi!\"");
+		says("\nhi!\r\n");
+		run("eval 'print ev-!!'");
+		says("ev-!!\r\n");
+		run("setopt histverify");
+		run("print v-!!:0");
+		ASSERT_TRUE(shell.wait_for_uncoloured("print v-setopt")) << mode_name(execution) << shell.seen();
+		run("-more");
+		says("\nv-setopt-more\r\n");
+		run("unsetopt histverify banghist");
+		run("print off-!!");
+		says("\noff-!!\r\n");
+		run("setopt banghist");
+		// A here-document's text is no part of the line. The continuation paints
+		// the prompt again, so this one is last.
+		shell.type("cat <<E\r[!!]\rE\r");
+		EXPECT_TRUE(shell.wait_for("E>\r\n[!!]\r\n")) << mode_name(execution) << shell.seen();
+	}
+}
+
+TEST(UiPty, TheBashPresetsEditorTakesNothingFromTheHistory) {
+	const scratch_home home{std::string{kRc} + "emulate bash\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("echo one-!!\r");
+	EXPECT_TRUE(shell.wait_for("lone-!!")) << shell.seen();
+}
+
 TEST(UiPtyExecution, ControlCAtThePromptYields130InBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
@@ -4411,7 +4467,7 @@ TEST_P(UiPtyJobs, ACommandNotFoundHandlerIsOneJob) {
 TEST_P(UiPtyJobs, MonitorIsOnAtAPromptAndTurnsOffWhereItMay) {
 	// `row-<name>:<$->:<set -o>:<whether a job leads a group>`.
 	const std::string say =
-		"say() { /bin/sleep 1000 & set -o > \"$HOME/o\"; [ $(ps -o pgid= -p $!) = $! ]; group=$?; "
+		"say() { /bin/sleep 1000 & set -o > \"$HOME/o\"; [ $(ps -o pgid= -p ${!}) = $! ]; group=$?; "
 		"case $- in *m*) flag=m;; *) flag=no;; esac; "
 		"echo row-$1:$flag:$(grep monitor \"$HOME/o\" | tr -d ' \\t'):$group-; kill -9 $!; }";
 	const auto row = [&](std::string_view name, bool on) {
@@ -5827,7 +5883,7 @@ TEST(UiPtyCompletion, KillByNameTakesTheProcessesNumber) {
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive());
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
-		shell.type("$HOME/leshzz-pty & echo number=$!.\r");
+		shell.type("$HOME/leshzz-pty & echo number=${!}.\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
 		const std::string& seen = shell.seen();
 		const std::size_t at = seen.rfind("number=") + 7;
