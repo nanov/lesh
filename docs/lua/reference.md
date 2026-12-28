@@ -39,9 +39,10 @@ digits and underscores.
 |---|---|---|---|---|
 | `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`, and inside a prompt module. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
 | `lesh.source` | `lesh.source(path) -> true` or `false, reason` | command | raises on a non-string `path`, and inside a prompt module or a reactor. A file that is missing or cannot be read prints one line and answers `false` with the reason. So does a file an error stopped, such as a syntax error. The code after the call still runs. | available (since `api = 10`) |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277, `9` since #316, `10` since #486) |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277, `9` since #316, `10` since #486, `11` since #519) |
 | `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
 | `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config; each trigger costs what one binding, builtin or hook of its kind costs until it fires | raises on a bad spec (no trigger, a bad key, an unknown event with did-you-mean, a core builtin's name as a command), or when called after config time; an unknown field warns | available |
+| `lesh.plugins` | `lesh.plugins{ "git", docker = { except = { "dr" } } }` | config, one crossing; no alias is made | raises on an unknown pack, an unknown alias in `except` (both list what there is, with did-you-mean) and a value of the wrong type, before anything applies | available (since `api = 11`). See [alias packs](#leshplugins-alias-packs). |
 | `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` (`"init.lua:12: msg"`) when the file raised or is missing; every table is then as it was before the reload. Raises while a config is loading, in a prompt module and in a reactor. | available |
 | `lesh.banner` | `lesh.banner()` prints the banner; `lesh.banner.text() -> string` returns the same bytes | one write to stdout; `text()` builds one Lua string | none | available. The function `lesh --banner` calls: truecolor where `COLORTERM` says so, the nearest 256 colours otherwise, plain under `NO_COLOR`, a dumb or unset `TERM`, or when stdout is not a terminal. Call `lesh.banner()` in init.lua to show it at startup. |
 
@@ -1451,6 +1452,508 @@ backslash or one of `|&;<>()`.
 Every write from `lesh.opt`, `lesh.var`, `lesh.env` and `lesh.alias` records the
 file:line of the statement that made it, on the option, variable or alias it
 wrote. #277 lists them.
+
+## `lesh.plugins`: alias packs
+
+```lua
+lesh.plugins{ "git", "docker" }
+lesh.plugins{ "docker", git = { except = { "g", "gst" } } }
+```
+
+A pack is a set of aliases that lesh ships, with the names oh-my-zsh users know.
+The list turns packs on. `git = { except = {...} }` turns `git` on too and leaves
+those aliases out. Calling `lesh.plugins` again adds to what is on.
+
+| Pack | Aliases | Example |
+|---|---|---|
+| [`brew`](#the-brew-pack) | 33 | `bubu` runs `brew update && brew outdated && brew upgrade && brew cleanup` |
+| [`docker`](#the-docker-pack) | 37 | `dps` runs `docker ps` |
+| [`docker-compose`](#the-docker-compose-pack) | 19 | `dcup` runs `docker compose up` |
+| [`git`](#the-git-pack) | 196 | `gst` runs `git status` |
+| [`kubectl`](#the-kubectl-pack) | 109 | `kgp` runs `kubectl get pods` |
+| [`npm`](#the-npm-pack) | 18 | `npmst` runs `npm start` |
+
+**Cost.** The packs are read-only data in the binary. `lesh.plugins` marks one as
+on and makes no alias, so one pack costs as much as five. A command word is looked
+for in the packs only when it is no alias of yours, and most words end at a test of
+their first letter.
+
+**Whose name wins.** Your own alias, function, `lesh.builtin` or `lesh.lazy` command
+of a name wins over a pack's, whichever comes first in the file. So does
+`unalias gst` in init.lua or in the rc file, and `lesh.alias.gst = false`. A pack's
+alias hides a program of its name, as every alias does: with `git` on, `gcp` is
+`git cherry-pick`, also where GNU `cp` is installed as `gcp`.
+
+Unlike an alias you set, a pack's does not stop you from writing a function of its
+name. `gst() { ... }` defines `gst`, and `unset -f gst` gives you the pack's back.
+
+**Everything else sees an alias.** `alias`, `unalias`, `which`, `type`, `whence`,
+`command -v`, `$aliases`, completion and the highlighter treat a pack's alias as one
+you set. `unalias -a` turns every pack off.
+
+**Reload.** `leshper lua reload` turns on the packs the new init.lua names. One you
+took out of the file is gone. What you took away at the prompt with `unalias` is
+back, and what the rc file took away stays away.
+
+**Scripts** do not read init.lua, so a script or `lesh -c` has no pack, as it has no
+`lesh.alias`.
+
+`leshper plugins` lists the packs with a `*` in front of those that are on.
+`leshper plugins git` lists what one holds, and marks what you left out and what an
+alias or function of yours hides.
+
+**Functions of the git pack.** Some of its aliases ask for a branch. These three
+functions are there while the pack is on, and are made at their first call:
+
+| Function | Prints |
+|---|---|
+| `git_current_branch` | the branch you are on, or the short commit when you are on none |
+| `git_main_branch` | the first of `main`, `trunk`, `mainline`, `default`, `stable` and `master` that exists here, at `origin` or at `upstream`; `master` and status 1 when none does |
+| `git_develop_branch` | the first of `dev`, `devel`, `develop` and `development` that exists here; `develop` and status 1 when none does |
+
+A function of yours with one of these names is used instead, by the aliases too.
+
+### The brew pack
+
+| Alias | Runs |
+|---|---|
+| `ba` | `brew autoremove` |
+| `bci` | `brew info --cask` |
+| `bcin` | `brew install --cask` |
+| `bcl` | `brew list --cask` |
+| `bcn` | `brew cleanup` |
+| `bco` | `brew outdated --cask` |
+| `bcrin` | `brew reinstall --cask` |
+| `bcubc` | `brew upgrade --cask && brew cleanup` |
+| `bcubo` | `brew update && brew outdated --cask` |
+| `bcup` | `brew upgrade --cask` |
+| `bdr` | `brew doctor` |
+| `bfu` | `brew upgrade --formula` |
+| `bi` | `brew install` |
+| `bl` | `brew list` |
+| `bo` | `brew outdated` |
+| `brewp` | `brew pin` |
+| `brews` | `brew list -1` |
+| `brewsp` | `brew list --pinned` |
+| `bs` | `brew search` |
+| `bsl` | `brew services list` |
+| `bsoff` | `brew services stop` |
+| `bsoffa` | `brew services stop --all` |
+| `bson` | `brew services start` |
+| `bsona` | `brew services start --all` |
+| `bsr` | `brew services run` |
+| `bsra` | `brew services run --all` |
+| `bu` | `brew update` |
+| `bubo` | `brew update && brew outdated` |
+| `bubu` | `brew update && brew outdated && brew upgrade && brew cleanup` |
+| `bubug` | `brew update && brew outdated && brew upgrade --greedy && brew cleanup` |
+| `bugbc` | `brew upgrade --greedy && brew cleanup` |
+| `bup` | `brew upgrade` |
+| `buz` | `brew uninstall --zap` |
+
+### The docker pack
+
+| Alias | Runs |
+|---|---|
+| `dbl` | `docker build` |
+| `dcin` | `docker container inspect` |
+| `dcls` | `docker container ls` |
+| `dclsa` | `docker container ls --all` |
+| `dib` | `docker image build` |
+| `dii` | `docker image inspect` |
+| `dils` | `docker image ls` |
+| `dipru` | `docker image prune --all` |
+| `dipu` | `docker image push` |
+| `dirm` | `docker image rm` |
+| `dit` | `docker image tag` |
+| `dlo` | `docker container logs` |
+| `dnc` | `docker network create` |
+| `dncn` | `docker network connect` |
+| `dndcn` | `docker network disconnect` |
+| `dni` | `docker network inspect` |
+| `dnls` | `docker network ls` |
+| `dnrm` | `docker network rm` |
+| `dpo` | `docker container port` |
+| `dps` | `docker ps` |
+| `dpsa` | `docker ps --all` |
+| `dpu` | `docker pull` |
+| `dr` | `docker container run` |
+| `drit` | `docker container run --interactive --tty` |
+| `drm` | `docker container rm` |
+| `drm!` | `docker container rm --force` |
+| `drs` | `docker container restart` |
+| `dst` | `docker container start` |
+| `dsta` | `docker stop $(docker ps --quiet)` |
+| `dstp` | `docker container stop` |
+| `dsts` | `docker stats` |
+| `dtop` | `docker top` |
+| `dvi` | `docker volume inspect` |
+| `dvls` | `docker volume ls` |
+| `dvprune` | `docker volume prune` |
+| `dxc` | `docker container exec` |
+| `dxcit` | `docker container exec --interactive --tty` |
+
+### The docker-compose pack
+
+| Alias | Runs |
+|---|---|
+| `dcb` | `docker compose build` |
+| `dcdn` | `docker compose down` |
+| `dce` | `docker compose exec` |
+| `dck` | `docker compose kill` |
+| `dcl` | `docker compose logs` |
+| `dclF` | `docker compose logs --follow --tail 0` |
+| `dclf` | `docker compose logs --follow` |
+| `dco` | `docker compose` |
+| `dcps` | `docker compose ps` |
+| `dcpull` | `docker compose pull` |
+| `dcr` | `docker compose run` |
+| `dcrestart` | `docker compose restart` |
+| `dcrm` | `docker compose rm` |
+| `dcstart` | `docker compose start` |
+| `dcstop` | `docker compose stop` |
+| `dcup` | `docker compose up` |
+| `dcupb` | `docker compose up --build` |
+| `dcupd` | `docker compose up --detach` |
+| `dcupdb` | `docker compose up --detach --build` |
+
+### The git pack
+
+| Alias | Runs |
+|---|---|
+| `g` | `git` |
+| `ga` | `git add` |
+| `gaa` | `git add --all` |
+| `gam` | `git am` |
+| `gama` | `git am --abort` |
+| `gamc` | `git am --continue` |
+| `gams` | `git am --skip` |
+| `gamscp` | `git am --show-current-patch` |
+| `gap` | `git apply` |
+| `gapa` | `git add --patch` |
+| `gapt` | `git apply --3way` |
+| `gau` | `git add --update` |
+| `gav` | `git add --verbose` |
+| `gb` | `git branch` |
+| `gbD` | `git branch --delete --force` |
+| `gba` | `git branch --all` |
+| `gbd` | `git branch --delete` |
+| `gbg` | `git branch -vv \| grep ": gone\]"` |
+| `gbgD` | `git for-each-ref --format="%(if:equals=[gone])%(upstream:track)%(then)%(refname:short)%(end)" refs/heads \| grep . \| xargs git branch --delete --force` |
+| `gbgd` | `git for-each-ref --format="%(if:equals=[gone])%(upstream:track)%(then)%(refname:short)%(end)" refs/heads \| grep . \| xargs git branch --delete` |
+| `gbl` | `git blame -w` |
+| `gbm` | `git branch --move` |
+| `gbnm` | `git branch --no-merged` |
+| `gbr` | `git branch --remotes` |
+| `gbs` | `git bisect` |
+| `gbsb` | `git bisect bad` |
+| `gbsg` | `git bisect good` |
+| `gbsn` | `git bisect new` |
+| `gbso` | `git bisect old` |
+| `gbsr` | `git bisect reset` |
+| `gbss` | `git bisect start` |
+| `gc` | `git commit --verbose` |
+| `gc!` | `git commit --verbose --amend` |
+| `gcB` | `git checkout -B` |
+| `gca` | `git commit --verbose --all` |
+| `gca!` | `git commit --verbose --all --amend` |
+| `gcam` | `git commit --all --message` |
+| `gcan!` | `git commit --verbose --all --no-edit --amend` |
+| `gcann!` | `git commit --verbose --all --date=now --no-edit --amend` |
+| `gcans!` | `git commit --verbose --all --signoff --no-edit --amend` |
+| `gcas` | `git commit --all --signoff` |
+| `gcasm` | `git commit --all --signoff --message` |
+| `gcb` | `git checkout -b` |
+| `gcd` | `git checkout "$(git_develop_branch)"` |
+| `gcf` | `git config --list` |
+| `gcfu` | `git commit --fixup` |
+| `gcl` | `git clone --recurse-submodules` |
+| `gclean` | `git clean --interactive -d` |
+| `gclf` | `git clone --recurse-submodules --shallow-submodules --filter=blob:none --also-filter-submodules` |
+| `gcm` | `git checkout "$(git_main_branch)"` |
+| `gcmsg` | `git commit --message` |
+| `gcn` | `git commit --verbose --no-edit` |
+| `gcn!` | `git commit --verbose --no-edit --amend` |
+| `gco` | `git checkout` |
+| `gcor` | `git checkout --recurse-submodules` |
+| `gcount` | `git shortlog --summary --numbered` |
+| `gcp` | `git cherry-pick` |
+| `gcpa` | `git cherry-pick --abort` |
+| `gcpc` | `git cherry-pick --continue` |
+| `gcs` | `git commit --gpg-sign` |
+| `gcsm` | `git commit --signoff --message` |
+| `gcss` | `git commit --gpg-sign --signoff` |
+| `gcssm` | `git commit --gpg-sign --signoff --message` |
+| `gd` | `git diff` |
+| `gdca` | `git diff --cached` |
+| `gdct` | `git describe --tags "$(git rev-list --tags --max-count=1)"` |
+| `gdcw` | `git diff --cached --word-diff` |
+| `gds` | `git diff --staged` |
+| `gdt` | `git diff-tree --no-commit-id --name-only -r` |
+| `gdup` | `git diff @{upstream}` |
+| `gdw` | `git diff --word-diff` |
+| `gf` | `git fetch` |
+| `gfa` | `git fetch --all --tags --prune` |
+| `gfg` | `git ls-files \| grep` |
+| `gfo` | `git fetch origin` |
+| `gg` | `git gui citool` |
+| `gga` | `git gui citool --amend` |
+| `ggpull` | `git pull origin "$(git_current_branch)"` |
+| `ggpush` | `git push origin "$(git_current_branch)"` |
+| `ggsup` | `git branch --set-upstream-to="origin/$(git_current_branch)"` |
+| `ghh` | `git help` |
+| `gignore` | `git update-index --assume-unchanged` |
+| `gignored` | `git ls-files -v \| grep "^[[:lower:]]"` |
+| `gk` | `gitk --all --branches &!` |
+| `gl` | `git pull` |
+| `glg` | `git log --stat` |
+| `glgg` | `git log --graph` |
+| `glgga` | `git log --graph --decorate --all` |
+| `glgm` | `git log --graph --max-count=10` |
+| `glgp` | `git log --stat --patch` |
+| `glo` | `git log --oneline --decorate` |
+| `glod` | `git log --graph --pretty="%C(yellow)%h%C(auto)%d %s %C(green)(%ad) %C(blue)<%an>%C(reset)"` |
+| `glods` | `git log --graph --pretty="%C(yellow)%h%C(auto)%d %s %C(green)(%ad) %C(blue)<%an>%C(reset)" --date=short` |
+| `glog` | `git log --oneline --decorate --graph` |
+| `gloga` | `git log --oneline --decorate --graph --all` |
+| `glol` | `git log --graph --pretty="%C(yellow)%h%C(auto)%d %s %C(green)(%ar) %C(blue)<%an>%C(reset)"` |
+| `glola` | `git log --graph --pretty="%C(yellow)%h%C(auto)%d %s %C(green)(%ar) %C(blue)<%an>%C(reset)" --all` |
+| `glols` | `git log --graph --pretty="%C(yellow)%h%C(auto)%d %s %C(green)(%ar) %C(blue)<%an>%C(reset)" --stat` |
+| `gluc` | `git pull upstream "$(git_current_branch)"` |
+| `glum` | `git pull upstream "$(git_main_branch)"` |
+| `gm` | `git merge` |
+| `gma` | `git merge --abort` |
+| `gmc` | `git merge --continue` |
+| `gmff` | `git merge --ff-only` |
+| `gmom` | `git merge "origin/$(git_main_branch)"` |
+| `gms` | `git merge --squash` |
+| `gmtl` | `git mergetool --no-prompt` |
+| `gmtlvim` | `git mergetool --no-prompt --tool=vimdiff` |
+| `gmum` | `git merge "upstream/$(git_main_branch)"` |
+| `gp` | `git push` |
+| `gpd` | `git push --dry-run` |
+| `gpf` | `git push --force-with-lease --force-if-includes` |
+| `gpf!` | `git push --force` |
+| `gpoat` | `git push origin --all && git push origin --tags` |
+| `gpod` | `git push origin --delete` |
+| `gpr` | `git pull --rebase` |
+| `gpra` | `git pull --rebase --autostash` |
+| `gprav` | `git pull --rebase --autostash --verbose` |
+| `gpristine` | `git reset --hard && git clean --force -dfx` |
+| `gprom` | `git pull --rebase origin "$(git_main_branch)"` |
+| `gpromi` | `git pull --rebase=interactive origin "$(git_main_branch)"` |
+| `gprum` | `git pull --rebase upstream "$(git_main_branch)"` |
+| `gprumi` | `git pull --rebase=interactive upstream "$(git_main_branch)"` |
+| `gprv` | `git pull --rebase --verbose` |
+| `gpsup` | `git push --set-upstream origin "$(git_current_branch)"` |
+| `gpsupf` | `git push --set-upstream origin "$(git_current_branch)" --force-with-lease --force-if-includes` |
+| `gpu` | `git push upstream` |
+| `gpv` | `git push --verbose` |
+| `gr` | `git remote` |
+| `gra` | `git remote add` |
+| `grb` | `git rebase` |
+| `grba` | `git rebase --abort` |
+| `grbc` | `git rebase --continue` |
+| `grbd` | `git rebase "$(git_develop_branch)"` |
+| `grbi` | `git rebase --interactive` |
+| `grbm` | `git rebase "$(git_main_branch)"` |
+| `grbo` | `git rebase --onto` |
+| `grbom` | `git rebase "origin/$(git_main_branch)"` |
+| `grbs` | `git rebase --skip` |
+| `grbum` | `git rebase "upstream/$(git_main_branch)"` |
+| `grev` | `git revert` |
+| `greva` | `git revert --abort` |
+| `grevc` | `git revert --continue` |
+| `grf` | `git reflog` |
+| `grh` | `git reset` |
+| `grhh` | `git reset --hard` |
+| `grhk` | `git reset --keep` |
+| `grhs` | `git reset --soft` |
+| `grm` | `git rm` |
+| `grmc` | `git rm --cached` |
+| `grmv` | `git remote rename` |
+| `groh` | `git reset "origin/$(git_current_branch)" --hard` |
+| `grrm` | `git remote remove` |
+| `grs` | `git restore` |
+| `grset` | `git remote set-url` |
+| `grss` | `git restore --source` |
+| `grst` | `git restore --staged` |
+| `grt` | `cd "$(git rev-parse --show-toplevel \|\| echo .)"` |
+| `gru` | `git reset --` |
+| `grup` | `git remote update` |
+| `grv` | `git remote --verbose` |
+| `gsb` | `git status --short --branch` |
+| `gsd` | `git svn dcommit` |
+| `gsh` | `git show` |
+| `gsi` | `git submodule init` |
+| `gsps` | `git show --pretty=short --show-signature` |
+| `gsr` | `git svn rebase` |
+| `gss` | `git status --short` |
+| `gst` | `git status` |
+| `gsta` | `git stash push` |
+| `gstaa` | `git stash apply` |
+| `gstall` | `git stash push --all` |
+| `gstc` | `git stash clear` |
+| `gstd` | `git stash drop` |
+| `gstl` | `git stash list` |
+| `gstp` | `git stash pop` |
+| `gsts` | `git stash show --patch` |
+| `gstu` | `git stash push --include-untracked` |
+| `gsu` | `git submodule update` |
+| `gsw` | `git switch` |
+| `gswc` | `git switch --create` |
+| `gswd` | `git switch "$(git_develop_branch)"` |
+| `gswm` | `git switch "$(git_main_branch)"` |
+| `gta` | `git tag --annotate` |
+| `gts` | `git tag --sign` |
+| `gtv` | `git tag --sort=version:refname` |
+| `gunignore` | `git update-index --no-assume-unchanged` |
+| `gunwip` | `git log --max-count=1 --format=%s \| grep -q -e --wip-- && git reset HEAD~1` |
+| `gwch` | `git log --patch --abbrev-commit --pretty=medium --raw` |
+| `gwip` | `git add --all && git commit --no-verify --no-gpg-sign --message "--wip-- [skip ci]"` |
+| `gwipe` | `git reset --hard && git clean --force -df` |
+| `gwt` | `git worktree` |
+| `gwta` | `git worktree add` |
+| `gwtls` | `git worktree list` |
+| `gwtmv` | `git worktree move` |
+| `gwtrm` | `git worktree remove` |
+
+### The kubectl pack
+
+| Alias | Runs |
+|---|---|
+| `k` | `kubectl` |
+| `kaf` | `kubectl apply -f` |
+| `kccc` | `kubectl config current-context` |
+| `kcdc` | `kubectl config delete-context` |
+| `kcgc` | `kubectl config get-contexts` |
+| `kcn` | `kubectl config set-context --current --namespace` |
+| `kcp` | `kubectl cp` |
+| `kcsc` | `kubectl config set-context` |
+| `kcuc` | `kubectl config use-context` |
+| `kdcj` | `kubectl describe cronjob` |
+| `kdcm` | `kubectl describe configmap` |
+| `kdd` | `kubectl describe deployment` |
+| `kdds` | `kubectl describe daemonset` |
+| `kdel` | `kubectl delete` |
+| `kdelcj` | `kubectl delete cronjob` |
+| `kdelcm` | `kubectl delete configmap` |
+| `kdeld` | `kubectl delete deployment` |
+| `kdelds` | `kubectl delete daemonset` |
+| `kdelf` | `kubectl delete -f` |
+| `kdeli` | `kubectl delete ingress` |
+| `kdelj` | `kubectl delete job` |
+| `kdelno` | `kubectl delete node` |
+| `kdelns` | `kubectl delete namespace` |
+| `kdelp` | `kubectl delete pods` |
+| `kdelpvc` | `kubectl delete pvc` |
+| `kdels` | `kubectl delete svc` |
+| `kdelsa` | `kubectl delete sa` |
+| `kdelsec` | `kubectl delete secret` |
+| `kdelss` | `kubectl delete statefulset` |
+| `kdi` | `kubectl describe ingress` |
+| `kdj` | `kubectl describe job` |
+| `kdno` | `kubectl describe node` |
+| `kdns` | `kubectl describe namespace` |
+| `kdp` | `kubectl describe pods` |
+| `kdpvc` | `kubectl describe pvc` |
+| `kdrs` | `kubectl describe replicaset` |
+| `kds` | `kubectl describe svc` |
+| `kdsa` | `kubectl describe sa` |
+| `kdsec` | `kubectl describe secret` |
+| `kdss` | `kubectl describe statefulset` |
+| `kecj` | `kubectl edit cronjob` |
+| `kecm` | `kubectl edit configmap` |
+| `ked` | `kubectl edit deployment` |
+| `keds` | `kubectl edit daemonset` |
+| `kei` | `kubectl edit ingress` |
+| `kej` | `kubectl edit job` |
+| `keno` | `kubectl edit node` |
+| `kens` | `kubectl edit namespace` |
+| `kep` | `kubectl edit pods` |
+| `kepvc` | `kubectl edit pvc` |
+| `kers` | `kubectl edit replicaset` |
+| `kes` | `kubectl edit svc` |
+| `kess` | `kubectl edit statefulset` |
+| `keti` | `kubectl exec -t -i` |
+| `kga` | `kubectl get all` |
+| `kgaa` | `kubectl get all --all-namespaces` |
+| `kgcj` | `kubectl get cronjob` |
+| `kgcm` | `kubectl get configmaps` |
+| `kgcma` | `kubectl get configmaps --all-namespaces` |
+| `kgd` | `kubectl get deployment` |
+| `kgda` | `kubectl get deployment --all-namespaces` |
+| `kgds` | `kubectl get daemonset` |
+| `kgdsa` | `kubectl get daemonset --all-namespaces` |
+| `kgdsw` | `kubectl get daemonset --watch` |
+| `kgdw` | `kubectl get deployment --watch` |
+| `kgdwide` | `kubectl get deployment -o wide` |
+| `kge` | `kubectl get events --sort-by=.lastTimestamp` |
+| `kgew` | `kubectl get events --sort-by=.lastTimestamp --watch` |
+| `kgi` | `kubectl get ingress` |
+| `kgia` | `kubectl get ingress --all-namespaces` |
+| `kgj` | `kubectl get job` |
+| `kgno` | `kubectl get nodes` |
+| `kgnosl` | `kubectl get nodes --show-labels` |
+| `kgns` | `kubectl get namespaces` |
+| `kgp` | `kubectl get pods` |
+| `kgpall` | `kubectl get pods --all-namespaces -o wide` |
+| `kgpl` | `kubectl get pods -l` |
+| `kgpn` | `kubectl get pods -n` |
+| `kgpvc` | `kubectl get pvc` |
+| `kgpvca` | `kubectl get pvc --all-namespaces` |
+| `kgpvcw` | `kubectl get pvc --watch` |
+| `kgpw` | `kubectl get pods --watch` |
+| `kgpwide` | `kubectl get pods -o wide` |
+| `kgrs` | `kubectl get replicaset` |
+| `kgs` | `kubectl get svc` |
+| `kgsa` | `kubectl get svc --all-namespaces` |
+| `kgsec` | `kubectl get secret` |
+| `kgseca` | `kubectl get secret --all-namespaces` |
+| `kgss` | `kubectl get statefulset` |
+| `kgssa` | `kubectl get statefulset --all-namespaces` |
+| `kgssw` | `kubectl get statefulset --watch` |
+| `kgsswide` | `kubectl get statefulset -o wide` |
+| `kgsw` | `kubectl get svc --watch` |
+| `kgswide` | `kubectl get svc -o wide` |
+| `kl` | `kubectl logs` |
+| `kl1h` | `kubectl logs --since 1h` |
+| `kl1m` | `kubectl logs --since 1m` |
+| `kl1s` | `kubectl logs --since 1s` |
+| `klf` | `kubectl logs -f` |
+| `klf1h` | `kubectl logs --since 1h -f` |
+| `klf1m` | `kubectl logs --since 1m -f` |
+| `klf1s` | `kubectl logs --since 1s -f` |
+| `kpf` | `kubectl port-forward` |
+| `krh` | `kubectl rollout history` |
+| `krsd` | `kubectl rollout status deployment` |
+| `krsss` | `kubectl rollout status statefulset` |
+| `kru` | `kubectl rollout undo` |
+| `ksd` | `kubectl scale deployment` |
+| `ksss` | `kubectl scale statefulset` |
+
+### The npm pack
+
+| Alias | Runs |
+|---|---|
+| `npmD` | `npm install --save-dev` |
+| `npmF` | `npm install --force` |
+| `npmI` | `npm init` |
+| `npmL` | `npm list` |
+| `npmL0` | `npm list --depth=0` |
+| `npmO` | `npm outdated` |
+| `npmP` | `npm publish` |
+| `npmR` | `npm run` |
+| `npmS` | `npm install --save` |
+| `npmSe` | `npm search` |
+| `npmU` | `npm update` |
+| `npmV` | `npm --version` |
+| `npmg` | `npm install --global` |
+| `npmi` | `npm info` |
+| `npmrb` | `npm run build` |
+| `npmrd` | `npm run dev` |
+| `npmst` | `npm start` |
+| `npmt` | `npm test` |
 
 ## The history's settings
 

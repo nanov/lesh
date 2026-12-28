@@ -232,6 +232,12 @@ Replacing a command word with an alias's definition. Happens at read time and is
 **not** an expansion.
 _Avoid_: alias expansion.
 
+**Alias pack** _[curated]_:
+A named set of aliases in the binary (`git`, `docker`, ...; #519). `lesh.plugins`
+marks one as on; no alias is made, and a word that is no alias of the user's is
+looked for in the packs that are on.
+_Avoid_: "plugin" for it; that is Lua code.
+
 **Lazy alias** _[curated]_:
 An alias whose chain is resolved at use rather than pre-flattened at definition.
 

@@ -535,6 +535,27 @@ init.lua: 4 options, 2 env, 2 aliases, 2 keys, 1 action, 2 hooks, 1 builtin, 1 l
 init.lua:9: unknown option 'noclober' (did you mean 'noclobber'?)
 ```
 
+## Alias packs
+
+lesh ships the short names oh-my-zsh users have in their fingers, in packs:
+
+```lua
+lesh.plugins{ "git", "docker" }
+```
+
+Now `gst` is `git status` and `dps` is `docker ps`. To leave single ones out, name
+them:
+
+```lua
+lesh.plugins{ "docker", git = { except = { "g" } } }
+```
+
+There are `brew`, `docker`, `docker-compose`, `git`, `kubectl` and `npm`.
+`leshper plugins` lists them, and `leshper plugins git` shows every alias of one.
+Your own alias or function of a name always wins, wherever it stands in the file.
+A pack costs nothing at startup and no memory. The
+[reference](reference.md#leshplugins-alias-packs) has the rules and all the names.
+
 ## Reloading
 
 `leshper lua reload`, or `lesh.reload()` from Lua, runs init.lua again and
@@ -543,7 +564,8 @@ keeps the config it had and the error names the file and line. On the first
 start there is nothing to keep, so whatever ran before an error stays applied.
 
 A reload runs in the same Lua state and adds to what is there: a setting the
-new file no longer makes stays until you restart, and a module you `require`d
+new file no longer makes stays until you restart (an alias pack does not: the
+packs on are those the new file names), and a module you `require`d
 is not run again unless you clear `package.loaded` for it first. `lesh.cmd` is
 the exception to the rollback: it runs as the file runs, and what it did stays.
 The reference lists what a reload matches across loads, so that hooks and
