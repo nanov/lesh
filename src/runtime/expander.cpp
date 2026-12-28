@@ -3460,6 +3460,10 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
 		return -1;
 	}
 	++_patterns;
+	// Whatever it found: a `(`, `)` or `[` without its other half, `d/(e|x`, is a
+	// bad pattern.
+	if (globbed.size() != mark && !sh && glob_refuses(walked, dialect)) [[unlikely]]
+		globbed.truncate(mark);
 	if (!ignore.empty())
 		drop_ignored(ignore, dialect, mark, globbed);
 	if (globbed.size() == mark) {
@@ -3557,7 +3561,9 @@ expansion_status expander::expand_condition_glob(std::string_view text,
 	const bool null_glob = _options.on(zsh_opt::opt::nullglob);
 	if (glob_zsh(pattern, {plain, n}, globbed, null_glob,
 	             !null_glob && _options.on(zsh_opt::opt::nomatch),
-	             _options.on(zsh_opt::opt::globdots) ? glob_dots : 0) < 0)
+	             static_cast<uint8_t>(
+	                 (_options.on(zsh_opt::opt::globdots) ? glob_dots : 0) |
+	                 (_options.on(zsh_opt::opt::zshexpansion) ? glob_whole_sets : 0))) < 0)
 		return expansion_status::expansion_error;
 	size_t size = 0;
 	for (const std::string_view name : globbed)
@@ -10447,7 +10453,8 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 		const auto glob_walk = static_cast<uint8_t>(
 			(_options.on(zsh_opt::opt::globdots) ? glob_dots : 0) |
 			(_options.on(zsh_opt::opt::markdirs) ? glob_mark_dirs : 0) |
-			(_options.on(zsh_opt::opt::numericglobsort) ? glob_numeric_sort : 0));
+			(_options.on(zsh_opt::opt::numericglobsort) ? glob_numeric_sort : 0) |
+			(_options.on(zsh_opt::opt::zshexpansion) ? glob_whole_sets : 0));
 		for (size_t i = before_fields; i < out.size(); ++i) {
 			// The walk reads the escaped form and falls back to the field: `a\*b*`
 			// matches the file literally called `a*b` and nothing else, and `echo

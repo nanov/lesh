@@ -51,6 +51,8 @@ enum glob_flag : uint8_t {
 	glob_dot_dirs = 1u << 5,      // bash without globskipdots: `.*` finds `.` and `..`
 	glob_plain_names = 1u << 6,   // bash's nocaseglob: a part of the path that is no
 	                              // pattern keeps its case, where zsh looks for it in any
+	glob_whole_sets = 1u << 7,    // zsh: a `/` in `[a/b]` is one of the set, which no
+	                              // name has, where POSIX ends the component there
 };
 
 // Runs the code of a qualifier `e`, `+`, `oe` or `o+` for one pathname, with
@@ -124,6 +126,8 @@ struct glob_qualifiers {
 // badpattern's question about a word that globbed to nothing: an unclosed `[`
 // past the first byte, or a pattern the extended engine refuses.
 [[nodiscard]] bool glob_pattern_bad(std::string_view pattern, uint8_t dialect) noexcept;
+// The same about one that found something.
+[[nodiscard]] bool glob_refuses(std::string_view pattern, uint8_t dialect) noexcept;
 
 [[nodiscard]] inline bool expand_pathnames(tl::arena_blocks& blocks, std::string_view word,
                                            tl::arena_array<std::string_view>& out) {

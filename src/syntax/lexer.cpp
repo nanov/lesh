@@ -4,9 +4,12 @@
 
 #include "substrate/shell_name.h"
 
+#include "leshtl/vector.h"
+
 #include <array>
 #include <cstring>
 #include <string_view>
+#include <type_traits>
 
 namespace lesh::syntax {
 
@@ -629,6 +632,7 @@ uint32_t lexer::skip_dollar_single_quote(uint32_t at, bool* terminated) const no
 	return p;
 }
 
+template <bool kManyHereDocs>
 uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
                                          bool* terminated, bool as_command,
                                          uint32_t* inner_close, bool bare_paren) const noexcept {
@@ -663,11 +667,11 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		int at_depth;     // the depth it belongs to: an inner line is consumed first
 		bool strip_tabs;  // `<<-`
 	};
-	// More outstanding bodies than one line of any real script has. Past the cap
-	// the operator is simply not recorded, which leaves the scan behaving as it
-	// did before #68 rather than mis-attributing a body to the wrong delimiter.
-	static constexpr int kMaxPendingHereDocs = 16;
-	pending_here_doc pending[kMaxPendingHereDocs];
+	// Past the usual line's room the scan starts over with a list that grows
+	// (#506): one forgotten would have its body read as commands.
+	constexpr int kUsualHereDocs = 16;
+	std::conditional_t<kManyHereDocs, tl::vector<pending_here_doc>,
+	                   pending_here_doc[kUsualHereDocs]> pending;
 	int pending_count = 0;
 	int depth = 0;
 	uint32_t p = at;
@@ -945,8 +949,16 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 					break;
 				++d;
 			}
-			if (d > word_start && pending_count < kMaxPendingHereDocs)
+			if (d > word_start) {
+				if constexpr (kManyHereDocs) {
+					if (static_cast<std::size_t>(pending_count) == pending.size())
+						pending.push_back({});
+				} else if (pending_count == kUsualHereDocs) [[unlikely]] {
+					return skip_quoted_or_expansion<true>(at, inside_double_quotes, terminated,
+					                                      as_command, inner_close, bare_paren);
+				}
 				pending[pending_count++] = {word_start, d - word_start, depth, strip_tabs};
+			}
 			p = d;
 			continue;
 		}
@@ -1192,7 +1204,9 @@ token lexer::lex_word(lex_mode mode) noexcept {
 	// and together so this is one range test.
 	const bool conditional = mode >= lex_mode::conditional;
 	const bool regex = mode == lex_mode::conditional_regex;
-	int groups = 0;  // open `(` of a conditional's word
+	// Open `(` of a conditional's word, or of a command's with one that nothing
+	// closes.
+	int groups = 0;
 
 	token t;
 	t.kind = token_kind::word;
@@ -1476,14 +1490,14 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		}
 
 		// zsh's group inside a word (#347); see allow_word_groups.
-		if (c == '(' && _word_groups != word_groups::off && mode == lex_mode::command &&
+		if (c == '(' && _word_groups != word_groups::off && mode == lex_mode::command && groups == 0 &&
 		    (_position > start ? _source[_position - 1] != '=' : _word_groups == word_groups::leading)) [[unlikely]] {
 			const uint32_t opened_at = _position;
 			if (const uint32_t end = group_end(opened_at); end != opened_at) {
 				literal = false;
-				_position = end;
-				if (_incomplete)
-					return finish(token_error::unterminated_group, opened_at);
+				_position = _incomplete ? opened_at + 1 : end;
+				groups = _incomplete ? 1 : 0;
+				_incomplete = false;
 				continue;
 			}
 		}
@@ -1503,8 +1517,17 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			continue;
 		}
 
-		if (operators_terminate && is_word_terminator(c))
-			break;
+		if (operators_terminate && is_word_terminator(c)) {
+			// `d/(e` and `d/[(/]x`: a group nothing closes is no error of the
+			// grammar in zsh. The word goes on over blanks and newlines, up to an
+			// operator or the end of the input, and the pattern is refused when it
+			// is used, if it is: `x=d/(e` is text.
+			if (groups == 0) [[likely]]
+				return finish();
+			if (c == ';' || c == '&' || c == '<' || c == '>')
+				break;
+			groups += c == '(' ? 1 : c == ')' ? -1 : 0;
+		}
 
 		bytes |= kWordByte[static_cast<unsigned char>(c)];
 		++_position;

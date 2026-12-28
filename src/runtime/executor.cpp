@@ -3926,6 +3926,11 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 			at = source.size();
 	}
 	tl::string typed;  // next_typed's, which the tree views
+	// zsh reads the string of `-c` to its end before it runs any of it, as its
+	// `eval` does: with a parse error in it nothing runs, and an alias it defines
+	// is for a later `eval`. bash and dash read it a command at a time.
+	const bool whole = _state.is_command_string() && _state.like_zsh() && feed == nullptr &&
+	                   input == nullptr && !_typed_on_pipe;
 	while (at < source.size() || (feed != nullptr && !feed->ended())) {
 		const size_t from = at;
 		// The tree dies with this command. A function it defines COPIES its body
@@ -3936,8 +3941,11 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// the end of the pass; the last hold to go sweeps the bodies the command
 		// retired (#359).
 		const shell_state::alias_hold hold{_state};
+		if (whole)
+			at = source.size();
 		const tree parsed =
-			_typed_on_pipe    ? next_typed(source, at, typed, feed)
+			whole             ? syntax::parse(_pool, source, &_state)
+			: _typed_on_pipe  ? next_typed(source, at, typed, feed)
 			: feed != nullptr ? syntax::parse_next_command(_pool, source, at, &_state, *feed)
 							  : syntax::parse_next_command(_pool, source, at, &_state);
 		if (feed != nullptr) [[unlikely]] {
@@ -8856,8 +8864,19 @@ bool tree_walking_executor::may_glob(std::string_view text, word_splits splits) 
 			case '*':
 			case '?':
 				return true;
-			case '(':  // of `@(...)` and its kin; `?(` and `*(` returned above
-				if (_state.opts().on(zsh_opt::opt::kshglob))
+			case '(':  // zsh's `d/(a|b)`, closed or not, and `@(...)` and its kin
+			case '<':  // `<1-9>`
+				if (!_state.opts().on(zsh_opt::opt::shglob) ||
+				    (text[i] == '(' && _state.opts().on(zsh_opt::opt::kshglob)))
+					return true;
+				break;
+			case '~':
+				if (i == 0)
+					break;
+				[[fallthrough]];
+			case '^':
+			case '#':
+				if (_state.opts().on(zsh_opt::opt::extendedglob))
 					return true;
 				break;
 			case '[':

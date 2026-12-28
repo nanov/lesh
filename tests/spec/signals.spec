@@ -197,8 +197,12 @@ TERM
 exec "$TESTEE" -c '\''kill -s TERM $$
 echo not printed'\''' 2>/dev/null; kill -l $?
 
+# The string of `-c` is read a command at a time in the sh and bash presets. In the
+# zsh preset it is one input, and the signal ends all of it, as in zsh: the case is
+# in spec_zsh_native/script_errors.spec.
+
 --- an interactive shell catches SIGINT and carries on to the next command [divergence: dash dies with status 130 here: its top-level unwind exits when the input is not a terminal instead of reading on. bash prints `spared` and lesh follows bash, which is also what sigint5-p.tst requires of the 5 assertions dash fails in it]
-"$TESTEE" -i +m -c 'trap - INT
+"$TESTEE" --emulate sh -i +m -c 'trap - INT
 kill -s INT $$
 echo spared'; echo "status=$?"
 === expect
@@ -206,7 +210,7 @@ spared
 status=0
 
 --- catching SIGINT means ABANDONING the command, not merely surviving it [divergence: dash dies, as above. bash abandons the loop and prints the command after it, and a shell that only stayed alive would run every iteration - which is the stub this case exists to fail]
-"$TESTEE" -i +m -c 'trap - INT
+"$TESTEE" --emulate sh -i +m -c 'trap - INT
 n=0
 while [ "$n" -lt 5 ]; do n=$((n+1)); kill -s INT $$; done
 echo abandoned after $n'

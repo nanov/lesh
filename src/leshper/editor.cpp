@@ -1030,8 +1030,17 @@ effects step(state& current, const event& incoming,
 			if (actions.rewrite_paste != nullptr &&
 			    actions.rewrite_paste(actions.rewrite_paste_data, text, rewritten))
 				text = rewritten;
+			position behind;
+			const bool parts = !text.empty() && current.wants_blank_behind(current.cursor);
+			if (parts) {
+				behind = position::from_byte_offset(current.cursor.byte_offset() + text.size());
+				if (text.data() != rewritten.data())
+					rewritten.assign(text.data(), text.size());
+				rewritten.push_back(' ');
+				text = rewritten;
+			}
 			current.undo.break_coalescing();
-			apply_edit(current, current.cursor, current.cursor, text);
+			apply_edit(current, current.cursor, current.cursor, text, parts ? &behind : nullptr);
 			current.undo.break_coalescing();
 			// Mirrors what a mutating action's commit emits (loop_harness::invoke):
 			// a redraw, plus a worker request tagged with the generation the

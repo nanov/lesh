@@ -127,3 +127,19 @@ setopt kshglob
 --- a case flag holds for the later parts of a path (#486)
 setopt extendedglob; print -l (#i)/USR/BIN/AWK (#i)/U*/(#I)bin /(#i)USR/BIN (#i)/USR/**/AWK(N)
 print -l /usr/(#i)BIN/AWK (#l)/USR/usr(N) end
+
+--- a folder's name repeated in a glob goes down as many levels
+mkdir -p a/b/c a/d .h/i b/x b/y/z y; touch f a/f a/b/f a/b/c/f a/d/f b/x/f b/y/f b/y/z/f .h/f .h/i/f y/g; ln -s a l
+setopt extendedglob
+print -r -- (*/)#f; print -r -- (*/)##f; print -r -- a/(*/)#; print -r -- a/(*/)#c/f
+print -r -- b/(y/)#(x/)#f; print -r -- ([ab]/)#f; print -r -- (a/)#f; print -r -- (b/)#f; print -r -- (l/)#f
+print -r -- ((|.)*/)#f; print -r -- (.*/)#f; print -r -- (#i)A/(D/)#F(N); print -r -- (*/)#(#a1)g
+print -r -- (*/)#f~*/*/*; print -r -- (*/)#f(N.[2]); print -r -- */(*/)#[cd](/)
+
+--- only one name repeated, and only under extendedglob
+mkdir -p a/b; touch a/f a/b/f; setopt extendedglob
+for p in '(a/b/)#f' 'a(*/)#f' '(*/|x)#f' '(a|b/)#f' '(|a/)##f'; do eval "print -r -- $p" 2>/dev/null; print st $?; done
+unsetopt extendedglob; eval 'print -r -- (*/)#f' 2>/dev/null; print st $?
+
+--- a folder that is not there ends the repetition
+setopt extendedglob; touch f; print -r -- (nodir/)#f; eval 'print -r -- (nodir/)##f' 2>/dev/null; print st $?

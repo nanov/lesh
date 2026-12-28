@@ -1650,6 +1650,9 @@ private:
 	                                               tl::arena_array<std::string_view>& values) noexcept;
 	[[nodiscard]] expansion_status modify_values(const modifier_step& step,
 	                                             tl::arena_array<std::string_view>& values) noexcept;
+	[[nodiscard, gnu::noinline]] expansion_status modify_repeatedly(
+		const modifier_step& step, int64_t rounds, std::string_view left, std::string_view right,
+		tl::arena_array<std::string_view>& values) noexcept;
 	[[nodiscard]] std::string_view modify_one(const modifier_step& step, std::string_view value,
 	                                          std::string_view left, std::string_view right) noexcept;
 	[[nodiscard]] std::string_view modify_word(const modifier_step& step, std::string_view value,

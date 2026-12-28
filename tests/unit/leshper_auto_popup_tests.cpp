@@ -1199,6 +1199,67 @@ TEST_F(LeshperAutoPopup, InFrontOfABlankTheNameGetsNoSecondOne) {
 		}
 }
 
+// The same for text that no key typed (#507): one paste, one undo step.
+TEST_F(LeshperAutoPopup, TextPutInBehindSuchANameIsAWordOfItsOwn) {
+	names.names = {"beta", "album/"};
+	const auto open = [&](std::string_view text, std::size_t at) {
+		press(kEsc);
+		apply_edit(s, position{}, s.buffer.end_position(), text);
+		s.undo.reset();
+		s.cursor = position::from_byte_offset(at);
+	};
+	const auto paste = [&](std::string_view text) { take(step(s, paste_event{text})); };
+	open("one two", 7);
+	press(U'\x15');  // into the kill store
+	for (const bool automatic : {false, true}) {
+		settings().auto_open = automatic;
+		for (const auto& [text, then] : {std::pair{"PP", "cat beta PP zz"},
+		                                 std::pair{"P ", "cat beta P  zz"},
+		                                 std::pair{"a\nb", "cat beta a\nb zz"}}) {
+			open("cat be zz", 6);
+			press(kTab);
+			paste(text);
+			EXPECT_EQ(line(), then);
+			EXPECT_EQ(s.cursor.byte_offset(), 9u + std::string_view{text}.size());
+			press(U'\x1f');
+			EXPECT_EQ(line(), "cat beta zz");
+			EXPECT_EQ(s.cursor.byte_offset(), 9u);
+		}
+		open("cat be zz", 6);
+		press(kTab);
+		paste("P");
+		paste("Q");
+		press(U'x');
+		EXPECT_EQ(line(), "cat beta PQx zz") << "one blank for all of it";
+
+		open("cat be zz", 6);
+		press(kTab);
+		press(U'\x19');
+		EXPECT_EQ(line(), "cat beta one two zz");
+		EXPECT_EQ(s.cursor.byte_offset(), 16u);
+		press(U'\x1f');
+		EXPECT_EQ(line(), "cat beta zz");
+
+		open("cat be zz", 6);
+		press(kTab);
+		paste("");
+		EXPECT_EQ(line(), "cat beta zz");
+
+		// Nowhere else: after a move, and where lesh put the blank itself.
+		open("cat be zz", 6);
+		press(kTab);
+		press(U'\x05');
+		paste("P");
+		EXPECT_EQ(line(), "cat beta zzP");
+		open("cat be|zz", 6);
+		press(kTab);
+		paste("P");
+		EXPECT_EQ(line(), "cat beta P|zz");
+		press(U'\x19');
+		EXPECT_EQ(line(), "cat beta Pone two|zz");
+	}
+}
+
 TEST(LeshperAutoPopupWord, AWordStartsAfterABlankOrAnOperatorNoBackslashEscapes) {
 	EXPECT_EQ(typed_word_start("", 0), 0u);
 	EXPECT_EQ(typed_word_start("git", 3), 0u);

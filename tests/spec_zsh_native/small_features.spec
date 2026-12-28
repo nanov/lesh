@@ -319,3 +319,6 @@ setopt extendedglob; echo ${-/f}
 set -- -ab; getopts ab o; OPTIND=1; getopts ab o; echo $o $OPTIND
 === expect
 a 1
+
+--- :f goes on until nothing changes, however many rounds that is (#505)
+x=${(l:20000::a:)}; print ${#${x:fs/aa/a/}} ${#${x:F(5000)s/aa/a/}} ${${x:fs/aa/a/}:fs/a/b/}; a=(aaaa ab '' b); print -r -- "${(@)a:fs/aa/a/}" "${(@)a:F(2)s/a/&c/}" ${a:fh}; x=/a/b/c; print ${x:fh} ${x:F(2)h} ${x:fs/x/y/} ${x:F(0)h}

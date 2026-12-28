@@ -2243,6 +2243,25 @@ TEST_F(ParserTest, NocorrectIsDroppedBeforeTheCommandWord) {
 	EXPECT_EQ(b[b.child_of(b[b.root()], 0)].children_count, 2u);
 }
 
+// The pattern is refused when the word is used, if it is a pattern there.
+TEST_F(ParserTest, ZshReadsAnUnclosedGroupInAWordToTheEnd) {
+	const zsh_grammar_source zsh{kZshBits};
+	const auto second = [&](const char* src, bool incomplete) {
+		const tree t = parse(pool, src, &zsh);
+		EXPECT_FALSE(t.has_errors()) << src;
+		EXPECT_EQ(t.incomplete(), incomplete) << src;
+		return lesh::tl::string{t.text_of_token(t.token_at(1))};
+	};
+	EXPECT_EQ(second("echo d/(e", true), "d/(e");
+	EXPECT_EQ(second("echo d/(e f\ng", true), "d/(e f\ng");
+	EXPECT_EQ(second("echo d/[(/]x", true), "d/[(/]x");
+	EXPECT_EQ(second("echo d/(e; echo b", false), "d/(e");
+	EXPECT_EQ(second("echo d/((e) f", true), "d/((e) f");
+	EXPECT_EQ(second("echo d/(e|f)", false), "d/(e|f)");
+	const zsh_grammar_source sh{0};
+	EXPECT_TRUE(parse(pool, "echo d/(e", &sh).has_errors());
+}
+
 TEST_F(ParserTest, ZshReadsBracesGluedToWordsAsTheGroups) {
 	const zsh_grammar_source zsh{kZshBits};
 	for (const char* src : {"{!}", "{echo hi}", "{ echo a}", "{ echo a}}", "x=1; { echo ${x}}"}) {

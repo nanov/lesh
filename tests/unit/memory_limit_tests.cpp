@@ -236,12 +236,31 @@ TEST(MemoryLimitShell, WhatTheShellGrowsItselfEnds) {
 	     {"x=${(l:40000000:)x}", "x=${(r:40000000::ab:)x}",
 	      "y=${(l:1000000::a:)y}; x=${y//a/bbbbbbbbbbbbbbbbbbbb}",
 	      "y=${(l:2000000::a :)y}; x=(${(s: :)y} ${(s: :)y} ${(s: :)y} ${(s: :)y})",
+	      // `:f` and `:F` have no other end (#505).
+	      "x=a; x=${x:fgs/a/aaaaaaaa/}", "x=\"a'b\"; x=${x:fq}", "x=a; x=${x:F(99999999999)gs/a/&&/}",
+	      "x=${(l:200000::a:)}; x=${x:gs/a/&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&/}",
+	      "setopt histsubstpattern extendedglob; x=ab; x=${x:fs/(#b)(?)(?)/$match[2]$match[1]/}",
+	      "x='ab ab'; x=${x:wfs/ab/ba/}${x:wfs/b/ab/}",
 	      "typeset -A h; n=0; v=${(l:900::a:)v}; while :; do h[$((++n))]=$v; done"}) {
 		const auto r = run_limited("zsh", std::string{script} + "\necho went-on\n");
 		EXPECT_EQ(r.status, 1) << script << "\n" << r.out;
 		EXPECT_NE(r.out.find("too large: the shell may hold 8 MiB"), std::string::npos)
 			<< script << "\n" << r.out;
 		EXPECT_EQ(r.out.find("went-on"), std::string::npos) << script << "\n" << r.out;
+	}
+}
+
+// A Ctrl-C ends what neither grows nor settles (#505). It is sent again until the
+// shell is gone: the first may come before the expansion has begun.
+TEST(MemoryLimitShell, AnInterruptEndsAModifierThatNeverSettles) {
+	for (const char* modifier : {"x:F(99999999999)s/a/ab/", "x:fs/b/ab/", "x:fs/ab/abab/"}) {
+		const auto r = run_limited("zsh", std::string{"trap 'echo trapped' INT; x=ab\n"
+			"(for i in {1..100}; do sleep .1; kill -INT $$ || exit; done) 2>/dev/null &\n"
+			"y=${"} + modifier + "}; echo went-on\n");
+		EXPECT_EQ(r.status, 1) << r.out;
+		EXPECT_NE(r.out.find("expansion: interrupted"), std::string::npos) << r.out;
+		EXPECT_NE(r.out.find("trapped"), std::string::npos) << r.out;
+		EXPECT_EQ(r.out.find("went-on"), std::string::npos) << r.out;
 	}
 }
 
