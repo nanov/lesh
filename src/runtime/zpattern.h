@@ -111,6 +111,34 @@ public:
 	[[nodiscard]] size_t match_end(std::string_view text, size_t from, size_t to,
 	                               bool shortest) const noexcept;
 
+	// Every start in text[from, last] at once, in one pass over the text (#503):
+	// asked start by start, as match_end is, a value of n characters takes n walks.
+	// Which match is taken:
+	enum class taking : uint8_t {
+		found_first,    // of the leftmost start, the end match_end takes
+		longest,        // the furthest end
+		shortest,       // the nearest one
+		to_end,         // the leftmost start of a match that ends where the text does
+		to_end_last,    // the rightmost such start
+		last_start,     // the rightmost start of any match, with some end
+	};
+	struct span {
+		size_t begin = no_end;
+		size_t end = no_end;
+	};
+	[[nodiscard]] span search(std::string_view text, size_t from, size_t last,
+	                          taking what) const noexcept;
+	// Whether it can: an exclusion and an allowed error are asked of one start.
+	[[nodiscard]] bool searches() const noexcept {
+		return _errors == 0 && _exclusions.empty() && !_nodes.empty();
+	}
+	// How many characters its searches have read so far, for a test of the growth.
+	[[nodiscard]] uint64_t characters_read() const noexcept { return _step; }
+	// What match_end's long end is.
+	[[nodiscard]] taking long_end() const noexcept {
+		return _longest ? taking::longest : taking::found_first;
+	}
+
 	// Whether `text` matches after `errors` made elsewhere; adds the fewest it takes.
 	[[nodiscard]] bool counts_errors(std::string_view text, uint32_t& errors) const noexcept;
 
@@ -128,7 +156,7 @@ public:
 		uint32_t next = 0;
 		uint32_t alt = 0;   // split: the second choice; span: the main part
 		char32_t value = 0; // chr
-		uint32_t at = 0;    // bracket: its `[` in the pattern
+		uint32_t at = 0;    // bracket: its `[` in the pattern; num: its number
 		uint64_t low = 0;   // num: the bounds; span: first exclusion, and count;
 		                    // chr: whether the next node is the next character
 		uint64_t high = 0;
@@ -138,6 +166,7 @@ public:
 private:
 	struct context;
 	struct approximate;
+	struct sweep;
 	template <bool Approximate>
 	bool run(context& c, uint32_t start, size_t pos) const noexcept;
 	size_t approximate_end(std::string_view text, size_t from, size_t to, bool shortest) const noexcept;
@@ -148,6 +177,7 @@ private:
 	tl::vector<uint32_t> _exclusions;
 	uint32_t _start = 0;
 	unsigned _groups = 0;
+	uint32_t _numbers = 0;  // `<N-M>`s
 	bool _backrefs = false;
 	bool _whole = false;
 	bool _longest = false;  // bash's reading: the longest end, not the first
@@ -169,6 +199,18 @@ private:
 		size_t value;
 	};
 	mutable tl::vector<undo> _log;
+	// The search's: the states alive before a character and after it, and when each
+	// was last reached. As many as the pattern has, however long the text is.
+	struct thread {
+		size_t start;
+		uint64_t value;   // num: of the digits read
+		uint32_t node;
+		uint32_t digits;  // and how many since the first that is not 0
+	};
+	mutable tl::vector<thread> _alive[2];
+	mutable tl::vector<uint64_t> _reached;
+	mutable tl::vector<uint32_t> _choices;
+	mutable uint64_t _step = 0;
 	mutable size_t _slots[2 * pattern_captures::kMax] = {};
 };
 

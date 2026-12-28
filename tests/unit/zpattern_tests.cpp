@@ -476,3 +476,126 @@ TEST(ZPattern, PathologicalPatternsStayFast) {
 	const auto elapsed = lesh::testing::thread_cpu_clock::now() - start;
 	EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 2000);
 }
+
+// --- the search in one pass (#503) -------------------------------------------
+
+namespace {
+
+using taking = extended_pattern::taking;
+
+// What search answers, asked start by start of the walk.
+extended_pattern::span start_by_start(const extended_pattern& p, std::string_view text, size_t from,
+                                      size_t last, taking what) {
+	extended_pattern::span out;
+	size_t length = 1;
+	for (size_t at = from; at <= last; at += length) {
+		size_t end = extended_pattern::no_end;
+		if (what == taking::to_end || what == taking::to_end_last)
+			end = p.match(text, at, text.size(), false, nullptr) ? text.size() : end;
+		else if (what == taking::found_first || what == taking::shortest)
+			end = p.match_end(text, at, text.size(), what == taking::shortest);
+		else
+			for (size_t e = at, step = 1;; e += step) {
+				if (p.match(text, at, e, false, nullptr))
+					end = e;
+				if (e == text.size())
+					break;
+				std::ignore = pattern_detail::read_char(text, e, step);
+			}
+		if (end != extended_pattern::no_end) {
+			out = {at, end};
+			if (what != taking::to_end_last && what != taking::last_start)
+				return out;
+		}
+		if (at == text.size())
+			break;
+		std::ignore = pattern_detail::read_char(text, at, length);
+	}
+	return out;
+}
+
+} // namespace
+
+TEST(ZPattern, OnePassFindsWhatEachStartAskedAloneDoes) {
+	uint32_t seed = 503;
+	const auto pick = [&](uint32_t n) {
+		seed = seed * 1664525u + 1013904223u;
+		return (seed >> 16) % n;
+	};
+	const char* const pieces[] = {"a", "b", "1", "2", "\xc3\xa9", "\\\xff", "?", "*", "[ab]", "[^a1]", "[[:alpha:]]",
+	                              "(", "(", "(", ")", ")", ")", "|", "|", "#", "##", "(#c1,2)", "<1-20>", "<->",
+	                              "<5->", "<0-1>", "(#s)", "(#e)", "(#i)", "(#l)A", "B"};
+	const char* const characters[] = {"a", "b", "A", "1", "2", "0", "\xc3\xa9", "\xc3", "\xa9", "\xff"};
+	constexpr taking all[] = {taking::found_first, taking::longest, taking::shortest,
+	                          taking::to_end, taking::to_end_last, taking::last_start};
+	int matched = 0;
+	for (int round = 0; round < 6000; ++round) {
+		std::string pattern;
+		for (uint32_t k = pick(9) + 1; k > 0; --k)
+			pattern += pieces[pick(std::size(pieces))];
+		extended_pattern p;
+		if (!p.compile(pattern, pattern_extended | pattern_numeric) || !p.searches())
+			continue;
+		std::string text;
+		const uint32_t kinds = pick(std::size(characters)) + 1;
+		for (uint32_t k = pick(12); k > 0; --k)
+			text += characters[pick(kinds)];
+		for (const taking what : all) {
+			const auto want = start_by_start(p, text, 0, text.size(), what);
+			const auto got = p.search(text, 0, text.size(), what);
+			ASSERT_EQ(got.begin, want.begin) << pattern << " in " << text << ", " << int(what);
+			if (what != taking::last_start)
+				ASSERT_EQ(got.end, want.end) << pattern << " in " << text << ", " << int(what);
+			matched += want.begin != extended_pattern::no_end;
+		}
+	}
+	EXPECT_GT(matched, 3000);
+}
+
+TEST(ZPattern, ANumberIsReadOnceForEveryValueItMayHave) {
+	extended_pattern p;
+	const auto found = [&](const char* pattern, std::string_view text, taking what) {
+		EXPECT_TRUE(p.compile(pattern, pattern_extended | pattern_numeric));
+		const auto s = p.search(text, 0, text.size(), what);
+		return s.begin == extended_pattern::no_end ? std::string{"none"}
+		                                           : std::string{text.substr(s.begin, s.end - s.begin)};
+	};
+	const std::string zeros(30, '0');
+	EXPECT_EQ(found("<1-20>", "x" + zeros + "123", taking::found_first), zeros + "12");
+	EXPECT_EQ(found("<1-20>", "x" + zeros + "123", taking::shortest), zeros + "1");
+	EXPECT_EQ(found("<21-99>", "x1234", taking::found_first), "23");
+	EXPECT_EQ(found("<5->y", "99999999999999999999999999999999y", taking::found_first),
+	          "99999999999999999999999999999999y");
+	EXPECT_EQ(found("<5-9223372036854775807>y", "99999999999999999999999999999999y", taking::found_first),
+	          "999999999999999999y") << "eighteen digits are the most that stay below the bound";
+	EXPECT_EQ(found("<1-3><7-9>", "3338", taking::found_first), "38");
+}
+
+// The steps of `${s//pattern/}` over a value, and the states held for it.
+TEST(ZPattern, ASearchReadsAValueOnceWhateverItsLength) {
+	for (const char* const pattern : {"(a|b)", "(a|ab)", "(#m)[ab]", "[a-c]##", "(#i)(Q|R)", "(#b)(x)(y)", "<1-20>"})
+		for (const size_t length : {size_t{1000}, size_t{10000}}) {
+			std::string text;
+			while (text.size() < length)
+				text += "xyzab";
+			constexpr uint8_t kDialect = pattern_extended | pattern_numeric | pattern_groups;
+			const search_pattern search = prepare_search(pattern, nullptr, kDialect);
+			const extended_pattern* const engine = extended_cached(pattern, kDialect);
+			ASSERT_NE(engine, nullptr);
+			const uint64_t before = engine->characters_read();
+			for (size_t at = 0; at < text.size();) {
+				const match_span m = find_longest(search, text, at, true);
+				if (m.start == no_match)
+					break;
+				at = m.start + m.length;
+			}
+			const uint64_t read = engine->characters_read() - before;
+			EXPECT_GE(read, length - 100) << pattern;
+			EXPECT_LE(read, 2 * length) << pattern;
+			// A trim that finds nothing.
+			const uint64_t trimmed = engine->characters_read();
+			std::ignore = match_affix_dialect(pattern, text, false, true, kDialect, nullptr);
+			std::ignore = match_affix_dialect(pattern, text, false, false, kDialect, nullptr);
+			EXPECT_LE(engine->characters_read() - trimmed, 2 * length + 2) << pattern;
+		}
+}

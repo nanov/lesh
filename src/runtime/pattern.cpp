@@ -989,6 +989,11 @@ bool trim_run(std::string_view pattern, std::string_view text, bool prefix, bool
 
 } // namespace
 
+// Up to so many bytes the extended engine is asked start by start, and past them
+// once for every start (#503). Most values are short, and setting up the search
+// would cost more than it saves on them.
+constexpr size_t kTriedByStart = 64;
+
 // The trims on the extended engine: a prefix is one pass from the start; a
 // suffix tries each start, from the end inwards for the shortest and from the
 // start for the longest.
@@ -1013,7 +1018,22 @@ size_t match_affix_dialect(std::string_view pattern, std::string_view text, bool
 	}
 	const bool ascii = is_ascii(text);
 	size_t start = longest ? 0 : text.size();
-	for (;;) {
+	// How many starts are tried by themselves: the last ones of a long value are
+	// often enough for the shortest suffix.
+	size_t tries = text.size() <= kTriedByStart || !e->searches() ? extended_pattern::no_end
+	               : longest                                      ? 0
+	                                                              : kTriedByStart;
+	for (;; --tries) {
+		if (tries == 0) {
+			using taking = extended_pattern::taking;
+			const auto found = longest ? e->search(text, 0, text.size(), taking::to_end)
+			                           : e->search(text, 0, start, taking::to_end_last);
+			if (found.begin == extended_pattern::no_end)
+				return no_match;
+			if (caps != nullptr && e->wants_captures())
+				std::ignore = e->match(text, found.begin, text.size(), false, caps);
+			return text.size() - found.begin;
+		}
 		if (e->match(text, start, text.size(), false, caps))
 			return text.size() - start;
 		if (longest) {
@@ -1080,14 +1100,20 @@ struct plain_affix {
 
 } // namespace
 
+// The groups the extended engine reads in a pattern this file's matcher reads:
+// under shglob a `(` is itself.
+static uint8_t group_dialect() noexcept {
+	return zsh_opt::shell_flags != nullptr &&
+	               (*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::shglob)) != 0
+	           ? 0
+	           : pattern_groups;
+}
+
 // Of a pattern with a group or a repeat zsh takes the match it finds first, not
 // the longest one (#347).
 size_t first_end(std::string_view pattern, std::string_view text, size_t at, size_t longest,
                  uint8_t dialect) noexcept {
-	// Under shglob a `(` is itself.
-	if (zsh_opt::shell_flags == nullptr ||
-	    (*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::shglob)) == 0)
-		dialect |= pattern_groups;
+	dialect |= group_dialect();
 	if (!needs_extended(pattern, dialect))
 		return longest;
 	const extended_pattern* const e = extended_cached(pattern, dialect);
@@ -1484,14 +1510,19 @@ size_t match_in_one_pass(token_program& prog, std::string_view pattern, std::str
 
 namespace {
 
-// What is left, a group and a pattern of more than 63 elements, tries every split
-// point - shortest wants the first hit, longest the last, and both must consider
-// zero length because `*` matches empty. On ASCII every byte is a split point;
-// otherwise only character boundaries are, found forwards with character_length
-// and backwards with character_before, so the result never ends or starts inside
-// a character.
+// What is left, a group in a short value and a pattern of more than 63 elements,
+// tries every split point - shortest wants the first hit, longest the last, and
+// both must consider zero length because `*` matches empty. On ASCII every byte is
+// a split point; otherwise only character boundaries are, found forwards with
+// character_length and backwards with character_before, so the result never ends or
+// starts inside a character.
 [[gnu::cold, gnu::noinline]] size_t trim_by_trying(std::string_view pattern, std::string_view text,
                                                    bool prefix, bool longest, bool ascii) noexcept {
+	// A group in a long value: the extended engine reads it once.
+	if (const uint8_t groups = group_dialect();
+	    text.size() > kTriedByStart && needs_extended(pattern, groups) &&
+	    extended_cached(pattern, groups) != nullptr)
+		return match_affix_dialect(pattern, text, prefix, longest, groups, nullptr);
 	size_t length = longest ? text.size() : 0;
 	for (;;) {
 		const size_t cut = text.size() - length;
@@ -1704,6 +1735,16 @@ size_t match_longest_at(const search_pattern& p, std::string_view text, size_t a
 match_span find_longest(const search_pattern& p, std::string_view text, size_t from,
                         bool text_ascii) noexcept {
 	if (p.extended) [[unlikely]] {
+		if (text.size() - from > kTriedByStart)
+			if (const extended_pattern* const e = extended_cached(p.text, p.dialect);
+			    e == nullptr || e->searches()) {
+				if (e == nullptr)
+					return {};
+				const auto found = e->search(text, from, text.size(), e->long_end());
+				return found.begin == extended_pattern::no_end
+				           ? match_span{}
+				           : match_span{found.begin, found.end - found.begin};
+			}
 		for (size_t at = from; at <= text.size();) {
 			const size_t len = extended_length_at(p, text, at);
 			if (len != no_match)

@@ -32,3 +32,19 @@ setopt extendedglob; [[ ab == (a|ab)~a ]]; echo $?; [[ ab == (ab|a)~a ]]; echo $
 0
 0
 1
+
+# A long value is searched in one pass (#503), a short one start by start.
+--- in a value longer than 64 characters
+s=; for i in {1..30}; do s+="xyzab$i "; done; print -r -- ${s//(a|ab)/<>} ${s//(ab|a)/<>} ${s/(z|za)/<>} ${s//(b|b1)[0-9]/<>} ${s//<1-20>/N} ${s//<21-> /N}
+
+--- anchored and shortest there
+setopt extendedglob; s=; for i in {1..30}; do s+="xyzab$i "; done; print -r -- ${s/#(x|xy)/<>} ${s/%(<30->|0) /<>} ${s%%(b|ab)*} ${s%(b|ab)*} ${(S)s//(ab|a)<->/<>} ${(S)s/%((b|ab)*)/<>} ${(SM)s##(z|za)[a-b]##} ${(SMBEN)s%(a|b)(#c2)} ${(SMI:3:)s#b<->}; print -r -- ${s%(q|r)} ${s%%(q|r)}
+
+--- the groups and the match recorded there
+setopt extendedglob; s=; for i in {1..30}; do s+="xéyzaB$i "; done; print -r -- ${s//(#b)(é|x)(y|)/[$match[2]$match[1]:$mbegin:$mend]}; print -r -- ${s//(#m)[a-z]##/<$MATCH:$MBEGIN:$MEND>}; print -r -- ${s//(#i)(ab|A)/<>} ${s//((#s)x|3 (#e))/<>} ${s//(#bi)(b)(<10-19>)/$match[2]$match[1]}
+
+--- a replacement that uses other patterns there
+setopt extendedglob; s=; for i in {1..30}; do s+="xyzab$i "; done; f() { local t=$1; for p in a b c d e f; do t=${t//(#b)($p#)/$match[1]}; done; print -rn -- $t; }; print -r -- ${(S)s//(#m)(a|b)<->/$(f $MATCH)}; print -r -- ${s//(#m)(a|b)<->/${MATCH/(#b)(b)(*)/$match[2]$match[1]}}
+
+--- and in bytes that are no character
+setopt extendedglob; s=; for i in {1..30}; do s+=$'\xc3a\xffb'$i; done; print -r -- ${s//(a|$'\xff')/<>} | od -An -tx1 | cksum; print ${#${s//(#m)[^0-9]##/$MATCH$MATCH}}

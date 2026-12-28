@@ -533,6 +533,7 @@ uint32_t extended_pattern::emit(const tl::vector<ast>& tree, uint32_t at, uint32
 			const uint32_t n = add(node::kind::num, next);
 			_nodes[n].low = a.low;
 			_nodes[n].high = a.high;
+			_nodes[n].at = _numbers++;
 			return n;
 		}
 		case ast::kind::seq: {
@@ -620,6 +621,7 @@ bool extended_pattern::compile(std::string_view pattern, uint8_t dialect) noexce
 	_pattern = pattern;
 	_nodes.clear();
 	_exclusions.clear();
+	_numbers = 0;
 	_too_big = false;
 	tl::vector<ast> tree;
 	parser ps{pattern, dialect, tree};
@@ -690,6 +692,31 @@ struct region {
 	region& operator=(const region&) = delete;
 };
 
+// Whether `v` is the character of the node `x`, as its flags have it.
+[[gnu::always_inline]] inline bool is_character(const extended_pattern::node& x, char32_t v) noexcept {
+	if (x.fold == 0)
+		return v == x.value;
+	if (x.fold == 1)
+		return lower(v) == lower(x.value);
+	return v == x.value || (upper(x.value) != x.value && v == upper(x.value));
+}
+
+[[gnu::always_inline]] inline bool in_bracket(std::string_view pattern, const extended_pattern::node& x,
+                                              char32_t v) noexcept {
+	size_t past = x.at;
+	bool well_formed = true;
+	const bool ok = pattern_detail::bracket(pattern, past, v, well_formed);
+	if (x.fold == 0 || lower(v) == upper(v))
+		return ok;
+	// Either case of the subject, before any negation.
+	const bool negated =
+		x.at + 1 < pattern.size() && (pattern[x.at + 1] == '!' || pattern[x.at + 1] == '^');
+	size_t again = x.at;
+	const bool second =
+		pattern_detail::bracket(pattern, again, lower(v) == v ? upper(v) : lower(v), well_formed);
+	return negated ? ok && second : ok || second;
+}
+
 } // namespace
 
 template <bool Approximate>
@@ -720,13 +747,6 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 			return static_cast<unsigned char>(text[pos]);
 		}
 		return pattern_detail::read_char(text, pos, length);
-	};
-	const auto is_character = [](const node& x, char32_t v) __attribute__((always_inline)) {
-		if (x.fold == 0)
-			return v == x.value;
-		if (x.fold == 1)
-			return lower(v) == lower(x.value);
-		return v == x.value || (upper(x.value) != x.value && v == upper(x.value));
 	};
 	// A wildcard never takes a leading `.` of a name, when that is the rule.
 	const auto hidden = [&](size_t pos) { return c.period && pos == 0 && !text.empty() && text[0] == '.'; };
@@ -810,18 +830,7 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 					const char32_t v = value_at(pos, length);
 					if (pos + length > c.limit)
 						break;
-					size_t past = x.at;
-					bool well_formed = true;
-					ok = pattern_detail::bracket(_pattern, past, v, well_formed);
-					if (x.fold != 0 && lower(v) != upper(v)) {
-						// Either case of the subject, before any negation.
-						const bool negated = x.at + 1 < _pattern.size() &&
-						                     (_pattern[x.at + 1] == '!' || _pattern[x.at + 1] == '^');
-						const char32_t other = lower(v) == v ? upper(v) : lower(v);
-						size_t again = x.at;
-						const bool second = pattern_detail::bracket(_pattern, again, other, well_formed);
-						ok = negated ? ok && second : ok || second;
-					}
+					ok = in_bracket(_pattern, x, v);
 					pos += length;
 					break;
 				}
@@ -979,7 +988,8 @@ bool extended_pattern::match(std::string_view text, size_t from, size_t to, bool
 	const size_t width = to - from + 1;
 	const size_t layers = size_t{1} + _errors;
 	region visited(_visited, _nodes.size() * width * layers);
-	const bool ascii = pattern_detail::ascii(text);
+	// Of the part that is matched: a search asks this of each match in a long value.
+	const bool ascii = pattern_detail::ascii(text.substr(from, to - from));
 	approximate c{{text, from, to, width, visited.at, 0, false, nullptr, period_is_special, ascii}, layers, 0};
 	const uint32_t log_base = static_cast<uint32_t>(_log.size());
 	const bool matched = _errors == 0 ? run<false>(c, _start, from) : run<true>(c, _start, from);
@@ -1070,6 +1080,172 @@ size_t extended_pattern::match_end(std::string_view text, size_t from, size_t to
 			break;
 	}
 	return out;
+}
+
+// --- the search --------------------------------------------------------------
+//
+// The walk above goes down one way through the pattern and comes back to the choices
+// it left. Here all of them go forward together, a character at a time (Pike's
+// machine): the states alive, in the order the walk would come to them. A state
+// reached twice at one position is kept for the first that reached it, as the walk's
+// visited bit has it, so there are never more states than the pattern has. Those of
+// an earlier start stand before those of a later one, or behind them where the last
+// start is wanted. When the walk would have stopped at a match, the states behind it
+// are dropped, and those before it go on: one of them may still match, and is
+// preferred.
+//
+// A star is a state that takes any character and stays; that comes before going on
+// behind it. A `<N-M>` is one for each value it may have at a position. The value is
+// that of the last `digits` characters, so the number of digits names it, and what
+// has 20 of them is past every bound that can be written.
+
+struct extended_pattern::sweep {
+	static constexpr uint32_t kDigits = 20;
+
+	const extended_pattern& x;
+	const std::string_view text;
+	const taking what;
+	span best{};
+	thread* next = nullptr;  // the states behind the character being read
+	size_t count = 0;
+
+	[[nodiscard]] bool newly_reached(size_t state) const noexcept {
+		return std::exchange(x._reached[state], x._step) != x._step;
+	}
+
+	// A match. False when no state behind this one can be better.
+	bool take(size_t start, size_t pos) noexcept {
+		if ((what == taking::to_end || what == taking::to_end_last) && pos != text.size())
+			return true;
+		best = {start, pos};
+		return what == taking::longest;
+	}
+
+	// Whether a state of this start, and so of all behind it, is worse than the match.
+	[[nodiscard]] bool beaten(size_t start) const noexcept {
+		if (best.begin == no_end)
+			return false;
+		return what == taking::longest ? start > best.begin
+		       : what == taking::shortest ? start >= best.begin
+		                                  : what == taking::last_start && start <= best.begin;
+	}
+
+	// What is reached from the node `n` at `pos` without reading. False as `take`.
+	bool enter(uint32_t n, size_t start, size_t pos) noexcept {
+		auto& choices = x._choices;
+		for (;;) {
+			bool goes_on = false;
+			if (newly_reached(n)) {
+				const node& at = x._nodes[n];
+				switch (at.what) {
+					case node::kind::end:
+						if (!take(start, pos)) {
+							choices.clear();
+							return false;
+						}
+						break;
+					case node::kind::split:
+						choices.push_back(at.alt);
+						goes_on = true;
+						break;
+					case node::kind::open:
+					case node::kind::close:
+						goes_on = true;
+						break;
+					case node::kind::at_start:
+						goes_on = pos == 0;
+						break;
+					case node::kind::at_end:
+						goes_on = pos == text.size();
+						break;
+					case node::kind::star:
+						goes_on = true;
+						[[fallthrough]];
+					default:
+						next[count++] = {start, 0, n, 0};
+						break;
+				}
+				n = at.next;
+			}
+			if (goes_on)
+				continue;
+			if (choices.empty())
+				return true;
+			n = choices.back();
+			choices.pop_back();
+		}
+	}
+
+	// One more digit of the number `t` stands in. False as `take`.
+	bool digit(const thread& t, char32_t c, size_t pos) noexcept {
+		const node& at = x._nodes[t.node];
+		if (c < '0' || c > '9')
+			return true;
+		uint64_t value = t.value;
+		std::ignore = lesh::accumulate_digit(value, c - '0', 10, kUnbounded);
+		if (value > at.high)
+			return true;  // and any longer number is
+		const uint32_t digits = value == 0 ? 0 : std::min(t.digits + 1, kDigits);
+		// Read on first: of two numbers the walk tries the longer before.
+		if (newly_reached(digits == 0 ? t.node : x._nodes.size() + at.at * kDigits + digits - 1))
+			next[count++] = {t.start, value, t.node, digits};
+		return value < at.low || enter(at.next, t.start, pos);
+	}
+
+	// `t` reads the character `c`, `pos` behind it. False as `take`.
+	bool read(const thread& t, char32_t c, size_t pos) noexcept {
+		const node& at = x._nodes[t.node];
+		switch (at.what) {
+			case node::kind::chr:
+				return !is_character(at, c) || enter(at.next, t.start, pos);
+			case node::kind::bracket:
+				return !in_bracket(x._pattern, at, c) || enter(at.next, t.start, pos);
+			case node::kind::star:
+				return enter(t.node, t.start, pos);
+			case node::kind::num:
+				return digit(t, c, pos);
+			default:
+				return enter(at.next, t.start, pos);  // `?`
+		}
+	}
+};
+
+extended_pattern::span extended_pattern::search(std::string_view text, size_t from, size_t last,
+                                                taking what) const noexcept {
+	sweep s{*this, text, what};
+	const size_t states = _nodes.size() + size_t{_numbers} * sweep::kDigits;
+	if (_reached.size() < states) {
+		_reached.resize(states);
+		_alive[0].resize(states);
+		_alive[1].resize(states);
+	}
+	const bool later_first = what == taking::to_end_last || what == taking::last_start;
+	// Whether a start is still to be tried behind a match.
+	const bool all_starts = later_first || what == taking::to_end;
+	unsigned now = 0;
+	size_t alive = 0;
+	++_step;
+	s.next = _alive[now].data();
+	std::ignore = s.enter(_start, from, from);
+	for (size_t pos = from;;) {
+		alive = std::exchange(s.count, 0);
+		if (pos == text.size() || (alive == 0 && (pos >= last || (!all_starts && s.best.begin != no_end))))
+			return s.best;
+		size_t length = 1;
+		char32_t c = static_cast<unsigned char>(text[pos]);
+		if (c >= 0x80)
+			c = pattern_detail::read_char(text, pos, length);
+		pos += length;
+		const thread* const threads = _alive[now].data();
+		now ^= 1;
+		s.next = _alive[now].data();
+		++_step;
+		bool open = !later_first || pos > last || s.enter(_start, pos, pos);
+		for (size_t t = 0; open && t < alive && !s.beaten(threads[t].start); ++t)
+			open = s.read(threads[t], c, pos);
+		if (open && !later_first && pos <= last && (all_starts || s.best.begin == no_end))
+			std::ignore = s.enter(_start, pos, pos);
+	}
 }
 
 size_t escape_disabled_patterns(std::string_view p, char* out) noexcept {

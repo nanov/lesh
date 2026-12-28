@@ -431,8 +431,15 @@ struct search_pattern;
 // `match`, `mbegin` and `mend`, the whole match into MATCH, MBEGIN and MEND -
 // positions in characters, counted from `base`, `mend` the last character's. A group that
 // took no part is empty, at -1. Nothing when the pattern recorded nothing.
+// `known`, for a caller with many matches in one text, is how many characters stand
+// before the last one: they are counted on from there.
+struct character_count {
+	size_t at = 0;
+	int64_t characters = 0;
+};
 void publish_captures(parameter_assigner& to, std::string_view text,
-                      const pattern_captures& caps, int64_t base = 1);
+                      const pattern_captures& caps, int64_t base = 1,
+                      character_count* known = nullptr);
 
 // What a caller wants expanded into a single VALUE rather than into a field list.
 //
@@ -1512,6 +1519,10 @@ private:
 	                                                       bool longest, uint8_t dialect) noexcept;
 	[[nodiscard]] bool span_match(std::string_view pattern, std::string_view text, size_t s,
 	                              size_t e, bool publish) noexcept;
+	// The engine for `pattern` when it can look for every start in one pass, or
+	// null; `long_end` is then what the longest match is with it.
+	[[nodiscard]] const extended_pattern* searching(std::string_view pattern,
+	                                                extended_pattern::taking& long_end) noexcept;
 	struct lazy_replacement {
 		std::string_view text;
 		expand_context ctx;

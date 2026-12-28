@@ -43,13 +43,22 @@ static std::string_view unset_words(const zsh_opt::option_flags& options, bool c
 }
 
 void publish_captures(parameter_assigner& to, std::string_view text,
-                      const pattern_captures& caps, int64_t base) {
+                      const pattern_captures& caps, int64_t base,
+                      character_count* known) {
 	// Characters before `at`, counting UTF-8 lead bytes.
+	const auto count_on = [&](character_count from, size_t at) {
+		for (; from.at < at && from.at < text.size(); ++from.at)
+			from.characters += (static_cast<unsigned char>(text[from.at]) & 0xC0) != 0x80;
+		return from;
+	};
+	character_count start;
+	if (known != nullptr && known->at <= caps.match_begin)
+		start = *known;
+	start = count_on(start, caps.match_begin);
+	if (known != nullptr)
+		*known = start;
 	const auto characters = [&](size_t at) {
-		int64_t n = 0;
-		for (size_t i = 0; i < at && i < text.size(); ++i)
-			n += (static_cast<unsigned char>(text[i]) & 0xC0) != 0x80;
-		return n;
+		return count_on(at < start.at ? character_count{} : start, at).characters;
 	};
 	const auto number = [](int64_t value, char* buffer) {
 		const auto r = std::to_chars(buffer, buffer + 24, value);
@@ -4163,6 +4172,7 @@ std::string_view expander::substitute_captured(std::string_view value,
                                                expand_context ctx, bool ampersand) noexcept {
 	tl::arena_array<char> built{_pool, 64};
 	const auto put = [&](std::string_view piece) { put_replaced(built, piece); };
+	character_count counted;
 	// One match, published, and the replacement it makes.
 	const auto replace = [&](size_t start, size_t end) {
 		if (ampersand) {
@@ -4173,7 +4183,8 @@ std::string_view expander::substitute_captured(std::string_view value,
 		if (_assign != nullptr && search_captures(pattern, value, start, end, caps)) {
 			caps.match_begin = start;
 			caps.match_end = end;
-			publish_captures(*_assign, value, caps, _options.on(zsh_opt::opt::ksharrays) ? 0 : 1);
+			publish_captures(*_assign, value, caps, _options.on(zsh_opt::opt::ksharrays) ? 0 : 1,
+			                 &counted);
 		}
 		const bool outer_empty_at = _saw_empty_at;
 		const uint8_t outer_other = _saw_other_content;
@@ -5284,6 +5295,22 @@ size_t expander::trim_match_dialect(std::string_view pattern, std::string_view t
 	return n;
 }
 
+const extended_pattern* expander::searching(std::string_view pattern,
+                                            extended_pattern::taking& long_end) noexcept {
+	uint8_t dialect = dialect_of(pattern);
+	if (!_options.on(zsh_opt::opt::shglob))
+		dialect |= pattern_groups;
+	else if (pattern.find('(') != std::string_view::npos)
+		return nullptr;  // the two matchers may read it differently
+	const extended_pattern* const x = extended_cached(pattern, dialect);
+	if (x == nullptr || !x->searches())
+		return nullptr;
+	long_end = may_end_early(pattern) && needs_extended(pattern, dialect)
+	               ? x->long_end()
+	               : extended_pattern::taking::longest;
+	return x;
+}
+
 bool expander::span_match(std::string_view pattern, std::string_view text, size_t s, size_t e,
                           bool publish) noexcept {
 	const uint8_t dialect = dialect_of(pattern);
@@ -5321,6 +5348,32 @@ std::string_view expander::match_operator(std::string_view word, std::string_vie
 			start = prefix ? 0 : word.size() - n;
 			stop = prefix ? n : word.size();
 		}
+	} else if (extended_pattern::taking end; const extended_pattern* const x = searching(pattern, end)) {
+		using taking = extended_pattern::taking;
+		if (!longest)
+			end = taking::shortest;
+		size_t from = 0;
+		size_t last = word.size();
+		for (int64_t wanted = f.nth < 1 ? 1 : f.nth;;) {
+			const auto found = prefix ? x->search(word, from, last, end)
+			                          : x->search(word, 0, last, taking::last_start);
+			start = found.begin;
+			stop = found.end;
+			if (start == no_match || --wanted == 0)
+				break;
+			if (start == (prefix ? word.size() : 0)) {
+				start = no_match;  // there are fewer
+				break;
+			}
+			if (prefix)
+				from = start + grapheme::character_length(word, start);
+			else
+				last = grapheme::character_before(word, start);
+		}
+		if (start != no_match && !prefix)
+			stop = x->search(word, start, start, end).end;
+		if (start != no_match)
+			std::ignore = span_match(pattern, word, start, stop, true);
 	} else {
 		// The character boundaries, then the starts in search order.
 		const size_t chars = grapheme::characters(word);
@@ -5416,8 +5469,19 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
 		_saw_empty_at = outer_empty_at;
 		_saw_other_content = outer_other;
 	};
+	using taking = extended_pattern::taking;
+	taking end = taking::shortest;
+	const auto prepare = [&] {
+		const extended_pattern* const found = searching(pattern, end);
+		if (f.substring)
+			end = taking::shortest;
+		return found;
+	};
+	const extended_pattern* x = kind == replace_kind::whole ? nullptr : prepare();
 	// The end of the match at `s` - shortest or longest - or no_match.
 	const auto match_at = [&](size_t s) {
+		if (x != nullptr)
+			return x->search(word, s, s, end).end;
 		size_t best = no_match;
 		for (size_t e = s;; e += grapheme::character_length(word, e)) {
 			if (span_match(pattern, word, s, e, false)) {
@@ -5453,7 +5517,9 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
 			// Ends at the end: the longest from the first start that matches,
 			// the shortest (S) from the last.
 			size_t s = no_match;
-			for (size_t at = 0;; at += grapheme::character_length(word, at)) {
+			if (x != nullptr)
+				s = x->search(word, 0, word.size(), f.substring ? taking::to_end_last : taking::to_end).begin;
+			for (size_t at = 0; x == nullptr; at += grapheme::character_length(word, at)) {
 				if (span_match(pattern, word, at, word.size(), false)) {
 					s = at;
 					if (!f.substring)
@@ -5476,7 +5542,15 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
 	size_t copied = 0;
 	bool replaced = false;
 	for (size_t at = 0; at <= word.size();) {
-		const size_t e = match_at(at);
+		size_t e = no_match;
+		if (x == nullptr) {
+			e = match_at(at);
+		} else if (const auto found = x->search(word, at, word.size(), end); found.begin != no_match) {
+			at = found.begin;
+			e = found.end;
+		} else {
+			break;
+		}
 		if (e == no_match || (at == word.size() && !word.empty())) {
 			if (at >= word.size())
 				break;
@@ -5490,6 +5564,8 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
 		}
 		put(word.substr(copied, at - copied));
 		put_with(at, e);
+		if (lazy != nullptr)
+			x = prepare();  // the replacement may have used other patterns
 		replaced = true;
 		copied = e;
 		if (kind == replace_kind::first)
