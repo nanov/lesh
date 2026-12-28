@@ -940,6 +940,55 @@ bool pattern_match_dialect(std::string_view pattern, std::string_view text, bool
 	return e != nullptr && e->match(text, 0, text.size(), period_is_special, caps);
 }
 
+namespace {
+
+// extendedglob's `x##` and `x#` as a whole pattern, x a bracket expression or one
+// character: `${s%%[[:space:]]##}`. The match is the run of x at that end, where
+// the engine tried every start (4 times the instructions on a short value).
+// False when the pattern is another one.
+bool trim_run(std::string_view pattern, std::string_view text, bool prefix, bool longest,
+              size_t& out) noexcept {
+	const bool some = pattern.size() > 1 && pattern[pattern.size() - 2] == '#';
+	const std::string_view one = pattern.substr(0, pattern.size() - (some ? 2 : 1));
+	if (one.empty())
+		return false;
+	const bool set = one[0] == '[';
+	char32_t literal = 0;
+	if (set) {
+		size_t past = 0;
+		bool well_formed = true;
+		std::ignore = match_char_bracket(one, past, 0, well_formed);
+		if (!well_formed || past != one.size())
+			return false;
+	} else {
+		const size_t escape = one[0] == '\\' ? 1 : 0;
+		if (one.size() != escape + 1 || static_cast<unsigned char>(one[escape]) >= 0x80 ||
+		    (escape == 0 && is_pattern_syntax(one[0])))
+			return false;
+		literal = static_cast<unsigned char>(one[escape]);
+	}
+	const bool ascii = is_ascii(text);
+	const size_t least = some ? 1 : 0;
+	size_t length = 0;
+	for (size_t count = 0; length < text.size() && (longest || count < least); ++count) {
+		size_t at = length;
+		if (!prefix) {
+			const size_t end = text.size() - length;
+			at = ascii ? end - 1 : grapheme::character_before(text, end);
+		}
+		const character c = read_character(text, at);
+		size_t past = 0;
+		bool well_formed = true;
+		if (set ? !match_char_bracket(one, past, c.value, well_formed) : c.value != literal)
+			break;
+		length = prefix ? at + c.length : text.size() - at;
+	}
+	out = some && length == 0 ? no_match : length;
+	return true;
+}
+
+} // namespace
+
 // The trims on the extended engine: a prefix is one pass from the start; a
 // suffix tries each start, from the end inwards for the shortest and from the
 // start for the longest.
@@ -947,6 +996,10 @@ size_t match_affix_dialect(std::string_view pattern, std::string_view text, bool
                            bool longest, uint8_t dialect, pattern_captures* caps) noexcept {
 	if (!needs_extended(pattern, dialect))
 		return prefix ? match_prefix(pattern, text, longest) : match_suffix(pattern, text, longest);
+	constexpr uint8_t kOther = pattern_ksh | pattern_nocase | pattern_bash | pattern_off;
+	if (size_t length = 0; (dialect & pattern_extended) != 0 && (dialect & kOther) == 0 &&
+	                       pattern.back() == '#' && trim_run(pattern, text, prefix, longest, length))
+		return length;
 	const extended_pattern* e = extended_cached(pattern, dialect);
 	if (e == nullptr)
 		return no_match;

@@ -355,6 +355,41 @@ TEST(Pattern, ATrimIsLinearInTheValue) {
 			}
 }
 
+// extendedglob's `x#` and `x##` as a whole trim are read without the engine; the
+// answer is what the engine gives at every split point.
+TEST(Pattern, ATrimOfARepeatIsWhatEverySplitPointGives) {
+	const char* const texts[] = {"", " ", "   ", "a", "  a b  ", "a  ", "00420", "\u00e9\u00e9a\u00e9", "\t a#", "##a##"};
+	const char* const elements[] = {"[[:space:]]", "[ ]", "[^ ]", "[!a]", " ", "0", "a", "\\#", "\\ ",
+	                                "[\u00e0-\u00ff]", "[]a]", "?", "(a)", "(#i)A", "^a", "ab", "[a", "\u00e9"};
+	for (const std::string element : elements)
+		for (const std::string repeat : {"#", "##"})
+			for (const std::string_view text : texts) {
+				const std::string pattern = element + repeat;
+				size_t prefix[2] = {no_match, no_match};
+				size_t suffix[2] = {no_match, no_match};
+				for (size_t at = 0;; at += lesh::grapheme::character_length(text, at)) {
+					if (pattern_match(pattern, text.substr(0, at), false, pattern_extended)) {
+						prefix[1] = at;
+						if (prefix[0] == no_match)
+							prefix[0] = at;
+					}
+					if (pattern_match(pattern, text.substr(at), false, pattern_extended)) {
+						suffix[0] = text.size() - at;
+						if (suffix[1] == no_match)
+							suffix[1] = text.size() - at;
+					}
+					if (at == text.size())
+						break;
+				}
+				for (const bool longest : {false, true}) {
+					EXPECT_EQ(match_prefix(pattern, text, longest, pattern_extended), prefix[longest])
+						<< text << " # " << pattern << ' ' << longest;
+					EXPECT_EQ(match_suffix(pattern, text, longest, pattern_extended), suffix[longest])
+						<< text << " % " << pattern << ' ' << longest;
+				}
+			}
+}
+
 TEST(Pattern, SuffixMatchShortestAndLongest) {
 	// ${x%.*} versus ${x%%.*} on "a.b.c"
 	EXPECT_EQ(match_suffix(".*", "a.b.c", /*longest=*/false), 2u);
