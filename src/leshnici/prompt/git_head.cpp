@@ -882,6 +882,7 @@ bool git_head_cache::watch(const git_watch_targets& targets) {
 			unwatch();
 			return false;
 		}
+		keep_from_children(fd);
 		_held.push_back(fd);
 		if (!_watch.add_file(fd, file.c_str())) {
 			unwatch();

@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // THE FILE WATCH (#217), asserted through the only things a consumer sees: a
@@ -247,3 +248,29 @@ TEST_F(FileWatch, ADrainThatCannotReadReportsEverything) {
 	::close(watch.fd());
 	EXPECT_EQ(watch.drain(), lesh::watch_everything);
 }
+
+#ifdef FD_CLOFORK
+// Each one that a spawn copies costs it 42,000 instructions (#518).
+TEST_F(FileWatch, AChildGetsNoneOfTheWatchedDirectories) {
+	ASSERT_TRUE(watch.open());
+	ASSERT_TRUE(watch.add_directory(scratch.file("").c_str())) << std::strerror(watch.error());
+	struct stat wanted{};
+	ASSERT_EQ(::stat(scratch.file("").c_str(), &wanted), 0);
+	const auto held = [&] {
+		int count = 0;
+		for (int fd = 3; fd < 1024; ++fd) {
+			struct stat one{};
+			count += ::fstat(fd, &one) == 0 && one.st_ino == wanted.st_ino && one.st_dev == wanted.st_dev;
+		}
+		return count;
+	};
+	EXPECT_EQ(held(), 1);
+	const pid_t child = ::fork();
+	if (child == 0)
+		::_exit(held());
+	ASSERT_GT(child, 0);
+	int status = -1;
+	ASSERT_EQ(::waitpid(child, &status, 0), child);
+	EXPECT_EQ(status, 0);
+}
+#endif

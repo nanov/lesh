@@ -25,4 +25,14 @@ namespace lesh {
 	return high;
 }
 
+// `fd` is this process's alone: a fork or a spawn does not copy it at all (#518). On
+// macOS each file or directory that is copied costs a start of a program about 42,000
+// instructions, though the program never sees it. For what no child can use, such as
+// a descriptor that is only watched: a kqueue is not inherited either.
+inline void keep_from_children([[maybe_unused]] int fd) noexcept {
+#ifdef FD_CLOFORK
+	(void)::fcntl(fd, F_SETFD, FD_CLOEXEC | FD_CLOFORK);
+#endif
+}
+
 } // namespace lesh

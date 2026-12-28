@@ -225,6 +225,7 @@ bool file_watch::add_directory(const char* path) noexcept {
 	const int held = move_high(::open(path, O_RDONLY | O_CLOEXEC | O_EVTONLY | O_DIRECTORY));
 	if (held < 0)
 		return refuse(errno);
+	keep_from_children(held);
 	if (remote(held)) {
 		::close(held);
 		return refuse(ENOTSUP);
