@@ -245,10 +245,12 @@ inline constexpr option_letter kLetters[] = {
 }
 
 // Whether an option word has one of them before an `o`, which takes the rest.
-[[nodiscard]] inline bool has_zsh_letter(const char* word) noexcept {
+[[nodiscard]] inline bool has_zsh_letter(
+	const char* word,
+	const char* letters = "o0123456789BDEFGHIJKLMNOPQRSTUVWXYZdfghklpwy") noexcept {
 	if (word == nullptr || (word[0] != '-' && word[0] != '+') || word[1] == '-')
 		return false;
-	const char* const at = std::strpbrk(word + 1, "o0123456789BDEFGHIJKLMNOPQRSTUVWXYZdfghklpwy");
+	const char* const at = std::strpbrk(word + 1, letters);
 	return at != nullptr && *at != 'o';
 }
 
