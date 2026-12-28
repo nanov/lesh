@@ -59,6 +59,7 @@ void write_all(const std::string& path, std::string_view text) {
 // and Lua over both.
 struct world {
 	std::filesystem::path started = std::filesystem::current_path();
+	mode_t mask = ::umask(022);
 	lesh::tl::buffer_pool pool{1024 * 64};
 	lesh::runtime::shell_state shell;
 	lesh::runtime::tree_walking_executor executor{pool, shell};
@@ -85,6 +86,7 @@ struct world {
 	~world() {
 		shell.set_binding_console(nullptr);
 		std::filesystem::current_path(started);
+		::umask(mask);
 	}
 
 	// Everything the owner's rule names, as text.
@@ -94,7 +96,7 @@ struct world {
 			"\\builtin \\typeset -p; \\builtin \\print -- ---; \\builtin \\typeset -xp; \\builtin \\print -- ---; \\builtin \\setopt; \\builtin \\print -- ---; \\builtin \\set -o\n"
 			"\\builtin \\print -- ---; for m in main emacs viins vicmd viopp visual isearch menuselect mine; do\n"
 			"\\builtin \\print -r -- \"[$m]\"; \\builtin \\bindkey -M $m -L 2>/dev/null; done; \\builtin \\zle -lL; \\builtin \\print -- ---\n"
-			"\\builtin \\functions; \\builtin \\print -- ---; \\builtin \\zstyle -L; \\builtin \\print -- ---\n"
+			"\\builtin \\umask; \\builtin \\hash -d; \\builtin \\functions; \\builtin \\print -- ---; \\builtin \\zstyle -L; \\builtin \\print -- ---\n"
 			"\\builtin \\print -rl -- \"$PATH\" \"$path[@]\" \"$fpath[@]\" \"$PROMPT\" \"$PS1\" \"$RPROMPT\"\n"
 			// Whose key it is after a plugin takes the widgets.
 			"for w in up-line-or-history history-search-backward beginning-of-line \\\n"
@@ -334,7 +336,7 @@ lesh.alias{
 }
 
 -- ~/.zshrc, lines 26-33
-if not lesh.source("~/.config/lesh/init.1.zsh") then return end
+if not lesh.source("~/.config/lesh/init.zsh") then return end
 
 lesh.opt.emacs = true
 lesh.keymap{
@@ -346,13 +348,9 @@ lesh.keymap{
     ["ctrl+k"] = false,
   },
 }
-
--- ~/.zshrc, line 40
-if not lesh.source("~/.config/lesh/init.2.zsh") then return end
-
+lesh.cmd [[zstyle ':completion:*' menu select]]
 lesh.var.PROMPT = "%F{cyan}%~%f %# "
 )lua");
-	EXPECT_EQ(file("init.2.zsh"), "zstyle ':completion:*' menu select\n");
 }
 
 TEST_F(UiConvert, TheReportSaysWhatBecameOfEveryLine) {
@@ -590,8 +588,8 @@ TEST_F(UiConvert, CarriageReturnsAndOddBytes) {
 TEST_F(UiConvert, RandomConfigs) {
 	constexpr std::string_view lines[] = {
 		"alias a=b", "alias a='c d'", "alias b='a x' c=d", "alias -g a=z", "alias -g G='| cat'",
-		"alias -s txt=cat", "unalias a", "unalias -m 'b*'", "alias f=g", "alias echo='print -r'",
-		"alias '=x'", "alias \"h=$A\"", "alias setopt=unsetopt", "alias do='x('",
+		"alias -s txt=cat", "unalias a", "setopt nointeractivecomments", "unalias nope # c", "unalias -m 'b*'", "alias f=g", "alias echo='print -r'",
+		"alias '=x'", "alias \"h=$A\"", "alias q='return 4'", "q", "alias q='$L; x'", "L=return", "alias setopt=unsetopt", "alias do='x('",
 		"A=1", "A=2 B=$A", "B=\"$A$B\"", "export A=3", "export A=4 B=$A", "export B", "A+=5", "C=$HOME/x",
 		"C=~/y:~/z", "unset A", "unset HOME", "A=$(print -r -- $B)", "A=${B:-q}", "typeset -i A", "typeset -u B",
 		"typeset -gx C=\"$B\"", "A=(x y)", "A=$?", "B=$_", "export -n A", "A=\"p q\"", "readonly D=1", "D=2",
@@ -615,8 +613,16 @@ TEST_F(UiConvert, RandomConfigs) {
 		"zle -N up-line-or-history f", "bindkey '^A' up-line-or-history", "bindkey -M viins '^A' vi-cmd-mode", "bindkey -A vicmd main",
 		"setopt vi", "unsetopt emacs", "setopt noemacs", "echo() { A=e; }", "echo x", "alias print=echo", "alias -g A=q",
 		"UID=7", "A=1 export B=2", "path[1]=/y", "alias -- -a=b", "export PATH", "A=$B\\\nx", "chpwd() { A=c; }", "cd /",
-		"typeset -r A", "unset path", "PATH=~/k:$PATH:$HOME", "alias n='n -v' o='n n'", "set -o noclobber", "KEYTIMEOUT=5",
+		"setopt globsubst", "unfunction f", "eval return",
+		"typeset -r A", "unset path", "export A", "export NEW", "path=(~/l $path)", "typeset -U path PATH", "plugins=(a b)",
+		"plugins+=(c)", "zmodload zsh/datetime", "autoload -Uz nosuch", "autoload -Uz compinit && compinit", "compdef a=b",
+		"zstyle ':q' r ']]' ']'", "bindkey -s '^X^X' 'x]'", "zstyle ':q' s 'p\nq' x*", "typeset -A M", "M=(a b)", "M=(a)",
+		"local LO=1", "hash -d w=~/w", "umask 027", "A=*", "zstyle ':a' z $A", "typeset -x K=\"$A\"", "$B", "builtin $L",
+		"export C=\"$(print hi)\"", "unset B C", "alias -g W='x y' V=z", "unset NEW", "NEW=1", "NEW=(1 2)", ": ${NOPE?x}",
+		"zle nosuch", "path=($A)", "export NEW=\"$A\"", "fpath=(~/fp $fpath)", "# note\n", "PATH=~/k:$PATH:$HOME", "alias n='n -v' o='n n'", "set -o noclobber", "KEYTIMEOUT=5",
 		"export Q='it is' R=\"a\\$b\""};
+	const auto short_ones = static_cast<std::size_t>(
+		std::find(std::begin(lines), std::end(lines), "typeset -r A") - std::begin(lines));
 	environ = inherited;
 	const char* const asked = std::getenv("LESH_CONVERT_CASES");
 	const char* const start = std::getenv("LESH_CONVERT_SEED");
@@ -626,18 +632,115 @@ TEST_F(UiConvert, RandomConfigs) {
 	write_all(home + "/plugin", "typeset -gU path\nA=pl\nalias a=plugin\nbindkey -e\nB=(m n)\n"
 	                            "setopt no_beep\nzle -N end-of-line f\nPROMPT='> '\n");
 	int lua = 0;
+	int inlined = 0;
 	for (int seed = first; seed < first + cases; ++seed) {
 		std::mt19937 random{static_cast<unsigned>(seed)};
 		std::string source;
 		const std::size_t length = 3 + random() % 14;
+		// Every other one of the lines that mostly stand in init.lua.
+		const std::size_t from = seed % 2 == 0 ? short_ones : 0;
 		for (std::size_t i = 0; i < length; ++i)
-			source += std::string{lines[random() % std::size(lines)]} + (random() % 9 == 0 ? " # c\n" : "\n");
+			source += std::string{lines[from + random() % (std::size(lines) - from)]} + (random() % 9 == 0 ? " # c\n" : "\n");
 		round_trip(source);
 		lua += count(" converted  ");
+		inlined += count("-> init.lua:");
 		if (HasFailure())
 			FAIL() << "seed " << seed;
 	}
+	RecordProperty("inlined", inlined);
+	EXPECT_GT(inlined, cases) << "too little stands in init.lua to prove anything";
 	EXPECT_GT(lua, cases) << "too little is converted to prove anything";
+}
+
+// --- shell text in init.lua -------------------------------------------------------------
+
+TEST_F(UiConvert, AFewLinesStandInPlace) {
+	const auto inlined = [&](std::string_view source, std::string_view lua) {
+		round_trip(source);
+		EXPECT_NE(file("init.lua").find(lua), std::string::npos) << lua << "\n" << files();
+		EXPECT_FALSE(std::filesystem::exists(config + "/init.zsh")) << files();
+	};
+	inlined("unalias l\nA=1\n", "\nlesh.cmd [[unalias l]]\nlesh.var.A");
+	inlined("# why\nunalias l # c\nA=1\n", "\n-- why\nlesh.cmd [[unalias l # c]]\n");
+	inlined("alias -g a=1\n# two\n\nalias -s b=2\nA=1\n",
+	        "\nlesh.cmd [[\nalias -g a=1\n# two\n\nalias -s b=2\n]]\n");
+	// Brackets of the text's own, and a bracket at its end.
+	inlined("bindkey -s '^X' ']]'\nA=1\n", "\nlesh.cmd [=[bindkey -s '^X' ']]']=]\n");
+	inlined("A=1\nbindkey -s '^X' ]\n", "\nlesh.cmd [=[bindkey -s '^X' ]]=]\n");
+	inlined("A=1\nzstyle a b ']]' ']=]'\nzstyle a c ]=\n", "\nlesh.cmd [==[\nzstyle a b");
+	inlined("zstyle a b '[[' x\\\ny 'p\nq' '\\n' \xc3\xa4\nA=1\n", "\nlesh.cmd [[\nzstyle a b");
+	inlined("export N\npath=(~/b $path \"$HOME/$X\")\ntypeset -U path\nplugins=(a b)\nA=1\n", "lesh.cmd [[");
+	inlined("export B=$(echo hi) C=\"${X} $(echo ${X?no})\"\nA=1\n", "lesh.cmd [[");
+	// The last lines may be anything: nothing comes after an error in them.
+	inlined("A=1\nsource ~/none\nB=*\n", "\nlesh.cmd [[\nsource ~/none\nB=*\n]]\n");
+	inlined("A=1\ncat >/dev/null <<E\n]]\nE\n", "\nlesh.cmd [=[\ncat >");
+	inlined("A=1\nX=${NOPE?gone}\nY=*", "\nlesh.cmd [[\nX=${NOPE?gone}\nY=*]]\n");
+	inlined("alias -g G='| cat'\nalias l='echo $HOME; ls'\nunalias l\nA=1\n", "\nlesh.cmd [[unalias l]]\nlesh.var.A");
+	round_trip("A=1\nX=*\n[[ $- != *i* ]] && return\nalias -g l=2\n");
+	// A keymap that stays the same is asked for once.
+	inlined("bindkey '^X' forward-char\nbindkey -s '^G' x\nbindkey '^Y' forward-char\n", "local main");
+	EXPECT_EQ(file("init.lua").find("main = "), file("init.lua").rfind("main = "));
+
+	for (const std::string_view source :
+	     {"f() { :; }\nA=1\n", "A=1\nf() { :; }\n", "source ~/none\nA=1\n", "zstyle a b '\r'\nA=1\n",
+	      "zstyle a b '\xff'\nA=1\n", "zstyle a b c\n\n\n\n\nzstyle d e f\nA=1\n", "A=1\neval return\n",
+	      "A=1\n[[ -n $A ]] || return\nemulate zsh\n", "zstyle() { :; }\nB=1\nzstyle a b\nA=1\n"}) {
+		round_trip(source);
+		EXPECT_EQ(file("init.lua").find("lesh.cmd"), std::string::npos) << files();
+	}
+}
+
+// Each of these with a line after it: the converted file ends where the original does.
+TEST_F(UiConvert, AnErrorEndsTheConvertedFileToo) {
+	constexpr std::string_view lines[] = {
+		R"x(unalias nope)x", R"x(bindkey -M nomap x y)x", R"x(bindkey '')x", R"x(bindkey -Z)x",
+		R"x(zstyle -Q a)x", R"x(zstyle : a b)x", R"x(autoload -Uz nosuch)x", R"x(autoload -Q x)x",
+		R"x(compdef a=b)x", R"x(export NOPE)x", R"x(A=(x y); export A)x", R"x(A=(x y); export A=3)x",
+		R"x(A=(x y); typeset -i A)x", R"x(typeset -i A; A=(x y))x", R"x(typeset -i A=3x)x",
+		R"x(typeset -U nosuch path PATH)x", R"x(typeset -Q x)x", R"x(typeset -T PATH foo)x",
+		R"x(typeset -U path; path=($HOME/bin $path))x", R"x(path=(/x*))x", R"x(echo /nope*)x",
+		R"x(path=(~nouser/x))x", R"x(unset -Q)x", R"x(unset path; path=(a b))x",
+		R"x(fpath=(~/x $fpath))x", R"x(path[0]=x)x", R"x(A=1; A[5]=x)x", R"x(unset PATH)x",
+		R"x(setopt nosuch)x", R"x(alias -Q)x", R"x(alias -g A='x y')x", R"x(alias =b)x",
+		R"x(alias -s a=b)x", R"x(export 1A=3)x", R"x(export A-B=3)x", R"x(unset 1A)x",
+		R"x(zmodload zsh/nosuch)x", R"x(zle -N a b)x", R"x(zle -Q)x", R"x(zle nosuch)x",
+		R"x(nosuchcommand)x", R"x(disable nosuch)x", R"x(umask 999)x", R"x(ulimit -Q)x",
+		R"x(trap foo NOSIG)x", R"x(unfunction nope)x", R"x([[ -n $X ]] && export B=2)x",
+		R"x([[ -o nosuch ]])x", R"x(A=${X:-q})x", R"x(A="$(false)")x", R"x(A="$(echo ${X?bad})")x",
+		R"x(A=$((1/0)))x", R"x(A=~nouser)x", R"x(A==nosuch)x", R"x(A=x*)x", R"x(echo ${X:?no})x",
+		R"x(integer n=5)x", R"x(float f=1.5)x", R"x(local z=3)x", R"x(typeset -A m; m=(a b c))x",
+		R"x(typeset -A m; m[a]=b)x", R"x(bindkey -N mine nomap)x", R"x(bindkey -A nomap main)x",
+		R"x(bindkey -R a self-insert)x", R"x(if true; then export X=1; fi)x", R"x(export A=$B)x",
+		R"x(shift 5)x", R"x(set -o nosuch)x", R"x(printf %Q x)x", R"x(cd /nosuch)x",
+		R"x(autoload -Uz compinit && compinit)x", R"x(autoload -Uz compinit; compinit -Q)x",
+		R"x(A=1; path=(a "$A" b))x", R"x(export TOKEN; export TOKEN)x",
+		R"x(typeset -r A=1; export A)x", R"x(typeset -r A=1; typeset -U A)x",
+		R"x(typeset -r A=1; unset A)x", R"x(setopt nounset; zstyle a b $NOPE)x",
+		R"x(set -u; export N=$NOPE)x", R"x(unsetopt unset; N="$NOPE")x", R"x(setopt err_return; unalias nope)x",
+		R"x(emulate ksh; N='/nope*'; zstyle a b $N)x", R"x(alias q='return 3'; q)x", R"x(eval 'return 3')x", R"x(N=return; $N)x",
+		R"x(builtin return 3)x", R"x(alias q=w w=return
+q)x", R"x(alias -g W=return
+W)x", R"x(N=return; alias q='builtin $N'
+q)x", R"x(N=return; alias q=": x; \$N"
+q)x", R"x(alias q="$HOME; ret""urn"
+q)x",
+		R"x(alias q='return 3'
+q)x", R"x(setopt nointeractivecomments
+unalias nope # c)x", R"x(alias zstyle='A=*; zstyle'
+zstyle a b c)x", R"x(HISTSIZE=(a))x", R"x(PS1=(a))x", R"x(HOME=(a))x",
+		R"x(export "A=*")x", R"x(export A==nosuch)x", R"x(A=1$[1/0])x", R"x(zstyle a b x*)x",
+		R"x(zstyle a b "${X?no}")x", R"x(zstyle a b $X[1/0])x", R"x(zstyle a b =nosuch)x",
+		R"x(zstyle a b "$X:h")x", R"x(setopt globsubst; X='/nope*'; zstyle a b $X)x",
+		R"x(unset "A[1")x", R"x(typeset -r Q=1; export Q=2)x", R"x(readonly Q; path=(a))x",
+		R"x(typeset -r path; path=(a))x", R"x(alias mk='A=(x y)'; mk)x", R"x(hash -d x=~nouser)x",
+		R"x(hash -d x=~/p)x", R"x(umask zz)x", R"x(umask 027)x", R"x(PATH=(a b))x", R"x(TERM=(a))x",
+		R"x(path=a)x", R"x(A=(x); A=y)x", R"x(typeset -i SECONDS; export SECONDS=q)x"};
+	for (const std::string_view line : lines)
+		for (const char* const after : {"\nB=1\n", "\nexport A=3\nB=1\n", "\nA=(p q)\nB=1\n", "\n"}) {
+			round_trip("alias z=1\n" + std::string{line} + after);
+			if (HasFailure())
+				FAIL() << line;
+		}
 }
 
 // --- files ------------------------------------------------------------------------------

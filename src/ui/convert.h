@@ -9,7 +9,10 @@
 //
 // THE ORDER IS THE FILE'S. Nothing moves: init.lua goes from top to bottom as the
 // file did, and each run of lines that stay shell code is a companion file of
-// its own, sourced where the run stood. So no question about which line depends
+// its own, sourced where the run stood. A run of up to five lines stands there
+// itself, as text for `lesh.cmd`, when it defines no function and either no error
+// in it can end the file or nothing comes after it: `lesh.cmd` does not tell an
+// error from a status. So no question about which line depends
 // on which has to be answered, and there is none to get wrong. Neighbouring
 // lines that set the same kind of thing share a table where their order cannot
 // matter.

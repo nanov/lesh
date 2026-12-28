@@ -1343,9 +1343,10 @@ elsewhere - one entry is kept per command line, with that run's cwd.
 
 **Config conversion** _[lesh]_:
 `leshper convert [file]` (#412, `src/ui/convert.{h,cpp}`) writes a zsh or sh
-config as an init.lua plus its **companions**, the shell files that hold the
-lines with no exact Lua. Nothing moves: each run of such lines is one companion,
-sourced where the run stood. From a line that can end the file or change how
+config as an init.lua plus its **companions**, the shell files that hold lines
+with no exact Lua. Nothing moves: each run of such lines is one companion,
+sourced where the run stood, or, when it is short and no error in it can end the
+file, text in `lesh.cmd` there. From a line that can end the file or change how
 later lines read, the rest is one companion. The report names, never quotes.
 _Avoid_: calling it a translator of scripts; reading a file it was not given.
 

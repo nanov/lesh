@@ -517,7 +517,23 @@ constexpr std::string_view kOwnWords =
 // a file with `typeset -U path` in it.
 constexpr std::string_view kTame =
 	" : [ alias autoload bindkey cat compdef echo export false print printf setopt test true "
-	"unalias unset unsetopt zle zstyle ";
+	"umask unalias unset unsetopt zle zmodload zstyle ";
+
+// Commands whose every failure is a status, and not an error that ends the file,
+// when their words expand to something (`calm_word`).
+constexpr std::string_view kCalm =
+	" : alias autoload bashcompinit bindkey compdef compinit declare echo export hash setopt "
+	"true typeset umask unalias unfunction unset unsetopt zle zmodload zstyle ";
+
+// The arrays every zsh has; a list for one is never of the wrong type.
+constexpr std::string_view kPathArrays = " cdpath fignore fpath mailpath manpath module_path path ";
+
+// Numbers and strings of the shell's own that take no list, or no word.
+constexpr std::string_view kNoList =
+	" CDPATH COLUMNS CORRECT_IGNORE DIRSTACKSIZE FCEDIT FPATH HISTFILE HISTSIZE HOME IFS "
+	"KEYBOARD_HACK KEYTIMEOUT LANG LINES LISTMAX LOGCHECK MAILCHECK MANPATH NULLCMD PATH POSTEDIT "
+	"READNULLCMD REPORTMEMORY REPORTTIME SAVEHIST SHELL SHLVL TERM TMOUT WORDCHARS ZLE_LINE_ABORTED "
+	"ZSH_EVAL_CONTEXT ";
 
 // Names a report may print: a word that is none of these could be anything, a
 // key pasted on a line of its own included.
@@ -590,6 +606,11 @@ struct unit {
 	text comment;            // at the end of its line
 	bool uses_main = false;
 	bool leaves_word = false;  // a command with words, for `$_`
+	bool calm = false;         // no error in it can end the file
+	bool plain = false;        // `lesh.cmd` runs it as a file would, but for such an error
+	tl::vector<text> touches;  // of a calm one, the variables it sets or declares
+	bool moves_main = true;    // zsh's `main` may be another keymap after it
+	std::size_t part = 0;      // the companion that holds it; 0 is init.lua
 };
 
 class converter {
@@ -599,6 +620,7 @@ public:
 		: _source(source), _shown(shown), _base(base), _directory(directory), _into(into) {}
 
 	[[nodiscard]] bool run(text& error) {
+		_globs_values = names_globsubst(_source);
 		if (!read(error))
 			return false;
 		write();
@@ -673,6 +695,21 @@ private:
 		return true;
 	}
 
+	// `globsubst` in any of an option's spellings.
+	[[nodiscard]] static bool names_globsubst(std::string_view source) noexcept {
+		constexpr std::string_view option = "globsubst";
+		std::size_t matched = 0;
+		for (const char c : source) {
+			const char lower = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+			if (c == '_' && matched != 0)
+				continue;
+			matched = lower == option[matched] ? matched + 1 : lower == option[0] ? 1 : 0;
+			if (matched == option.size())
+				return true;
+		}
+		return false;
+	}
+
 	// The first byte after `at` that is no blank, no newline and no comment.
 	[[nodiscard]] std::size_t first_command_byte(std::size_t at) const noexcept {
 		while (at < _source.size()) {
@@ -706,6 +743,7 @@ private:
 		const std::string_view written = _source.substr(one.begin, one.end - one.begin);
 		name_unit(t, program, one);
 		const node& last = t[t.child_of(program, program.children_count - 1)];
+		one.calm = !_rest && is_calm(t, t.root());
 		one.leaves_word = last.kind == node_kind::simple_command && last.children_count != 0 &&
 		                  t[t.child_of(last, last.children_count - 1)].kind != node_kind::assignment;
 		if (!_rest && is_guard(written) && !_prompt_seen) {
@@ -750,6 +788,7 @@ private:
 					before.why = "a later line reads what it leaves";
 					before.entries.clear();
 					before.comment.clear();
+					before.plain = true;
 				}
 				if (!word || before.leaves_word)
 					break;
@@ -758,25 +797,266 @@ private:
 			return true;
 		_unit_ran = _tame_broken;
 		walk(t, t.root(), false);
+		one.plain = !_rest && !has_function(t) && !has_word(written, "eval") &&
+		            !has_word(written, "trap") && !has_word(written, "funcstack") &&
+		            !has_word(written, "zsh_eval_context") && !has_word(written, "ZSH_EVAL_CONTEXT");
+		one.calm = one.calm && one.plain;
+		if (one.calm)
+			one.touches = std::move(_unit_names);
+		_unit_ran = _unit_ran && !one.calm;
+		_readonly_seen = _readonly_seen || makes_readonly(written);
 		_ran_code = _ran_code || _unit_ran;
 		// What a passed line may change is no longer known.
 		tl::vector<text> known;
 		for (text& name : _known)
-			if (!_unit_ran && !has_word(written, "unset") && !has_word(written, name))
+			if (!_unit_ran && !has_word(written, "unset") &&
+			    !(one.calm ? has(one.touches, name) : has_word(written, name)))
 				known.push_back(std::move(name));
 		_known = std::move(known);
-		for (const char* const word : {"bindkey", "set", "setopt", "unsetopt"})
-			if (_unit_ran || has_word(written, word))
-				_main.clear();
+		one.moves_main = _unit_ran || changes_main(written, one.calm);
+		if (one.moves_main)
+			_main.clear();
 		return true;
 	}
 
-	// Whether a line above that stays shell code has the name in it.
+	// Whether a line above that stays shell code may have to do with the name.
 	[[nodiscard]] bool mentioned(std::string_view name) const noexcept {
 		return std::any_of(_units.begin(), _units.end() - 1, [&](const unit& one) {
+			const std::string_view written = _source.substr(one.begin, one.end - one.begin);
+			// What an alias holds runs where it is used.
+			if (_alias_used && has_word(written, "alias"))
+				return has_word(written, name);
 			return one.what == fate::passed &&
-			       has_word(_source.substr(one.begin, one.end - one.begin), name);
+			       (one.calm ? has(one.touches, name) : has_word(written, name));
 		});
+	}
+
+	// --- what may stand in init.lua as shell text ------------------------------------------
+	//
+	// `lesh.cmd` tells no error from a status, and an error ends the file: a
+	// pattern without a match, a variable of the wrong type or readonly, a name
+	// that is none, arithmetic, `${x?}`. A line stands there only when it has none
+	// of these, or when nothing comes after it.
+
+	[[nodiscard]] static bool has_function(const syntax::tree& t) noexcept {
+		for (node_index i = 0; i < t.node_count(); ++i)
+			if (t[i].kind == node_kind::function_definition)
+				return true;
+		return false;
+	}
+
+	// `readonly x`, `typeset -r x`, `local -xr x`.
+	[[nodiscard]] static bool makes_readonly(std::string_view written) noexcept {
+		if (has_word(written, "readonly"))
+			return true;
+		bool types = false;
+		for (const char* const command : {"declare", "export", "float", "integer", "local", "typeset"})
+			types = types || has_word(written, command);
+		for (std::size_t at = written.find('-'); types && at != std::string_view::npos;
+		     at = written.find('-', at + 1))
+			for (std::size_t i = at + 1; i < written.size() && name_byte(written[i]); ++i)
+				if (written[i] == 'r')
+					return true;
+		return false;
+	}
+
+	[[nodiscard]] bool is_calm(const syntax::tree& t, node_index at) {
+		const node& n = t[at];
+		if (n.kind == node_kind::simple_command)
+			return is_calm_command(t, n);
+		if (n.kind != node_kind::program && n.kind != node_kind::and_or)
+			return false;
+		if (n.kind == node_kind::program)
+			_unit_names.clear();
+		for (uint32_t i = 0; i < n.children_count; ++i)
+			if (!is_calm(t, t.child_of(n, i)))
+				return false;
+		return true;
+	}
+
+	[[nodiscard]] bool is_calm_command(const syntax::tree& t, const node& n) {
+		std::string_view command;
+		bool assigns = false;
+		bool flags = true;
+		for (uint32_t i = 0; i < n.children_count; ++i) {
+			const node& c = t[t.child_of(n, i)];
+			const std::string_view word = t.text_of(c);
+			if (c.kind != node_kind::word && c.kind != node_kind::assignment &&
+			    c.kind != node_kind::extended_assignment)
+				return false;
+			if (command.empty() && c.kind != node_kind::word) {
+				assigns = true;
+				if (!is_calm_assignment(t, c))
+					return false;
+				continue;
+			}
+			if (command.empty()) {
+				command = word;
+				if (assigns || _calm_broken || !one_of(command, kCalm) || has(_aliases, command))
+					return false;
+				continue;
+			}
+			if (command == "export" || command == "typeset" || command == "declare") {
+				if (flags && word.starts_with('-')) {
+					if (word.substr(1).find_first_not_of("Ugx") != std::string_view::npos)
+						return false;
+				} else if (flags = false; word.find('=') != std::string_view::npos
+				                              ? !is_calm_assignment(t, c)
+				                              : !is_name(word) || _readonly_seen) {
+					return false;
+				} else if (is_name(word)) {
+					_unit_names.emplace_back(word);
+				}
+				continue;
+			}
+			if (command == "unset" && is_name(word))
+				_unit_names.emplace_back(word);
+			if (command == "unset" ? !is_name(word) || _readonly_seen || one_of(word, kFixed)
+			                       : c.kind != node_kind::word || word.starts_with('+') ||
+			                             !is_calm_word(word, false))
+				return false;
+		}
+		return true;
+	}
+
+	[[nodiscard]] bool is_calm_assignment(const syntax::tree& t, const node& n) {
+		const std::string_view word = t.text_of(n);
+		const std::size_t eq = word.find('=');
+		if (_readonly_seen || eq == std::string_view::npos)
+			return false;
+		std::string_view name = word.substr(0, eq);
+		if (name.ends_with('+'))
+			name.remove_suffix(1);
+		const bool extended = n.kind == node_kind::extended_assignment;
+		const bool list = extended && (n.aux & syntax::extended_list) != 0;
+		if (!is_name(name) || one_of(name, kFixed) ||
+		    (extended && (n.aux & syntax::extended_subscript) != 0))
+			return false;
+		// Of the type it has, or of none so far; code from elsewhere may have made
+		// it an array.
+		if (one_of(name, kPathArrays)) {
+			if (!list)
+				return false;
+		} else if (one_of(name, kNotRead) ||
+		           ((list || name == "HISTSIZE" || name == "SAVEHIST") &&
+		            (one_of(name, kNoList) || one_of(name, kPrompts))) ||
+		           (name != "PATH" && (_ran_code || mentioned(name))) || has(_unit_names, name)) {
+			return false;
+		}
+		_unit_names.emplace_back(name);
+		if (!list)
+			return is_calm_word(word.substr(eq + 1), true);
+		for (uint32_t i = 0; i < n.children_count; ++i) {
+			const node& element = t[t.child_of(n, i)];
+			if (element.kind != node_kind::word || !is_calm_word(t.text_of(element), false))
+				return false;
+		}
+		return true;
+	}
+
+	// Whether a word expands without an error: text that is no pattern, quotes,
+	// `$name`, `$(...)` whose errors are its own, and `~/`.
+	[[nodiscard]] bool is_calm_word(std::string_view word, bool assignment) const {
+		syntax::lexer scan(word);
+		scan.allow_process_subs(true, true);
+		for (;;) {
+			const syntax::token seg =
+				scan.next(assignment ? lex_mode::assignment_interior : lex_mode::word_interior);
+			if (seg.kind == token_kind::end)
+				return true;
+			if (seg.length == 0 || seg.is_error())
+				return false;
+			const std::string_view raw = word.substr(seg.offset, seg.length);
+			const std::string_view rest = word.substr(seg.end_offset());
+			switch (seg.kind) {
+			case token_kind::seg_single_quoted:
+			case token_kind::seg_dollar_single_quoted: break;
+			case token_kind::seg_literal:
+				if (!is_calm_text(raw, word, seg.offset))
+					return false;
+				break;
+			case token_kind::seg_double_quoted:
+				if (!is_calm_quoted(raw.substr(1, raw.size() - 2)))
+					return false;
+				break;
+			case token_kind::seg_parameter:
+				if (!is_calm_parameter(raw, rest) || (!assignment && _globs_values))
+					return false;
+				break;
+			case token_kind::seg_command_sub:
+				if (!assignment && _globs_values)
+					return false;
+				break;
+			case token_kind::seg_tilde:
+				if (raw != "~" || !(rest.empty() || rest[0] == '/' || rest[0] == ':'))
+					return false;
+				break;
+			default: return false;
+			}
+		}
+	}
+
+	[[nodiscard]] static bool is_calm_text(std::string_view raw, std::string_view word,
+	                                       std::size_t offset) noexcept {
+		for (std::size_t i = 0; i < raw.size(); ++i) {
+			const char c = raw[i];
+			const std::size_t at = offset + i;
+			if (c == '\\') {
+				++i;
+			} else if (c == '=') {
+				// `=ls` is a path or an error.
+				if (at == 0 || word[at - 1] == '=')
+					return false;
+			} else if (c == '~') {
+				if (at + 1 != word.size() && word[at + 1] != '/')
+					return false;
+			} else if (!name_byte(c) && static_cast<unsigned char>(c) < 0x80 &&
+			           std::string_view{"./,:@%+-"}.find(c) == std::string_view::npos) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	[[nodiscard]] static bool is_calm_quoted(std::string_view inside) {
+		syntax::lexer scan(inside);
+		for (;;) {
+			const syntax::token seg = scan.next(lex_mode::double_quote_interior);
+			if (seg.kind == token_kind::end)
+				return true;
+			if (seg.length == 0 || seg.is_error())
+				return false;
+			if (seg.kind == token_kind::seg_literal || seg.kind == token_kind::seg_command_sub)
+				continue;
+			if (seg.kind != token_kind::seg_parameter ||
+			    !is_calm_parameter(inside.substr(seg.offset, seg.length),
+			                       inside.substr(seg.end_offset())))
+				return false;
+		}
+	}
+
+	[[nodiscard]] static bool is_calm_parameter(std::string_view raw, std::string_view rest) noexcept {
+		std::string_view name = raw.substr(1);
+		if (name.starts_with('{') && name.ends_with('}'))
+			name = name.substr(1, name.size() - 2);
+		else if (rest.starts_with('[') || (rest.size() > 1 && rest[0] == ':' && rest[1] != '/' &&
+		                                   rest[1] != '$' && rest[1] != '~'))
+			return false;
+		return is_name(name);
+	}
+
+	// Whether the line may make another keymap `main`.
+	[[nodiscard]] static bool changes_main(std::string_view written, bool calm) noexcept {
+		for (const char* const word : {"set", "setopt", "unsetopt"})
+			if (has_word(written, word))
+				return true;
+		if (!has_word(written, "bindkey") || !calm)
+			return has_word(written, "bindkey");
+		for (std::size_t at = written.find('-'); at != std::string_view::npos;
+		     at = written.find('-', at + 1))
+			if (written.substr(at + 1).find_first_of("AdeNv") == 0)
+				return true;
+		return false;
 	}
 
 	void keep_rest(const char* why, bool reads_differently) noexcept {
@@ -977,6 +1257,9 @@ private:
 			for_words(kTame, [&](std::string_view word) {
 				_tame_broken = _tame_broken || has_word(head, word);
 			});
+			for_words(kCalm, [&](std::string_view word) {
+				_calm_broken = _calm_broken || has_word(head, word);
+			});
 			for (const std::string_view hook : {"TRAPDEBUG", "TRAPERR", "TRAPZERR"})
 				if (has_word(head, hook))
 					keep_rest("a trap above runs after every command", false);
@@ -1022,6 +1305,9 @@ private:
 		for (const std::string_view end : {"return", "exit", "logout", "bye"})
 			if (runs(end))
 				keep_rest("the file may end before it", false);
+		if (is_unknown(command) ||
+		    (wraps && command != "eval" && words.size() > 1 && is_unknown(words[1])))
+			keep_rest("the file may end before it", false);
 		if (runs("disable") || runs("enable") || runs("unfunction"))
 			keep_rest("a line above may turn a builtin off", true);
 		if (runs("emulate"))
@@ -1049,6 +1335,32 @@ private:
 		return one_of(runtime::zsh_opt::at(static_cast<std::size_t>(row)).name, kSettled);
 	}
 
+	// `$x` as a command may be `return`; with a path in it, it is not.
+	[[nodiscard]] static bool is_unknown(std::string_view command) noexcept {
+		return command.find_first_of("$`") != std::string_view::npos &&
+		       command.find('/') == std::string_view::npos;
+	}
+
+	// Whether a command in it, or the operand of one like `builtin`, is a `$x`.
+	[[nodiscard]] static bool runs_unknown(const syntax::tree& t) {
+		for (node_index i = 0; i < t.node_count(); ++i) {
+			const node& n = t[i];
+			if (n.kind != node_kind::simple_command)
+				continue;
+			for (uint32_t k = 0; k < n.children_count; ++k) {
+				const node& c = t[t.child_of(n, k)];
+				if (c.kind != node_kind::word)
+					continue;
+				const std::string_view word = t.text_of(c);
+				if (is_unknown(word))
+					return true;
+				if (!one_of(word, " - builtin command exec noglob "))
+					break;
+			}
+		}
+		return false;
+	}
+
 	// `name=value` after `alias`, as written. A name a later line uses changes
 	// that line, so a line with it is not converted; one whose text ends inside a
 	// quote or a compound command changes where later lines end.
@@ -1061,6 +1373,8 @@ private:
 			name.remove_prefix(1);
 		_aliases.emplace_back(name);
 		_tame_broken = _tame_broken || one_of(name, kTame);
+		for (const char* const end : {"return", "exit", "logout", "bye"})
+			_alias_ends = _alias_ends || has_word(word, end);
 		value is;
 		const bool readable = word_reader{is, false}.read(word) == nullptr && is.plain();
 		bool whole = false;
@@ -1070,7 +1384,9 @@ private:
 			tl::buffer_pool pool{1024 * 16};
 			const syntax::tree t = syntax::parse(pool, body, &_grammar);
 			whole = !t.has_errors() && !t.incomplete() && body.find('\n') == std::string_view::npos;
+			_alias_ends = _alias_ends || runs_unknown(t);
 		}
+		_alias_ends = _alias_ends || (!whole && word.find_first_of("$`") != std::string_view::npos);
 		if (one_of(name, kOwnWords) || syntax::is_reserved_word(name) ||
 		    (!whole && has_word(_source.substr(_units.back().end), name)))
 			keep_rest("an alias above changes how it is read", true);
@@ -1082,8 +1398,12 @@ private:
 	[[nodiscard]] const char* convert(const syntax::tree& t, const node& program, unit& one) {
 		// An alias from above may stand for any of its words.
 		for (uint32_t i = 0; i < t.token_count(); ++i)
-			if (has(_aliases, t.text_of_token(t.token_at(i))))
+			if (has(_aliases, t.text_of_token(t.token_at(i)))) {
+				_alias_used = true;
+				if (_alias_ends)
+					keep_rest("the file may end before it", false);
 				return "uses an alias from above";
+			}
 		tl::vector<text> known{_known};
 		text main{_main};
 		const std::size_t aliases = _aliases.size();
@@ -1176,7 +1496,7 @@ private:
 		if (!is_name(name) || one_of(name, kNotRead) || one_of(name, kFixed))
 			return "a variable the shell keeps itself";
 		const bool seen = mentioned(name);
-		if (seen && kind == setter::env)
+		if (seen && kind == setter::env && name != "PATH")
 			return "a line above may have made it an array";
 		if (append && name != "PATH" && (!has(_known, name) || seen || _ran_code))
 			return "adds to a variable that may be a number or an array";
@@ -1772,54 +2092,103 @@ private:
 		_rows = std::move(next);
 	}
 
+	// Past the run of passed lines at `first`.
+	[[nodiscard]] std::size_t run_end(std::size_t first) const noexcept {
+		while (first < _units.size() && _units[first].what == fate::passed)
+			++first;
+		return first;
+	}
+
+	// A few lines without a function read better in place than in a file. Lua
+	// reads a CR in a long string as a newline, and editors no invalid UTF-8.
+	[[nodiscard]] bool stands_inline(std::size_t first, std::size_t end) const noexcept {
+		constexpr uint32_t most = 5;
+		if (_units[end - 1].last_line - _units[first].first_line >= most)
+			return false;
+		const bool last = std::all_of(_units.begin() + end, _units.end(), [](const unit& one) {
+			return one.what == fate::dropped;
+		});
+		for (std::size_t i = first; i < end; ++i)
+			if (last ? !_units[i].plain : !_units[i].calm)
+				return false;
+		const std::string_view written =
+			_source.substr(_units[first].begin, _units[end - 1].end - _units[first].begin);
+		for (std::size_t i = 0; i < written.size(); ++i) {
+			const auto b = static_cast<unsigned char>(written[i]);
+			if (b == '\r' || b == '\0')
+				return false;
+			if (b >= 0x80) {
+				const std::size_t n = utf8_length(written, i);
+				if (n == 0)
+					return false;
+				i += n - 1;
+			}
+		}
+		return true;
+	}
+
+	// `lesh.cmd [[unalias l]]`, or the lines between the brackets.
+	void write_inline(std::size_t first, std::size_t end) {
+		std::string_view written =
+			_source.substr(_units[first].begin, _units[end - 1].end - _units[first].begin);
+		while (written.ends_with("\n\n"))
+			written.remove_suffix(1);
+		const bool one_line = written.find('\n') >= written.size() - 1;
+		if (one_line && written.ends_with('\n'))
+			written.remove_suffix(1);
+		// Brackets the text cannot close, its last byte and theirs together either.
+		text close{"]]"};
+		while ((text{written} + close).find(close) != written.size())
+			close.insert(1, "=");
+		text open{close};
+		open[0] = open[open.size() - 1] = '[';
+		text& out = lua();
+		out.append("lesh.cmd ").append(open).append(one_line ? "" : "\n");
+		out.append(written).append(close).append("\n");
+		for (std::size_t i = first; i < end; ++i)
+			_main_written = _main_written && !_units[i].moves_main;
+	}
+
 	void write() {
 		tl::vector<text> parts;
-		tl::vector<text> held;  // what each part is, for its comment
-		bool in_part = false;
-		for (std::size_t i = 0; i < _units.size(); ++i) {
+		for (std::size_t i = 0; i < _units.size();) {
 			const unit& one = _units[i];
 			const std::string_view trivia = _source.substr(one.trivia, one.begin - one.trivia);
 			if (one.what != fate::passed) {
-				in_part = false;
 				write_trivia(trivia, i == 0);
 				if (one.what == fate::converted)
 					write_converted(one);
+				++i;
 				continue;
 			}
-			if (!in_part) {
+			const std::size_t end = run_end(i);
+			if (stands_inline(i, end)) {
+				write_trivia(trivia, i == 0);
 				flush();
-				blank_line();
-				parts.emplace_back();
-				chunk& place = _chunks.emplace_back();
-				place.part = parts.size();
-				place.lua = "-- ";
-				place.lua.append(_shown).append(one.first_line == one.last_line && !next_passed(i)
-				                                    ? ", line "
-				                                    : ", lines ");
-				place.lua += tl::decimal{one.first_line};
-				_main_written = false;
+				write_inline(i, end);
+				i = end;
+				continue;
 			}
-			in_part = true;
-			parts.back() += trivia;
-			parts.back() += _source.substr(one.begin, one.end - one.begin);
-			if (!next_passed(i)) {
-				text& comment = _chunks.back().lua;
-				if (!comment.ends_with(tl::decimal{one.last_line}) || comment.find(", lines ") !=
-				                                                          std::string_view::npos)
-					comment.append("-").append(tl::decimal{one.last_line});
-			}
+			flush();
+			blank_line();
+			_main_written = false;
+			const unit& last = _units[end - 1];
+			const std::size_t to = end == _units.size() ? _source.size() : last.end;
+			parts.emplace_back(_source.substr(one.trivia, to - one.trivia));
+			chunk& place = _chunks.emplace_back();
+			place.part = parts.size();
+			place.lua.append("-- ").append(_shown);
+			place.lua.append(one.first_line == last.last_line ? ", line " : ", lines ");
+			place.lua += tl::decimal{one.first_line};
+			if (one.first_line != last.last_line)
+				place.lua.append("-").append(tl::decimal{last.last_line});
+			for (; i < end; ++i)
+				_units[i].part = parts.size();
 		}
-		const std::string_view rest = _source.substr(_tail);
-		if (in_part)
-			parts.back() += rest;
-		else
-			write_trivia(rest, _units.empty());
+		if (_units.empty() || _units.back().part == 0)
+			write_trivia(_source.substr(_tail), _units.empty());
 		flush();
 		assemble(parts);
-	}
-
-	[[nodiscard]] bool next_passed(std::size_t i) const noexcept {
-		return i + 1 < _units.size() && _units[i + 1].what == fate::passed;
 	}
 
 	[[nodiscard]] text part_name(std::size_t part, std::size_t count) const {
@@ -1868,21 +2237,19 @@ private:
 
 	void write_report() {
 		text& out = _into.report;
-		std::size_t part = 0;
-		std::size_t parts = _into.files.size() - 1;
+		const std::size_t parts = _into.files.size() - 1;
 		for (std::size_t i = 0; i < _units.size(); ++i) {
 			const unit& one = _units[i];
 			report_comments(one.trivia, one.begin);
 			const bool passed = one.what == fate::passed;
-			if (passed && (i == 0 || _units[i - 1].what != fate::passed))
-				++part;
 			report_lines(one.first_line, one.last_line,
 			             passed                       ? "passed through"
 			             : one.what == fate::dropped ? "dropped"
 			                                         : "converted");
 			out += one.name;
 			if (passed)
-				out.append(" -> ").append(part_name(part, parts));
+				out.append(" -> ")
+					.append(one.part == 0 ? text{_base} + ".lua" : part_name(one.part, parts));
 			if (one.why != nullptr)
 				out.append(": ").append(one.why);
 			else if (std::any_of(one.entries.begin(), one.entries.end(), [](const entry& e) {
@@ -1950,6 +2317,12 @@ private:
 	text _main;                 // zsh's `main` keymap; empty is not known
 	bool _unset_seen = false;
 	bool _ifs_seen = false;
+	bool _alias_used = false;
+	bool _alias_ends = false;    // the text of one may hold `return`
+	bool _readonly_seen = false;
+	bool _globs_values = false;  // globsubst is somewhere: `$x` may be a pattern
+	bool _calm_broken = false;   // a word of `kCalm` is a function of the file's
+	tl::vector<text> _unit_names;
 	bool _unit_ran = false;     // the line judged did
 	bool _tame_broken = false;  // a word of `kTame` is something else now
 	bool _ran_code = false;  // a command that could do anything to a variable
