@@ -923,6 +923,10 @@ struct state {
 	bool on_blank = false;
 	generation on_blank_line{};
 	position on_blank_at;
+	// Text that goes in at `at` wants that blank of its own behind it.
+	[[nodiscard]] bool wants_blank_behind(position at) const noexcept {
+		return on_blank && on_blank_line == gen && on_blank_at == at;
+	}
 
 	// Ctrl-R's picker (#251). Its input half is in `operator==`; see the type.
 	picker_state picker;

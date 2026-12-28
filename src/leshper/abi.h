@@ -1705,9 +1705,10 @@ int32_t lesh_pager_cancel(lesh_editor* editor);
 int32_t lesh_pager_slash(lesh_editor* editor);
 
 /* A name completed in front of a blank gets no space of its own, and the cursor
- * goes behind that blank. A key that writes right there calls this first: it puts
- * a blank behind the cursor, so that what is typed is a word of its own, and
- * Backspace leaves the next word where it is. LESH_ERR_NOTFOUND anywhere else. */
+ * goes behind that blank. This puts a blank behind the cursor there, so that what
+ * comes next is a word of its own, and LESH_ERR_NOTFOUND anywhere else.
+ * `lesh_buffer_replace` does it for text put in at the cursor; an action that
+ * writes nothing there calls it first, as Backspace does. */
 int32_t lesh_name_blank(lesh_editor* editor);
 int32_t lesh_pager_preselect(lesh_editor* editor, int32_t on);
 

@@ -1725,6 +1725,9 @@ int32_t lesh_buffer_replace(lesh_editor* editor, size_t from, size_t to,
 	begin = snap_back(text, begin);
 	end = snap_forward(text, end);
 
+	// Text put in at the cursor, whichever action does it (#507).
+	if (begin == end && length != 0 && begin == editor->staged_cursor)
+		(void)lesh_name_blank(editor);
 	editor->staged.replace(begin, end - begin, bytes == nullptr ? "" : bytes, length);
 	editor->buffer_written = true;
 	// The cursor follows the edit to where the replacement ends, which is what
@@ -3243,10 +3246,9 @@ int32_t lesh_pager_cancel(lesh_editor* editor) {
 
 int32_t lesh_name_blank(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
-	const lesh::leshper::state& target = *editor->target;
 	const std::size_t at = editor->staged_cursor;
-	if (!target.on_blank || editor->buffer_written || !(target.on_blank_line == target.gen)
-	    || target.on_blank_at.byte_offset() != at) [[likely]]
+	if (editor->buffer_written
+	    || !editor->target->wants_blank_behind(position::from_byte_offset(at))) [[likely]]
 		return LESH_ERR_NOTFOUND;
 	editor->staged.insert(at, " ", 1);
 	editor->buffer_written = true;

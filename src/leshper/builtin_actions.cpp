@@ -110,7 +110,7 @@ int32_t self_insert(lesh_editor* editor, const lesh_invocation* invocation, void
 		return LESH_ERR_INVAL;
 	if (invocation->keys == nullptr || invocation->keys_length == 0)
 		return LESH_OK;  // invoked without a key: there is nothing to insert
-	if (lesh_name_blank(editor) == LESH_OK && invocation->keys_length == 1 && invocation->keys[0] == ' ')
+	if (invocation->keys_length == 1 && invocation->keys[0] == ' ' && lesh_name_blank(editor) == LESH_OK)
 		return LESH_OK;  // a space parts the two words, and there it is
 	int32_t status = LESH_OK;
 	for (int64_t count = count_of(invocation); count > 0 && status == LESH_OK; --count) {
