@@ -146,6 +146,7 @@ constexpr const char* kScalarRefusal = "subscript assignment to a scalar is not 
 constexpr const char* kDeriveFirst = "attributes";
 // An odd list for a hash, which zsh words without the name.
 constexpr const char* kOddPairs = "bad set of key/value pairs for associative array";
+constexpr const char* kNotAName = "not an identifier";
 // A refusal that names the value (#262), worded into storage that outlives the
 // call so `report_readonly` can print it.
 thread_local tl::string t_refusal_text;
@@ -2864,6 +2865,8 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	}
 	if (kReadonlyShown.may_have(name) && refuses_write(name)) [[unlikely]]
 		return false;
+	if (_options.on(zsh_opt::opt::posixidentifiers) && refuses_name(name)) [[unlikely]]
+		return false;
 	// Key and value built in the node, each copied once from the caller's bytes.
 	if (value.size() >= tl::memory_limit::kCounted && !takes_large(nullptr, value.size()))
 		[[unlikely]]
@@ -2986,6 +2989,8 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 		if (t_readonly_reported)
 			report_zsh({}, "read-only variable: %.*s", static_cast<int>(name.size()),
 			           name.data());
+		else if (why == kNotAName)
+			report_zsh({}, "%s: %.*s", why, static_cast<int>(name.size()), name.data());
 		else if (why == kOddPairs)
 			report_zsh(who, "%s", why);
 		else
@@ -3004,6 +3009,16 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	report("%.*s: %.*s: %s",
 	       static_cast<int>(who.size()), who.data(),
 	       static_cast<int>(name.size()), name.data(), why);
+}
+
+// The parser read the name before posixidentifiers was on.
+bool shell_state::refuses_name(std::string_view name) noexcept {
+	for (const char c : name)
+		if (static_cast<unsigned char>(c) >= 0x80) {
+			t_refusal = kNotAName;
+			return true;
+		}
+	return false;
 }
 
 bool shell_state::take_integer_report() noexcept {
@@ -3654,6 +3669,8 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 		return it;
 	}
 	if (kReadonlyShown.may_have(name) && refuses_write(name)) [[unlikely]]
+		return nullptr;
+	if (_options.on(zsh_opt::opt::posixidentifiers) && refuses_name(name)) [[unlikely]]
 		return nullptr;
 	note_write(false);
 	variable* const placed = _vars.try_emplace(name, std::string_view{}, _options.all_export).first;

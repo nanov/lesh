@@ -118,3 +118,6 @@ setopt posixidentifiers
 
 --- emulate sh in a function, and back
 f() { emulate -L sh; eval 'print "$ä"' }; ä=1; f; print $ä
+
+--- posixidentifiers refuses a name read before it was on (#347)
+( setopt posixidentifiers; größe=3; echo in ); echo $?; ( setopt posixidentifiers; größe=(1 2); echo in ); echo $?; ( setopt posixidentifiers; for größe in 1 2; do :; done; echo in ); echo $?; f() { setopt localoptions posixidentifiers; größe=3 }; ( f; echo in ); echo $?; größe=4; echo $größe

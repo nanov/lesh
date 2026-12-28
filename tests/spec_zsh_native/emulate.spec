@@ -145,3 +145,6 @@ ab a
 1
 1
 ab a
+
+--- a lone - ends emulate's options in every emulation (#347)
+emulate sh; emulate - zsh; emulate; emulate ksh; emulate -L - zsh; emulate; emulate sh; emulate -; emulate zsh -; echo $?; emulate; emulate sh -o extendedglob -; echo $?; emulate

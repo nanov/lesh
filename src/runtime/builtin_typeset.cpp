@@ -2513,8 +2513,10 @@ int run_emulate(shell_state& state, char** argv, source_runner run, void* self) 
 	constexpr std::string_view who = "emulate";
 	bool list = false, local = false, fully = false;
 	char** word = argv + 1;
-	for (; is_option_word(state, *word); ++word) {
-		if (ends_options(state, *word)) {
+	// A lone `-` ends the options whichever shell is emulated: only zsh has this.
+	const auto lone_dash = [](const char* w) { return w != nullptr && w[0] == '-' && w[1] == '\0'; };
+	for (; is_option_word(state, *word) || lone_dash(*word); ++word) {
+		if (lone_dash(*word) || ends_options(state, *word)) {
 			++word;
 			break;
 		}
@@ -2563,12 +2565,12 @@ int run_emulate(shell_state& state, char** argv, source_runner run, void* self) 
 	const char* command = nullptr;
 	for (; *word != nullptr; ++word) {
 		const std::string_view w{*word};
-		if (w.size() < 2 || (w[0] != '-' && w[0] != '+'))
-			break;
-		if (w == "--") {
+		if (w == "--" || w == "-") {
 			++word;
 			break;
 		}
+		if (w.size() < 2 || (w[0] != '-' && w[0] != '+'))
+			break;
 		const bool minus = w[0] == '-';
 		for (size_t i = 1; i < w.size(); ++i) {
 			const char letter = w[i];
