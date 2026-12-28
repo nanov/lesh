@@ -2135,10 +2135,10 @@ range raises where it is passed.
 | `set` | `lesh.prompt.set(main[, continuation]) -> true` or `nil, err`; each a template string or a prompt value | config, one crossing | raises for a bad segment (unknown module, refused type) or template, and nothing applies; raises inside a prompt module, which runs within the render the set would replace; `nil, err` with no line editor | available |
 | `preset` | `lesh.prompt.preset(name) -> true` or `nil, err` | config; reads a file only for a theme of yours | raises for a name that is no string or not a plain file name, for an unknown theme (the message lists those there are), for a mistake in the theme's file (the message names the file), and inside a prompt module. The prompt then stays as it was. `nil, err` with no line editor | available |
 | `module` | `lesh.prompt.module(name, fn(ctx) -> string) -> constructor` | config to register; `fn` is prompt | raises for a bad name or a non-function. An error inside `fn` is reported once and the module renders empty. | available |
-| `path`, `git`, `status`, `duration`, `jobs`, `time`, `mode` | `P.path([style][, opts]) -> segment` | config | a name that is not snake_case raises at once; one that no module has raises at `set`, with did-you-mean | available |
+| `path`, `git`, `git_dirty`, `git_changed`, `git_clean`, `git_ahead`, `git_behind`, `user`, `host`, `status`, `duration`, `jobs`, `time`, `mode` | `P.path([style][, opts]) -> segment` | config | a name that is not snake_case raises at once; one that no module has raises at `set`, with did-you-mean | available |
 | `env` | `P.env(name[, style][, opts])` | config | raises for a bad name | available |
-| `char` | `P.char([normal][, root][, style])`; `»` and `#` by default | config | raises for a text with a blank | available |
-| `literal` | `P.literal(text[, style])` | config | raises for empty text | available |
+| `char` | `P.char([normal][, root][, style][, { failed = style }])`; `»` and `#` by default | config | raises for a text with a blank | available |
+| `literal` | `P.literal(text[, style][, { failed = style }])` | config | raises for empty text | available |
 | `text` | `P.text(text)`, or a bare string inside `P(...)` | config | raises for empty text | available |
 | `group` | `P.group(seg, ...)`: shown only when a module inside it renders | config | as compose; raises with no segments | available |
 | `space` | `P.space`, one blank (the string `" "`) | none | none | available |
@@ -2191,8 +2191,53 @@ is looked up by the `set` that shows it, so that is where a typo raises: `unknow
 module 'gti' (did you mean 'git'?)`. `leshper lua check` also warns about a name
 no `set` came to, at the line that used it.
 
-`opts` is `{ type = string, prefix = string, postfix = string }`: the template
-language's slots (`P.path(nil, { type = "short" })` is `{path::short}`).
+`opts` is `{ type = string, prefix = string, postfix = string, failed = style }`.
+The first three are the template language's slots (`P.path(nil, { type = "short" })`
+is `{path::short}`), and `failed` is the style after a command that failed.
+
+**A style by the last status.** In a template, `/` in the style slot of any module or
+literal separates the style after a success from the one after a failure. Either side
+may be empty, which is no style. In Lua the second one is the option `failed`.
+
+```lua
+P.set("{literal:green.bold/red.bold::➜} {char:/red:$ #} ")
+P.set(P(P.literal("➜", S("green.bold"), { failed = "red.bold" }), " ",
+        P.char("$", "#", nil, { failed = S.red }), " "))
+```
+
+**What git says.** Five modules ask git about the repository of the current folder.
+
+| Module | Shows | In a template | In Lua |
+|---|---|---|---|
+| `git_dirty` | its mark, `*` by default, when something is not committed, new files included | `{git_dirty:red:✗}` | `P.git_dirty(S.red, { type = "✗" })` |
+| `git_changed` | the same, but new files that git does not know do not count | `{git_changed:red:✗}` | `P.git_changed(S.red, { type = "✗" })` |
+| `git_clean` | its mark, `✔` by default, when nothing is uncommitted | `{git_clean:green:✔}` | `P.git_clean(S.green)` |
+| `git_ahead` | how many commits the upstream does not have; nothing for none | `{git_ahead:cyan::↑}` | `P.git_ahead(S.cyan, { prefix = "↑" })` |
+| `git_behind` | how many commits the upstream has more; nothing for none | `{git_behind:cyan::↓}` | `P.git_behind(S.cyan, { prefix = "↓" })` |
+
+The prompt never waits for them. It is drawn at once, `git status` runs behind it,
+and the prompt is drawn again when the answer changes it, also under a line you are
+typing. Until then it shows the last answer for the same repository, and nothing in a
+new one.
+
+- git is asked again after each command, and after a key's function that ran a
+  program. A change made elsewhere shows after your next Enter.
+- Enter stops a question that is still running. After five seconds without an answer it
+  is stopped too, the marks go, and that repository is left alone for a minute.
+- Only what is on the prompt is asked: without `git_dirty` and `git_clean` git does not
+  look for new files, and without `git_ahead` and `git_behind` it does not count
+  commits. `status.showUntrackedFiles=no` in git's configuration holds here too.
+- A repository's own configuration can name programs that `git status` runs. lesh turns
+  off `core.fsmonitor` and the filters the repository itself brings; a file whose filter
+  is turned off can count as changed. Filters from your own git configuration, such as
+  git-lfs, run.
+- This needs git 2.26 or later. `leshper prompt NAME` does not ask git, so it shows
+  none of these marks.
+
+**Who and where.** `user` shows `$USER`, or `$LOGNAME`. `host` shows the machine's
+name up to the first dot. With the type `ssh` they show only in a session over ssh:
+`{user:cyan:ssh::@}{host:cyan:ssh}`, or `P.host(S.cyan, { type = "ssh" })`. A session is
+over ssh when `$SSH_CONNECTION`, `$SSH_CLIENT` or `$SSH_TTY` is set.
 
 A Lua module's `ctx` is `{ status, arg }`: `$?`, and the module's type slot. It
 is the same table on every call. The module runs at most once per render (the
@@ -2216,20 +2261,18 @@ These are in the binary:
 | Name | What it shows |
 |---|---|
 | `lesh` | the default: the folder and `>`, or `#` for root |
-| `robbyrussell` | `➜`, the last part of the folder, `git:(branch)` |
-| `ys` | `#`, user, host, folder, branch, time and a failed command's status; `$` on a line of its own |
-| `bira` | user, host, folder and branch in a two-line frame that ends in `$` |
-| `avit` | folder and branch; `▶` on a line of its own |
-| `candy` | user, host, time, folder and branch; `-> %` on a line of its own |
+| `robbyrussell` | `➜`, red after a failure; the last part of the folder, `git:(branch)` and `✗` |
+| `ys` | `#`, user, host, folder, branch with `x` or `o`, time and a failed command's status; `$` on a line of its own |
+| `bira` | user, host, folder and branch with `●`, in a two-line frame that ends in `$` |
+| `avit` | folder and branch with `✗` or `✔`, over ssh also user and host; `▶` on a line of its own, red after a failure |
+| `candy` | user, host, time, folder and branch with `*`; `-> %` on a line of its own |
 
 All but `lesh` are written after the oh-my-zsh themes of the same names. They
 show what lesh's prompt modules can, and leave out the rest:
 
-- the mark for uncommitted changes, in all five
-- the arrow that turns red after a failure (`robbyrussell`, `avit`)
 - the exit status on the right (`bira`)
 - the seconds of the clock (`ys`, `candy`)
-- the time since the last commit, and user and host over ssh (`avit`)
+- the time since the last commit (`avit`)
 - the Python, Ruby and Mercurial parts
 
 `agnoster` is not shipped, because it needs a font with the Powerline symbols.

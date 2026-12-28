@@ -409,7 +409,7 @@ both of them and the highlighter read directories through (`ui/directory_cache.h
 (`ui/shell_knowledge.h`, `shell_state_knowledge` over shell state), and the one
 object that fills leshper's one door (`ui/editor_host.h` — `leshper::host`). The
 **prompt** engine is its state too (#170): `src/ui/prompt/` is the engine, the
-seven built-in modules, the template language and the `lesh_prompt_*` ABI
+built-in modules, the template language and the `lesh_prompt_*` ABI
 (`ui/prompt/abi.h`), because what a prompt renders is shell facts. The prompt and
 binding consoles run in the other direction. leshper is the editor BENEATH it;
 leshnici the extension set ABOVE it. The shell proper is everything else.

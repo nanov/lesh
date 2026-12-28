@@ -502,6 +502,19 @@ return "{path:cyan.bold:short}( {git:magenta}) {char:green:> #} ", "> "
 ships, yours is used. The [reference](reference.md#prompt-themes) lists the
 themes and what each one costs.
 
+### Uncommitted changes, a failure, who and where
+
+```lua
+lesh.prompt.set("{user:cyan:ssh::@}{host:cyan:ssh:: }{path:cyan:short}"
+  .. "( {git:magenta}{git_dirty:red:✗: }{git_ahead:green:: ↑}{git_behind:yellow:: ↓})"
+  .. " {char:green/red:❯ #} ")
+```
+
+`git_dirty` shows `✗` when something is not committed, and the arrows count the commits
+to push and to pull. git is asked behind the prompt, so Enter never waits for it.
+`green/red` is green after a success and red after a failure. `user` and `host` with the
+type `ssh` show only over ssh. The [reference](reference.md#leshprompt) has the details.
+
 Check a config without applying it. Nothing reaches the running shell, and
 `lesh.cmd`, `lesh.run`, jobs and timers are counted, not run:
 

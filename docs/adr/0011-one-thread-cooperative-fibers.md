@@ -523,6 +523,37 @@ What still blocks: startup, commands (`cd`, `z`, the `cd` that leaves such a
 directory), and a server that goes in the moment between a child's answer and the
 read or write that it allowed.
 
+**The prompt asks git behind its own frame** (#515). Uncommitted changes and the
+distance to the upstream need `git status`, which reads the whole tree, so the prompt
+is drawn first and `event_loop::run_aside` runs git after it. `ui::prompt_git` holds
+what git said and what it is asked next.
+
+- The prompt has a lane of its own beside the one for completions, so a slow
+  repository holds up no Tab. Each lane runs one program at a time, and the prompt's
+  is served only while a line is being edited.
+- An accepted line kills the question's process group and waits at most two
+  milliseconds for it. A child that does not end in that time, stuck on a dead mount,
+  is waited for later. Its SIGCHLD is taken off again, so a CHLD trap sees only the
+  user's children, and the child is never in the job table.
+- Until the answer the prompt shows the last one of the same repository. Most commands
+  change nothing, and a mark that went and came back at every Enter would flicker.
+  Another repository starts with nothing.
+- An answer re-renders only the items with a module that reads it
+  (`engine::render_late`). When no byte changed there is no frame.
+- `module::needs` says which facts a module reads. A prompt without these modules asks
+  git nothing and does not look for a repository.
+
+`git status` runs programs that the repository's configuration names: the monitor in
+`core.fsmonitor` and the filters of changed files. `safe.directory` does not help when
+the user unpacked the archive himself. So there are two runs. `git config --show-scope`
+lists the filters, and the status then gets `-c` with an empty command for each one
+that is not from the system or the user. This costs one more process (12 ms beside the
+35 ms of a small repository, on a loaded machine) and git 2.26. Turning off all filters
+in one run was declined, because every git-lfs file would count as changed.
+
+The time since the last commit is not shown. The status does not have it, so it would
+take a third process, and the text would age while the prompt stands.
+
 **Asio was considered and declined.** Asio has no stackful coroutines of its own,
 so "Asio instead of minicoro" means Asio plus C++20 stackless coroutines, and
 three things lesh must suspend live under frames it will not rewrite: reactors
