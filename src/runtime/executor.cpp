@@ -8128,23 +8128,40 @@ private:
 
 } // namespace
 
-// fields without its first, in place.
-[[gnu::noinline]] static void drop_first_field(tl::arena_array<std::string_view>& fields) {
-	for (size_t i = 0; i + 1 < fields.size(); ++i)
-		fields[i] = fields[i + 1];
-	fields.truncate(fields.size() - 1);
+// The `noglob`s among the first `words` fields, which are precommand modifiers,
+// dropped in place. One behind a `builtin` lets go of it, as `builtin -` does.
+[[gnu::noinline]] static void drop_noglobs(tl::arena_array<std::string_view>& fields,
+                                           uint32_t words) {
+	size_t kept = 0;
+	for (size_t i = 0; i < fields.size(); ++i) {
+		if (i >= words || fields[i] != "noglob")
+			fields[kept++] = fields[i];
+		else if (kept != 0 && fields[kept - 1] == "builtin")
+			--kept;
+	}
+	fields.truncate(kept);
 }
 
-// The child index of the `noglob` word the parser found (kSimpleNoglob): the
-// command's first word. A function named `noglob` is called instead, as in zsh.
-[[gnu::noinline]] uint32_t tree_walking_executor::noglob_modifier(const tree& t,
-                                                                 const node& self) const {
-	if (_state.has_function("noglob"))
-		return UINT32_MAX;
-	for (uint32_t i = 0; i < self.children_count; ++i)
-		if (t[t.child_of(self, i)].kind == node_kind::word)
-			return i;
-	return UINT32_MAX;
+// How many of the command's words are its precommand modifiers up to the last
+// `noglob` the parser found (kSimpleNoglob). A function named like one of them is
+// called instead, as in zsh, and what follows it is its operands.
+[[gnu::noinline]] uint32_t tree_walking_executor::noglob_words(const tree& t,
+                                                              const node& self) const {
+	const uint32_t marked = self.aux >> syntax::kSimpleNoglobShift;
+	uint32_t words = 0;
+	uint32_t found = 0;
+	for (uint32_t i = 0; words < marked; ++i) {
+		const node& w = t[t.child_of(self, i)];
+		if (w.kind != node_kind::word)
+			continue;
+		const std::string_view name = t.text_of(w);
+		if (_state.has_function(name))
+			break;
+		++words;
+		if (name == "noglob")
+			found = words;
+	}
+	return found;
 }
 
 namespace {
@@ -8165,13 +8182,13 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 
 	// zsh's `noglob` precommand modifier: the words after it are not globbed,
 	// and the word itself is dropped. A literal word, as zsh's parser sees it.
-	uint32_t noglob_word = UINT32_MAX;
+	uint32_t noglobs = 0;
 	// The parser marked it: one bit, where looking cost every command.
 	if ((self.aux & syntax::kSimpleNoglob) != 0) [[unlikely]]
-		noglob_word = noglob_modifier(t, self);
+		noglobs = noglob_words(t, self);
 	// The runner is passed here, so a command substitution inside a word reaches
 	// this same executor. That is what makes `echo $(echo $(echo x))` work.
-	expander ex = make_expander(noglob_word == UINT32_MAX && !_state.opts().no_glob);
+	expander ex = make_expander(noglobs == 0 && !_state.opts().no_glob);
 	// Every field NUL-terminated in the expander's blocks, so argv points at
 	// the fields themselves below (#326).
 	ex.terminate_fields();
@@ -8296,12 +8313,12 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	if (expansion_failed(ex))
 		return false;
 
-	// The `noglob` word expanded like any other, to the one field `noglob`
-	// and first: it comes off here rather than being skipped in the loop,
-	// whose every word paid for asking. declaration_scan let it pass, as it
-	// lets `command` pass, so `noglob export A=*` still declares.
-	if (noglob_word != UINT32_MAX && !fields.empty()) [[unlikely]]
-		drop_first_field(fields);
+	// A `noglob` word expanded like any other, to the one field `noglob`, and
+	// every word before it to one: it comes off here rather than being skipped
+	// in the loop, whose every word paid for asking. declaration_scan let it
+	// pass, as it lets `command` pass, so `noglob export A=*` still declares.
+	if (noglobs != 0) [[unlikely]]
+		drop_noglobs(fields, noglobs);
 
 	if (fields.empty())
 		return false;
@@ -11311,9 +11328,8 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 			return;
 		if (word == "-" && _state.current_emulation().shell == emulation::bash)
 			return;
-		// A function named `builtin` comes first in zsh (its run-help tests).
-		if (word == "builtin" && !opts.present && _state.like_zsh() &&
-		    _state.has_function("builtin")) [[unlikely]]
+		// A function named `builtin` or `-` comes first in zsh (its run-help tests).
+		if (!opts.present && _state.like_zsh() && _state.has_function(word)) [[unlikely]]
 			return;
 		if (word == "builtin" && _state.current_emulation().shell == emulation::bash &&
 		    std::strcmp(argv[1], "--") == 0) {
@@ -13036,6 +13052,12 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage, b
 // `set -u; echo a | cat $nosuch` stops the shell, while `cat *.none` fails
 // the command alone. Its redirections it expands in the child, and so does
 // the forked stage. A `( )` runs here and forks itself, as in zsh.
+//
+// The name is the word past zsh's precommand modifiers (#510), as it is for the
+// command that runs: `echo a | noglob read x` sets x and `echo a | - cat` forks.
+// `builtin`, `command`, `exec` and `nocorrect` need no look: the first three are
+// builtins, and the parser drops the last. `time` makes the stage a
+// timed_pipeline, which is no simple command.
 bool tree_walking_executor::last_stage_in_shell(const tree& t, node_index stage) const {
 	const node& self = t[stage];
 	if (self.kind != node_kind::simple_command)
@@ -13056,7 +13078,7 @@ bool tree_walking_executor::last_stage_in_shell(const tree& t, node_index stage)
 			const std::string_view name = t.text_of_token(first);
 			if (_state.has_function(name) || classify_builtin(_state, name) != builtin_kind::none)
 				return true;
-			named = true;
+			named = !((name == "-" || name == "noglob") && reads_modifiers());
 			continue;
 		}
 		if (!literal && !expands_without_effects(t.text_of(w), _state.opts().error_on_unset))
@@ -13300,6 +13322,9 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 		    _saw_extended_assignment || words.size() == at || words[at] == nullptr)
 			return false;
 		const char* name = words[at];
+		// zsh's `-`, which the forked stage and the shell take off.
+		if (name[0] == '-' && name[1] == '\0' && reads_modifiers()) [[unlikely]]
+			return false;
 		const bool redirected = has_redirections(t, stage);
 		const auto assign_end = static_cast<uint32_t>(assigns.size());
 		if (_state.has_function(name))

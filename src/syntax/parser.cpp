@@ -243,6 +243,7 @@ public:
 		// Of the presets that take `export a=(1)`, bash is the one without
 		// zsh's grammar.
 		_bash_grammar = _posix_declarations && !_zsh_grammar;
+		_times_stages = (grammar & alias_source::timed_stages) != 0;
 		_dash_grammar = aliases != nullptr && !_posix_declarations && !_zsh_grammar;
 		_lexer.allow_word_groups(_word_groups);
 		_ksh_groups = (grammar & alias_source::ksh_groups_in_words) != 0;
@@ -2327,27 +2328,47 @@ private:
 		return _tree.add_node(n);
 	}
 
-	// zsh's `{ ... } always { ... }`, the brace group read: `always` after its
-	// `}` makes it the try list of a try_always.
-	// kSimpleNoglob when the command's first word is a literal `noglob` and
-	// another word follows it.
+	// Whether a word may be one of the modifiers noglob_modifier reads: `echo` is
+	// as long as `exec`, and is no reason to look.
+	[[nodiscard]] static bool may_be_modifier(std::string_view word) noexcept {
+		switch (word.size()) {
+			case 1: return word[0] == '-';
+			case 4: return word[1] == 'x';
+			case 6: return word[0] == 'n';
+			case 7: return word[0] == 'b';
+			default: return false;
+		}
+	}
+
+	// kSimpleNoglob and its count, when a literal `noglob` is among the precommand
+	// modifiers the command begins with and another word follows it.
 	[[gnu::noinline]] uint32_t noglob_modifier(uint32_t mark) const noexcept {
+		uint32_t words = 0;
+		uint32_t seen = 0;   // the words up to the last `noglob`
+		uint32_t found = 0;  // that, once a word followed it
 		for (uint32_t i = mark; i < _scratch.size(); ++i) {
 			const node& w = _tree[_scratch[i]];
 			if (w.kind != node_kind::word)
 				continue;
-			const token& first = _tree.token_at(w.first_token);
-			if (w.first_token != w.last_token || first.length != 6 ||
-			    (first.flags & flag_literal) == 0 || text_of_token(w.first_token) != "noglob")
-				return 0;
-			for (uint32_t k = i + 1; k < _scratch.size(); ++k)
-				if (_tree[_scratch[k]].kind == node_kind::word)
-					return kSimpleNoglob;
-			return 0;
+			found = seen;
+			// The ksh preset, which has no timed stages either, knows the first word alone.
+			if (found != 0 && !_times_stages)
+				break;
+			if (w.first_token != w.last_token ||
+			    (_tree.token_at(w.first_token).flags & flag_literal) == 0)
+				break;
+			const std::string_view text = text_of_token(w.first_token);
+			++words;
+			if (text == "noglob")
+				seen = words;
+			else if (!_times_stages || (text != "-" && text != "builtin" && text != "exec"))
+				break;
 		}
-		return 0;
+		return found == 0 ? 0 : kSimpleNoglob | found << kSimpleNoglobShift;
 	}
 
+	// zsh's `{ ... } always { ... }`, the brace group read: `always` after its
+	// `}` makes it the try list of a try_always.
 	// The test inline, the rest out of line: every brace group asks.
 	node_index maybe_always(node_index group) noexcept {
 		if (!_zsh_grammar || peek().kind != token_kind::word || peek().length != 6) [[likely]]
@@ -2448,6 +2469,8 @@ private:
 			case reserved::kw_select: case reserved::kw_case:    case reserved::kw_lbrace:
 			case reserved::kw_dlbracket:
 				return true;
+			case reserved::kw_time:
+				return _times_stages && !_in_time;
 			default:
 				return false;
 		}
@@ -2531,6 +2554,11 @@ private:
 				return attach_trailing_redirects(maybe_always(parse_brace_group()));
 			case reserved::kw_dlbracket: return attach_trailing_redirects(parse_conditional());
 			case reserved::kw_function: return parse_function_keyword();
+			case reserved::kw_time:
+				// `a | time b | c` times `b | c`.
+				if (_times_stages && !_in_time)
+					return parse_time();
+				return parse_command(required);
 			default:                  return parse_command(required);
 		}
 	}
@@ -2968,7 +2996,8 @@ private:
 		// non-zero becomes zero. POSIX puts Bang in the pipeline production, so it
 		// binds to the WHOLE pipeline - `! a | b` negates the pipeline, not `a`.
 		const reserved opening = peek_reserved();
-		if (opening == reserved::kw_bang || opening == reserved::kw_time ||
+		// Where a stage may begin with `time`, the first one is read as the others are.
+		if (opening == reserved::kw_bang || (opening == reserved::kw_time && !_times_stages) ||
 		    opening == reserved::kw_coproc)
 			return pipeline_keyword(opening, first);
 
@@ -3042,7 +3071,8 @@ private:
 	}
 
 	// zsh's and bash's `time [pipeline]`, the parser standing on `time`. bash's
-	// `-p` asks for the POSIX format, and so, in bash, does `--`.
+	// `-p` asks for the POSIX format, and so, in bash, does `--`. zsh reads the word
+	// once: anywhere in what a `time` times, another one is the program.
 	[[gnu::noinline]] node_index parse_time() noexcept {
 		const uint32_t first = _index;
 		accept_keyword();  // `time`
@@ -3054,9 +3084,14 @@ private:
 				advance();
 			}
 		const uint32_t child_mark = mark_scratch();
-		if (!bare_keyword_ends_here()) {
+		// zsh's `time | cat`: a stage that reports what the shell used.
+		const bool alone = _times_stages && (peek().kind == token_kind::pipe ||
+		                                     peek().kind == token_kind::pipe_amp);
+		if (!alone && !bare_keyword_ends_here()) {
 			const depth_guard guard{*this};
+			_in_time = _times_stages;
 			_scratch.push(guard.too_deep() ? too_deep_node() : parse_pipeline());
+			_in_time = false;
 		}
 		node n;
 		n.kind = node_kind::timed_pipeline;
@@ -3286,11 +3321,11 @@ private:
 		n.last_token = _index > first ? _index - 1 : first;
 		if (required && empty)
 			record_missing(n.error, parse_error::missing_operand);
-		// The first child a six-byte word, or not a word at all (an
-		// assignment or a redirection may come first): only then look.
+		// The first child like `noglob` or a modifier before one, or not a word
+		// at all (an assignment or a redirection may come first): only then look.
 		if (_zsh_grammar && _scratch.size() > mark + 1) [[unlikely]] {
 			const node& head = _tree[_scratch[mark]];
-			if (head.kind != node_kind::word || _tree.token_at(head.first_token).length == 6)
+			if (head.kind != node_kind::word || may_be_modifier(text_of_token(head.first_token)))
 				n.aux = noglob_modifier(mark);
 		}
 		commit_children(n, mark);
@@ -3870,6 +3905,8 @@ private:
 	bool _posix_declarations = false;
 	bool _dash_grammar = false;  // the sh preset
 	bool _bash_grammar = false;
+	bool _times_stages = false;  // alias_source::timed_stages
+	bool _in_time = false;       // in what a `time` times, where that is set
 	bool _process_subs = false;  // `<(...)` and `>(...)` (#400)
 	bool _equals_subs = false;   // zsh's `=(...)`
 	// zsh's `{` and `}` inside words: _close_braces in its grammar. See

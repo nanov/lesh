@@ -190,7 +190,8 @@ static_assert(std::all_of(kTable.begin(), kTable.end(), [](const zsh_option& o) 
 //   zshdiagnostics       diagnostics in zsh's form, `(eval):1: ...`
 //   zshexpansion         zsh's expansion: `${x:t}`, `$=x`, `$~x`, `$+x`, `$[1+1]`,
 //                        a NUL kept in `$( )`, an empty last field when a value
-//                        ends at a separator
+//                        ends at a separator, `[]` a set of nothing, and a
+//                        pipeline's stage placed past `noglob` and `-` (#510)
 inline constexpr std::array<zsh_option, 9> kLeshTable = {{
 	{"basharrays", B|E}, {"errorabort", Z|K|C|B|L|E}, {"lastpipe", Z|K|C|L|E},
 	{"newerthanmissing", S|K|B|E}, {"rematcherrorstatus", B|E},

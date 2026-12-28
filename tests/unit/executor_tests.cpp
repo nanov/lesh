@@ -2632,6 +2632,54 @@ TEST_F(ExecutorTest, TheLastStageRunsInTheShellUnderTheLeshPreset) {
 	EXPECT_EQ(capture("x=1; echo a | x=2 true; echo $x"), "1\n");
 }
 
+// By the command behind zsh's precommand modifiers and `time` (#510).
+TEST_F(ExecutorTest, TheLastStageRunsInTheShellBehindAModifier) {
+	grammar_from_state = true;
+	for (const char* words : {"noglob", "-", "nocorrect", "builtin", "noglob -", "- noglob",
+	                          "builtin noglob", "time", "time noglob", "time -"})
+		EXPECT_EQ(capture("unset v; echo x | " + std::string{words} + " read v; echo $v"),
+		          "x\n")
+			<< words;
+	EXPECT_EQ(capture("f() { read g; }; echo a | - f; echo $g; echo b | time f; echo $g"), "a\nb\n");
+	EXPECT_EQ(capture("echo c | time { read h; }; echo $h"), "c\n");
+	// Not in the middle, and `command` is a program's.
+	EXPECT_EQ(capture("unset v; echo x | noglob read v | cat; echo ${v-unset}"), "unset\n");
+	EXPECT_EQ(capture("unset v; echo x | command read v 2>/dev/null; echo ${v-unset}"), "unset\n");
+	// The other shells' presets read no modifier and no `time` there.
+	for (const emulation e : {emulation::sh, emulation::bash, emulation::ksh}) {
+		state.install_emulation({e, true});
+		for (const char* words : {"noglob", "-", "time"})
+			EXPECT_EQ(capture("v=old; echo x | " + std::string{words} +
+			                  " read v 2>/dev/null; echo $v"),
+			          "old\n")
+				<< words;
+	}
+}
+
+// `[]` holds nothing and `[!]` any one character where zsh expands (#510), and
+// both are text in the other shells.
+TEST_F(ExecutorTest, AnEmptyBracketIsASetWhereZshExpands) {
+	grammar_from_state = true;
+	const char* const probe = "for v in a ab '[]'; do case $v in []) echo set;; [!]) echo one;; "
+	                          "*) echo none;; esac; done; v=abc; echo ${v#[!]}";
+	EXPECT_EQ(capture(probe), "one\nnone\nnone\nbc\n");
+	EXPECT_EQ(capture("(echo a[]) 2>&1"), "lesh:1: no matches found: a[]\n");
+	for (const emulation e : {emulation::sh, emulation::bash, emulation::ksh}) {
+		state.install_emulation({e, true});
+		EXPECT_EQ(capture(probe), "none\nnone\nset\nabc\n");
+		EXPECT_EQ(capture("echo a[]"), "a[]\n");
+	}
+}
+
+// What `print` leaves behind stays in its stage or its `$( )`, though the shell
+// runs it there without a fork.
+TEST_F(ExecutorTest, PrintAssignsNothingOutsideTheLastStage) {
+	EXPECT_EQ(capture("x=$(print -v v hi); echo \"[$x][$v]\""), "[][]\n");
+	EXPECT_EQ(capture("print -v v hi | cat; echo \"[$v]\""), "[]\n");
+	EXPECT_EQ(capture("echo a | print -v v hi; echo \"[$v]\""), "[hi]\n");
+	EXPECT_EQ(capture("x=$(print -r - -v hi); echo \"$x\""), "-v hi\n");
+}
+
 TEST_F(ExecutorTest, TheLastStageIsASubshellUnderShAndBash) {
 	for (const emulation e : {emulation::sh, emulation::bash}) {
 		state.install_emulation({e, true});

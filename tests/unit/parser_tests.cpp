@@ -2211,6 +2211,63 @@ TEST_F(ParserTest, TimeIsAKeywordWhereZshOrBashParse) {
 	EXPECT_FALSE(holds_kind(parse(pool, "time a", &sh), node_kind::timed_pipeline));
 }
 
+TEST_F(ParserTest, TimeOpensAStageInZsh) {
+	const zsh_grammar_source zsh{kZshBits | alias_source::timed_stages};
+	// The rest of the pipeline is what it times: `a | time b | c` has two stages.
+	const tree t = parse(pool, "a | time b | c", &zsh);
+	ASSERT_FALSE(t.has_errors());
+	const node& line = t[t.child_of(t[t.root()], 0)];
+	ASSERT_EQ(line.kind, node_kind::pipeline);
+	ASSERT_EQ(line.children_count, 2u);
+	const node& timed = t[t.child_of(line, 1)];
+	ASSERT_EQ(timed.kind, node_kind::timed_pipeline);
+	ASSERT_EQ(timed.children_count, 1u);
+	EXPECT_EQ(t[t.child_of(timed, 0)].kind, node_kind::pipeline);
+	// A bare one before a pipe is a stage of its own.
+	const tree bare = parse(pool, "time | a | time | b", &zsh);
+	ASSERT_FALSE(bare.has_errors());
+	EXPECT_EQ(bare[bare.child_of(bare[bare.root()], 0)].children_count, 4u);
+	// Inside what a `time` times the word is a command's name, and after it not.
+	for (const char* src : {"time a | time b", "time time a", "a | time { time b; }"}) {
+		const tree inner = parse(pool, src, &zsh);
+		ASSERT_FALSE(inner.has_errors()) << src;
+		uint32_t keywords = 0;
+		for (uint32_t i = 0; i < inner.node_count(); ++i)
+			keywords += inner[i].kind == node_kind::timed_pipeline;
+		EXPECT_EQ(keywords, 1u) << src;
+	}
+	EXPECT_TRUE(holds_kind(parse(pool, "time a; b | time c", &zsh), node_kind::pipeline));
+	// Behind a redirection too, and quoted it is a name.
+	EXPECT_TRUE(holds_kind(parse(pool, "a | >o time b", &zsh), node_kind::timed_pipeline));
+	EXPECT_FALSE(holds_kind(parse(pool, "a | \\time b", &zsh), node_kind::timed_pipeline));
+	// Not in bash and ksh, whose stage runs the program.
+	const zsh_grammar_source bash{kBashBits};
+	const zsh_grammar_source ksh{kZshBits};
+	EXPECT_FALSE(holds_kind(parse(pool, "a | time b", &bash), node_kind::timed_pipeline));
+	EXPECT_FALSE(holds_kind(parse(pool, "a | time b", &ksh), node_kind::timed_pipeline));
+}
+
+TEST_F(ParserTest, NoglobIsMarkedAmongTheModifiers) {
+	const zsh_grammar_source zsh{kZshBits | alias_source::timed_stages};
+	const zsh_grammar_source ksh{kZshBits};
+	const auto marked = [&](const char* src, const alias_source& from) {
+		return aux_of_first(parse(pool, src, &from), node_kind::simple_command);
+	};
+	const auto words = [](uint32_t n) { return kSimpleNoglob | n << kSimpleNoglobShift; };
+	EXPECT_EQ(marked("noglob a", zsh), words(1));
+	EXPECT_EQ(marked("noglob - a", zsh), words(1));
+	EXPECT_EQ(marked("- noglob a", zsh), words(2));
+	EXPECT_EQ(marked("x=1 builtin noglob noglob a", zsh), words(3));
+	EXPECT_EQ(marked("exec noglob a", zsh), words(2));
+	EXPECT_EQ(marked("noglob a noglob b", zsh), words(1));
+	for (const char* src : {"a noglob b", "command noglob a", "noglob", "- noglob", "\\noglob a"})
+		EXPECT_EQ(marked(src, zsh), 0u) << src;
+	// The ksh preset knows it as the first word alone.
+	EXPECT_EQ(marked("noglob a", ksh), words(1));
+	EXPECT_EQ(marked("noglob noglob a", ksh), words(1));
+	EXPECT_EQ(marked("- noglob a", ksh), 0u);
+}
+
 TEST_F(ParserTest, CoprocTakesAPipelineInZshAndANameBeforeACompoundInBash) {
 	const zsh_grammar_source zsh{kZshBits};
 	const tree t = parse(pool, "coproc a | b", &zsh);

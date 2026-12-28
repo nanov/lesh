@@ -73,7 +73,7 @@ public:
 	std::uint16_t options = close_brace_ends_command | brace_words | groups_in_words | zsh_loop_forms
 	                        | short_loops | short_repeat | syntax::alias_source::zsh_grammar
 	                        | amp_redirects | process_substitution | equals_substitution
-	                        | posix_declarations_take_lists;
+	                        | posix_declarations_take_lists | timed_stages;
 	// Whom to ask about a word `disable -r` switched off, only while the options
 	// say there is one.
 	const syntax::alias_source* words = nullptr;

@@ -43,13 +43,13 @@ one, in a second table of the same shape, `kLeshTable`, kept apart so
 | option | on in | when on |
 |---|---|---|
 | `errorabort` | zsh, lesh, ksh, csh, bash | a refused readonly write is zsh's error abort (status 1, contained by `eval`, `.` or a subshell); an external command's prefix fails only that command |
-| `lastpipe` | zsh, lesh, ksh, csh | a pipeline's last stage runs in the shell (recorded; #331 builds it) |
+| `lastpipe` | zsh, lesh, ksh, csh | a pipeline's last stage runs in the shell (#399) |
 | `newerthanmissing` | sh, ksh, bash | `-nt`/`-ot`: an existing file is newer than a missing one, in `[[`, `test` and `[` alike (D7) |
 | `rematcherrorstatus` | bash | a `=~` regex that does not compile is status 2, not 1 |
 | `rematchquoteliteral` | bash | a quoted byte in a `=~` operand matches itself |
 | `zsharithmetic` | zsh, lesh, ksh, csh | arithmetic as zsh reads it: floating point, `#c`, `[#16]`, `^^`, a value read as an expression |
 | `zshdiagnostics` | zsh, lesh, ksh, csh | diagnostics worded as zsh words them, `(eval):1: read-only variable: r` |
-| `zshexpansion` | zsh, lesh, csh | expansion as zsh reads it: `${x:t}`, `$=x`, `$~x`, `$+x`, `$[1+1]`, an empty last field where a value ends at a separator (#499) |
+| `zshexpansion` | zsh, lesh, csh | expansion as zsh reads it: `${x:t}`, `$=x`, `$~x`, `$+x`, `$[1+1]`, an empty last field where a value ends at a separator (#499); `[]` is a set of nothing and `[!]` any one character, and a stage of a pipeline is placed by the word past `noglob` and `-` (#510) |
 
 Each carries OPT_EMULATE, so `emulate sh` resets it as it resets zsh's
 behaviour rows. Rows are numbered across both tables (zsh's first), and

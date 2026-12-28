@@ -254,6 +254,23 @@ TEST_F(ExecutorPipelineLane, ALastStageOfShellCodeTakesIt) {
 		EXPECT_EQ(last_status, 0) << shape;
 	}
 	EXPECT_EQ(value_of("v"), "b");
+	// Behind a modifier the lane is the same (#510), but a stage with a `-` that
+	// is not the last forks: the name it runs under changes.
+	const auto laned_in_zsh = [&](const char* src) {
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, src, &state);
+		EXPECT_EQ(ex.run(parsed), 0) << src;
+		return ex.pipelines_without_fork();
+	};
+	EXPECT_EQ(laned_in_zsh("echo c | noglob read v"), 1u);
+	EXPECT_EQ(value_of("v"), "c");
+	EXPECT_EQ(laned_in_zsh("echo d | - read v"), 1u);
+	EXPECT_EQ(value_of("v"), "d");
+	EXPECT_EQ(laned_in_zsh("- echo e | read v"), 0u);
+	EXPECT_EQ(value_of("v"), "e");
+	// `print -v` leaves something behind, and `print` does not.
+	EXPECT_EQ(laned("print e | read v"), 1u);
+	EXPECT_EQ(laned("print -v w e | read v"), 0u);
 	state.install_emulation({emulation::sh, true});
 	(void)state.set("v", "out");
 	for (const char* shape : shapes) {

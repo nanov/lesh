@@ -96,6 +96,9 @@ public:
 		// word is a word of its own, also where ignoreclosebraces keeps it from
 		// ending the command.
 		brace_words = 1u << 14,
+		// `a | time b` (#510): `time` times the rest of the pipeline there too.
+		// zsh's; a stage of the sh, bash and ksh presets runs the program.
+		timed_stages = 1u << 15,
 	};
 	// zsh's alias of a reserved word or an operator, not under posixaliases.
 	// `anywhere`: only a global one will do.

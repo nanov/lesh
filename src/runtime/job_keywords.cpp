@@ -112,7 +112,9 @@ bool runs_in_shell(const shell_state& state, const tree& t, node_index n) noexce
 		default:
 			return true;
 	}
+	const bool zsh = state.opts().on(zsh_opt::opt::zshexpansion);
 	bool modified = false;
+	bool runs_program = false;  // behind zsh's `command`
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node& w = t[t.child_of(self, i)];
 		if (w.kind != node_kind::word)
@@ -121,6 +123,16 @@ bool runs_in_shell(const shell_state& state, const tree& t, node_index n) noexce
 		if (w.first_token != w.last_token || (first.flags & syntax::flag_literal) == 0)
 			return false;
 		const std::string_view name = t.text_of_token(first);
+		// `command -v` is the builtin, and `command` else runs a program,
+		// whatever has its name.
+		if (runs_program)
+			return name.starts_with('-') && name.find_first_of("vV") != std::string_view::npos;
+		if (zsh && (name == "exec" || state.lookup_function(name) != nullptr))
+			return true;
+		if (zsh && name == "command" && !state.opts().on(zsh_opt::opt::posixbuiltins)) {
+			runs_program = true;
+			continue;
+		}
 		// The precommand modifiers that still run a command: what follows
 		// them decides.
 		if (name == "command" || name == "noglob" || name == "nocorrect" || name == "exec" ||

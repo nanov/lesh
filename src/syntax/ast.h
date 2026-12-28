@@ -154,9 +154,12 @@ inline constexpr uint32_t kCaseFallsThrough = 1u << 31;  // `;&`
 inline constexpr uint32_t kCaseTestsOn = 1u << 30;       // `;|`
 inline constexpr uint32_t kCasePatternMask = (1u << 30) - 1;
 
-// A simple_command's `aux`: zsh's `noglob` precommand modifier is its first
-// word, and another word follows. Decided by the parser, as zsh's does.
+// A simple_command's `aux`: zsh's `noglob` precommand modifier stands before the
+// command's name, first or behind `-`, `builtin`, `exec` or another `noglob`.
+// Decided by the parser, as zsh's does. Above the bit, how many words there are
+// up to the last `noglob`.
 inline constexpr uint32_t kSimpleNoglob = 1u << 0;
+inline constexpr uint32_t kSimpleNoglobShift = 1;
 
 // A function_definition's `aux` is its name's token; this bit says zsh's
 // several names follow it (`function a b { }`, `a b () { }`).

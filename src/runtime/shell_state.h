@@ -2137,6 +2137,8 @@ public:
 			g |= short_repeat;
 		if (shell != emulation::sh && shell != emulation::bash)
 			g |= zsh_grammar;
+		if (shell != emulation::sh && shell != emulation::bash && shell != emulation::ksh)
+			g |= timed_stages;
 		if (shell != emulation::sh)
 			g |= amp_redirects | process_substitution | posix_declarations_take_lists;
 		// zsh's `=(cmd)` (#400): bash has no such thing, and dash neither.

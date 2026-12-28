@@ -562,7 +562,7 @@ private:
 	// endtrapscope). `status` is the call's, and a `return` in the trap
 	// replaces it.
 	void run_function_exit_trap(int& status);
-	[[nodiscard]] uint32_t noglob_modifier(const syntax::tree& t, const syntax::node& self) const;
+	[[nodiscard]] uint32_t noglob_words(const syntax::tree& t, const syntax::node& self) const;
 	// `exec -c -l -a NAME` (zsh, bash).
 	struct exec_options {
 		char* name = nullptr;
