@@ -2,7 +2,7 @@
 # start: instructions faults syscalls
 
 [Apple M4 Pro, macOS 27]
--c true: 11147564 208 157
-script: 11826218 241 164
-prompt: 15565455 307 331
-prompt, configured: 18834939 384 364
+-c true: 11147564 208 158
+script: 11826218 241 165
+prompt: 15565455 307 332
+prompt, configured: 18834939 384 365
