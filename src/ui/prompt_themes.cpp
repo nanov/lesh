@@ -14,10 +14,10 @@
 #include "ui/prompt/themes.h"
 #include "ui/prompt_facts.h"
 #include "substrate/measure.h"
+#include "substrate/numeric.h"
 #include "ui/virtual_clock.h"
 
 #include <algorithm>
-#include <charconv>
 #include <sys/stat.h>
 
 namespace lesh::ui {
@@ -47,11 +47,9 @@ void draw(const runtime::shell_state& live, prompt::engine& engine, tl::small_st
 	if (!right.empty()) {
 		std::string_view columns;
 		std::size_t edge = 80;
-		if (live.lookup("COLUMNS", columns)) {
-			std::size_t said = 0;
-			if (std::from_chars(columns.data(), columns.data() + columns.size(), said).ec == std::errc{} && said != 0)
-				edge = said;
-		}
+		if (live.lookup("COLUMNS", columns))
+			if (const digit_run read = scan_digits(columns, 10, 4096); read.value != 0)
+				edge = read.value;
 		const std::string_view last = left.substr(left.rfind('\n') + 1);
 		const std::size_t taken = static_cast<std::size_t>(grapheme::display_width(last) + grapheme::display_width(right)) + 1;
 		if (taken < edge) {

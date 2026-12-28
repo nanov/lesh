@@ -55,7 +55,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <iterator>
@@ -1557,12 +1556,8 @@ void session::settle_right_prompt() {
 		all || (_engine_owns_right && _prompt_engine.right_transient(surface_id::continuation));
 	shown.right_indent = 1;
 	if (std::string_view value; _state.lookup("ZLE_RPROMPT_INDENT", value)) {
-		std::uint16_t columns = 0;
-		const char* const end = value.data() + value.size();
-		const auto [stop, why] = std::from_chars(value.data(), end, columns);
-		shown.right_indent = why == std::errc::result_out_of_range && !value.starts_with('-') ? UINT16_MAX
-		                     : why == std::errc{} && stop == end                             ? columns
-		                                                                                     : 0;
+		const digit_run read = scan_digits(value, 10, UINT16_MAX);
+		shown.right_indent = read.consumed == value.size() ? static_cast<std::uint16_t>(read.value) : 0;
 	}
 }
 
