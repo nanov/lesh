@@ -10,6 +10,8 @@ shown without its prefix (`[##8]`) and then made a float is read again as decima
 zsh, 64 as 100, and `typeset -i` on text that is no number ends zsh's evaluation.
 """
 import os,random,subprocess,sys,tempfile
+import memory_guard
+memory_guard.start()
 L=os.path.abspath(sys.argv[1] if len(sys.argv)>1 else "build/release/lesh"); N=int(sys.argv[2]) if len(sys.argv)>2 else 1500; random.seed(int(sys.argv[3]) if len(sys.argv)>3 else 1)
 V="abc"
 def const(): return random.choice(["0xff","0x1F","0b101","16#1f","2#101","8#17","[16]31","7","255","010","0","36#z","[#16] 255","[##8] 64","10#12"])

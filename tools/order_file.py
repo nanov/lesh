@@ -49,6 +49,8 @@ import termios
 import time
 from pathlib import Path
 
+import memory_guard
+
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "build" / "release" / "lesh"
 TRACED = ROOT / "build" / "order" / "lesh"
@@ -371,6 +373,7 @@ def main():
 	parser.add_argument("--constants", action="store_true",
 		help="look for the tables and strings again as well (needs lldb)")
 	options = parser.parse_args()
+	memory_guard.start()
 	old = [line for line in ORDER.read_text().splitlines() if not line.startswith("#")]
 	release = nm(BINARY)
 	functions = [name for _, kind, name in release if kind in "tT"]

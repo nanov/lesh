@@ -113,8 +113,8 @@ class Guard(unittest.TestCase):
         self.assertLess(time.monotonic() - begun, 10)
 
     def test_every_tool_that_starts_something_is_guarded(self):
-        # These start a compiler's or the system's own programs, or lesh under lldb.
-        others = {"dynamic_surface.py", "order_file.py", "stack_frames.py", "memory_guard.py", "memory_guard_test.py"}
+        # These start a compiler's or the system's own programs.
+        others = {"dynamic_surface.py", "stack_frames.py", "memory_guard.py", "memory_guard_test.py"}
         for tool in sorted(TOOLS.glob("*.py")):
             text = tool.read_text()
             if tool.name not in others and re.search(r"subprocess\.|os\.fork|pty\.fork|posix_spawn", text):
