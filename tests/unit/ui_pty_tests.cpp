@@ -10069,6 +10069,7 @@ TEST(UiPtyExecution, ATrapRunsWhileThePromptWaitsAndHasTheTerminalInBothModes) {
 		// for itself: the key waits until the last one, for that `sh`, is over.
 		(void)log_until(shell, home, "chld <ab>");
 		::usleep(300'000);
+		EXPECT_TRUE(shell.wait_until_editing()) << mode_name(execution);
 		shell.type("c\x14");
 		EXPECT_TRUE(in_order(log_until(shell, home, "line"), {"line <abc>\n"})) << mode_name(execution);
 		(void)log_until(shell, home, "line <abc>\nhook <abc>\n");
@@ -10076,6 +10077,7 @@ TEST(UiPtyExecution, ATrapRunsWhileThePromptWaitsAndHasTheTerminalInBothModes) {
 		::kill(pid, SIGWINCH);
 		(void)log_until(shell, home, "winch");
 		::usleep(200'000);
+		EXPECT_TRUE(shell.wait_until_editing()) << mode_name(execution);
 		shell.type("d\x14");
 		EXPECT_TRUE(in_order(log_until(shell, home, "line <d>"), {"winch\n", "line <d>\n"})) << mode_name(execution);
 		EXPECT_EQ(shell.seen().find("^C"), std::string::npos) << mode_name(execution) << ": saw: " << shell.seen();
@@ -10085,6 +10087,9 @@ TEST(UiPtyExecution, ATrapRunsWhileThePromptWaitsAndHasTheTerminalInBothModes) {
 		shell.type("\x15sched +2 'tty sched'\r");
 		shell.type("gh");
 		EXPECT_TRUE(in_order(log_until(shell, home, "\nsched tty"), {"hook <gh>\n", "sched tty\n"})) << mode_name(execution);
+		// It logs while it has the terminal, where a Ctrl-U is the kernel's: `gh`
+		// stayed, and `gh/bin/sleep` ran, when the key came before the editor was back.
+		EXPECT_TRUE(shell.wait_until_editing()) << mode_name(execution);
 		// A CHLD trap at the end of a job, and its own programs do not start it again.
 		shell.type("\x15/bin/sleep 0.5 &\r");
 		::usleep(100'000);
