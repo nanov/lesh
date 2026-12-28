@@ -131,6 +131,7 @@ the curated zsh layer, on the new core.
 |---|---|
 | [`CONTEXT.md`](CONTEXT.md) | The glossary. What the project's words mean, and which ones to avoid. |
 | [Scope and architecture](docs/superpowers/specs/2026-08-20-lesh-scope-design.md) | Scope boundaries, binding constraints, subsystem contracts, verification strategy, roadmap. |
+| [`docs/lua/`](docs/lua/README.md) | How to configure lesh: init.lua, the env file, and the [`path` builtin](docs/lua/README.md#the-path-builtin). |
 | [`docs/adr/`](docs/adr/) | The decisions with teeth, and why they were made. |
 
 Planned work lives on the issue tracker, not in this file. The current effort is

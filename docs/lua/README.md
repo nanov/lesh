@@ -50,7 +50,7 @@ change them.
 Programs that run `$SHELL -c` (editors, tmux, ssh, fzf) get their PATH from it:
 
 ```sh
-export PATH="$HOME/.local/bin:$PATH"
+path prepend ~/.local/bin
 . "$HOME/.cargo/env"
 export EDITOR=vim
 [[ -o login ]] && ulimit -n 4096
@@ -84,6 +84,55 @@ gone at the prompt, which makes its keymaps later.
   `.zshenv` moves `.zshrc`.
 - **`lesh.reload`** runs init.lua again and not this file. Open a new shell, or
   source it: `. ~/.config/lesh/env`.
+
+## The path builtin
+
+`path` edits PATH and takes paths apart. It is there in the lesh preset only. A
+function or an alias named `path` is used instead of it, and the array `$path`
+has nothing to do with it: a script written for zsh runs as before.
+
+| Command | What it does |
+|---|---|
+| `path prepend DIR...` | Puts the folders at the front, in the order given. One that is in the list already moves there. |
+| `path append DIR...` | Puts them at the end. One that is in the list already stays where it is. |
+| `path remove DIR...` | Takes out every entry equal to one of them. |
+| `path has DIR` | Status 0 when the folder is in the list, 1 when not. Prints nothing. |
+
+- `-v NAME` edits another list with colons: `path append -v MANPATH ~/man`.
+- A `~` at the start is your home folder, in quotes too.
+- Entries are compared as text, so `/a` and `/a/` are two. Whether a folder
+  exists is not checked. To add one only if it does:
+  `path is -d ~/go/bin && path append ~/go/bin`.
+- The variable is written as `PATH=...` writes it, and not at all when nothing
+  changes.
+
+The other subcommands work on the text of a path, or ask about the file. They have
+the names, options and statuses of fish's `path`:
+
+| Command | Prints | Example |
+|---|---|---|
+| `basename` | The last part. `-E` leaves the extension out. | `path basename a/b.c` is `b.c` |
+| `dirname` | All but the last part. | `path dirname a/b.c` is `a` |
+| `extension` | The extension with its dot. | `path extension a/b.c` is `.c` |
+| `change-extension EXT` | The path with another extension, or with none for `''`. | `path change-extension o b.c` is `b.o` |
+| `normalize` | The path without `//`, `.` and `..`, as text. | `path normalize a//b/../c` is `a/c` |
+| `resolve` | The absolute path without symbolic links. | `path resolve /bin/../etc` is `/private/etc` on macOS |
+| `filter` | The paths that exist and match. | `path filter -d *` is the folders here |
+| `is` | Nothing: status 0 when one of the paths matches. | `path is -x ~/bin/run` |
+| `mtime` | When the file was changed, in seconds. `-R` is how long ago. | `path mtime -R notes.md` |
+| `sort` | The paths in order, numbers by their value. `-r`, `-u`, `--key basename`. | `path sort f10 f9` is `f9`, `f10` |
+
+- `filter` and `is` take `-f`, `-d`, `-l` (file, folder, link), `-r`, `-w`, `-x`
+  (what you may do with it), `-t TYPE,...`, `-p PERMISSION,...`, `-v` for the paths
+  that do not match and `--all` to ask whether all of them do.
+- Without a path they read standard input, one path a line. `-z` reads and `-Z`
+  writes paths that end in a NUL byte, and `-q` prints nothing.
+- Options come before or after the paths. `--` ends them:
+  `path basename -- "$file"`.
+- The status is 0 when there was something to do, 1 when not, and 2 for a wrong
+  use. `path basename x` prints `x` with status 1, since `x` has no folder to take
+  off, so under `set -e` write `n=$(path basename "$f") || :`.
+- `$(path dirname "$file")` starts no process.
 
 ## Coming from zsh
 
