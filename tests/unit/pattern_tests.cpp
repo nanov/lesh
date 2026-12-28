@@ -1156,4 +1156,9 @@ TEST(GlobZsh, BadPatterns) {
 	EXPECT_FALSE(glob_pattern_bad("[", 0));
 	EXPECT_FALSE(glob_pattern_bad("a[b]", 0));
 	EXPECT_FALSE(glob_pattern_bad("a(b)", pattern_groups));
+	EXPECT_TRUE(glob_pattern_bad("(*/|)b", pattern_groups));
+	EXPECT_FALSE(glob_pattern_bad("a/(b)/c", pattern_groups));
+	EXPECT_FALSE(glob_pattern_bad("(*/)#b", pattern_groups | pattern_extended));
+	EXPECT_FALSE(glob_pattern_bad("a~(*/|)b", pattern_groups | pattern_extended));
+	EXPECT_FALSE(glob_pattern_bad("\\(a/b\\)", pattern_groups));
 }

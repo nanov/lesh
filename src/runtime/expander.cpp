@@ -3469,7 +3469,12 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
 			globbed.push(field);
 			return 0;
 		}
-		if (_options.on(zsh_opt::opt::badpattern) && glob_pattern_bad(walked, dialect)) {
+		if ((_options.on(zsh_opt::opt::badpattern) || _options.on(zsh_opt::opt::zshdiagnostics)) &&
+		    glob_pattern_bad(walked, dialect)) {
+			if (!_options.on(zsh_opt::opt::badpattern)) {
+				globbed.push(field);
+				return 0;
+			}
 			report_zsh({}, "bad pattern: %.*s", static_cast<int>(field.size()), field.data());
 			_zsh_error = true;
 			_fatal_error = true;

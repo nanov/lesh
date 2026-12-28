@@ -25,3 +25,10 @@ setopt kshglob; print ${v##@(a|ab)} ${v//@(a|ab)/x} ${v##+(a|ab)} ${v##?(ab|a)}
 --- a whole match and a subscript try every alternative
 [[ ab = (a|ab) ]] && [[ abb = (a|ab)b ]] && print yes
 v=xabab; print $v[1,(r)(a|ab)] $v[1,(R)(a|ab)]
+
+--- an exclusion after alternatives [divergence: zsh gives up when the first alternative that matches is excluded, so that (a|ab)~a does not match ab and (ab|a)~a does]
+setopt extendedglob; [[ ab == (a|ab)~a ]]; echo $?; [[ ab == (ab|a)~a ]]; echo $?; [[ a == (a|ab)~a ]]; echo $?
+=== expect
+0
+0
+1

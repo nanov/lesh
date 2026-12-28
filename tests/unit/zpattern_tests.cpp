@@ -12,8 +12,7 @@ using namespace lesh::runtime;
 
 // zsh's extended patterns (zpattern.h). The tables are zsh's own
 // Misc/globtests and Misc/globtests.ksh, as D02glob.ztst quotes their output:
-// every line is a [[ subject = pattern ]] zsh answers. Approximate matching
-// (#a) is accepted and matched exactly, so its lines are skipped.
+// every line is a [[ subject = pattern ]] zsh answers.
 
 namespace {
 
@@ -299,10 +298,49 @@ bool zmatch(std::string_view pattern, std::string_view text, uint8_t dialect = k
 
 TEST(ZPattern, ZshGlobtests) {
 	for (const globtest& t : kGlobtests) {
-		if (t.approximate)
-			continue;
 		EXPECT_EQ(zmatch(t.pattern, t.subject), t.matches) << t.subject << " = " << t.pattern;
 	}
+}
+
+// `(#aN)` (#347): where a match ends, and the errors of a path's components.
+TEST(ZPattern, ApproximateEnds) {
+	const auto ends = [](std::string_view pattern, std::string_view text, bool shortest) {
+		extended_pattern p;
+		EXPECT_TRUE(p.compile(pattern, kExtended));
+		return p.match_end(text, 0, text.size(), shortest);
+	};
+	EXPECT_EQ(ends("(#a1)abc", "abdabc", false), 3u);
+	EXPECT_EQ(ends("(#a1)abc", "abcabd", true), 2u);
+	EXPECT_EQ(ends("(#a2)abc", "abcabd", true), 1u);
+	EXPECT_EQ(ends("(#a1)abc", "xxxx", false), extended_pattern::no_end);
+	EXPECT_EQ(ends("(#a1)abc", "", true), extended_pattern::no_end);
+}
+
+TEST(ZPattern, ApproximateErrorsAddUp) {
+	extended_pattern p;
+	ASSERT_TRUE(p.compile("(#a2)abc", kExtended));
+	uint32_t errors = 0;
+	EXPECT_TRUE(p.counts_errors("abc", errors));
+	EXPECT_EQ(errors, 0u);
+	EXPECT_TRUE(p.counts_errors("abx", errors));
+	EXPECT_EQ(errors, 1u);
+	EXPECT_TRUE(p.counts_errors("acb", errors));
+	EXPECT_EQ(errors, 2u);
+	EXPECT_FALSE(p.counts_errors("ab", errors));
+	EXPECT_TRUE(p.counts_errors("abc", errors));
+}
+
+TEST(ZPattern, ApproximateBounds) {
+	extended_pattern p;
+	EXPECT_FALSE(p.compile("(#a)x", kExtended));
+	EXPECT_FALSE(p.compile("(#a255)x", kExtended));
+	ASSERT_TRUE(p.compile("(#a254)(x|y)#abc~(#a1)q", kExtended));
+	EXPECT_TRUE(p.match("nothing like it"));
+	// Characters of more than one byte, swapped and missing.
+	ASSERT_TRUE(p.compile("(#a1)gr\xc3\xb6\xc3\x9f" "e", kExtended));
+	EXPECT_TRUE(p.match("gr\xc3\x9f\xc3\xb6" "e"));
+	EXPECT_TRUE(p.match("gr\xc3\x9f" "e"));
+	EXPECT_FALSE(p.match("gre"));
 }
 
 TEST(ZPattern, ZshGlobtestsKsh) {

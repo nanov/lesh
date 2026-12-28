@@ -572,17 +572,20 @@ bool numeric_before(std::string_view a, std::string_view b) noexcept {
 	return a.size() - i < b.size() - j;
 }
 
-// `(#i)/USR/BIN`: zsh's case flags hold for the rest of the word, and the walk
-// matches one component at a time, so each later one gets the flag of its own
+// `(#i)/USR/BIN`: zsh's case flags and `(#aN)` hold for the rest of the word, and
+// the walk matches one component at a time, so each later one gets them as its own
 // (#486). A component of flags alone names nothing and goes.
 std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view pattern) {
 	tl::small_string word;
 	char flag = 0;
+	std::string_view errors;
 	for (size_t at = 0; at < pattern.size();) {
 		size_t end = pattern.find('/', at);
 		end = end == std::string_view::npos ? pattern.size() : end;
 		std::string_view component = pattern.substr(at, end - at);
 		char after = flag;
+		std::string_view errors_after = errors;
+		int depth = 0;  // a group's flags end with it
 		bool only_flags = !component.empty();
 		for (size_t i = 0; i < component.size();) {
 			size_t close = std::string_view::npos;
@@ -590,25 +593,78 @@ std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view patt
 				close = component.find(')', i);
 			if (close == std::string_view::npos) {
 				only_flags = false;
+				depth += component[i] == '(' ? 1 : component[i] == ')' ? -1 : 0;
 				i += component[i] == '\\' ? 2 : 1;
 				continue;
 			}
-			for (const char c : component.substr(i + 2, close - i - 2))
+			for (size_t k = i + 2; k < close && depth <= 0; ++k) {
+				const char c = component[k];
 				if (c == 'i' || c == 'I' || c == 'l')
 					after = c;
+				if (c == 'q')
+					break;
+				if (c == 'a') {
+					const size_t digits = component.find_first_not_of("0123456789", k + 1);
+					errors_after = component.substr(k + 1, digits - k - 1);
+				}
+			}
 			i = close + 1;
 		}
 		if (!only_flags || (at == 0 && end == pattern.size())) {
-			if (flag != 0 && flag != 'I' && !component.empty() && component != "**" && component != "***")
-				word.append("(#").append(std::string_view{&flag, 1}).push_back(')');
+			if (!component.empty() && component != "**" && component != "***" &&
+			    component != "." && component != "..") {
+				if (flag != 0 && flag != 'I')
+					word.append("(#").append(std::string_view{&flag, 1}).push_back(')');
+				if (!errors.empty() && errors != "0")
+					word.append("(#a").append(errors).push_back(')');
+			}
 			word.append(component);
 		}
 		flag = after;
+		errors = errors_after;
 		if (end < pattern.size())
 			word.push_back('/');
 		at = end + 1;
 	}
 	return intern(blocks, word.view());
+}
+
+// The errors of `(#aN)` are counted over the whole pathname, where the walk allows
+// them to each component. What a `**` stands for has none.
+[[gnu::cold]] bool within_errors(std::string_view pattern, std::string_view path,
+                                 uint8_t dialect) noexcept {
+	uint32_t errors = 0;
+	const auto take = [](std::string_view& from, bool last) {
+		if (last) {
+			while (from.ends_with('/'))
+				from.remove_suffix(1);
+			const size_t slash = from.rfind('/');
+			const std::string_view one = from.substr(slash == std::string_view::npos ? 0 : slash + 1);
+			from.remove_suffix(one.size());
+			return one;
+		}
+		while (from.starts_with('/'))
+			from.remove_prefix(1);
+		const std::string_view one = from.substr(0, from.find('/'));
+		from.remove_prefix(one.size());
+		return one;
+	};
+	for (bool last = false;;) {
+		const std::string_view component = take(pattern, last);
+		if (component.empty())
+			return true;
+		if (component == "**" || component == "***") {
+			if (last)
+				return true;
+			last = true;
+			continue;
+		}
+		const std::string_view name = take(path, last);
+		if (needs_extended(component, dialect))
+			if (const extended_pattern* const e = extended_cached(component, dialect);
+			    e != nullptr && !e->counts_errors(name, errors))
+				return false;
+	}
 }
 
 // The walk. `dialect` is the matcher's, `q` zsh's qualifiers and `exclusion`
@@ -634,11 +690,14 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	if (pattern.empty()) [[unlikely]]
 		return q != nullptr;  // `(N)` alone: no file has no name
 
+	bool approximate = false;
 	if ((dialect & pattern_extended) != 0) {
 		const size_t flag = pattern.find("(#");
 		if (flag != std::string_view::npos && pattern.find('/', flag) != std::string_view::npos)
-			[[unlikely]]
+			[[unlikely]] {
 			pattern = carry_case_flag(blocks, pattern);
+			approximate = pattern.find("(#a", flag) != std::string_view::npos;
+		}
 	}
 
 	const auto names_dialect = static_cast<uint8_t>(
@@ -836,6 +895,14 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 		out.truncate(kept);
 	}
 
+	if (approximate) [[unlikely]] {
+		size_t kept = base;
+		for (size_t i = base; i < out.size(); ++i)
+			if (within_errors(pattern, out[i], dialect))
+				out[kept++] = out[i];
+		out.truncate(kept);
+	}
+
 	if (exclusion != nullptr) [[unlikely]] {
 		size_t kept = base;
 		for (size_t i = base; i < out.size(); ++i)
@@ -900,22 +967,43 @@ bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
 		return expand_walk(blocks, pattern, quote_removed, out, keep_unmatched, flags, 0,
 		                   nullptr, nullptr, false);
 	const extended_pattern* exclusion = nullptr;
+	bool excludes = false;  // `a~*b` is a pattern where `a~b` is text
 	if ((dialect & pattern_extended) != 0) {
 		const size_t tilde = exclusion_at(pattern);
 		if (tilde != std::string_view::npos) {
+			const std::string_view whole = pattern;
 			exclusion = extended_cached(pattern.substr(tilde + 1), dialect);
+			for (size_t i = tilde + 1; i < whole.size() && !excludes; ++i) {
+				excludes = std::string_view{"*?[(<^#"}.find(whole[i]) != std::string_view::npos;
+				i += whole[i] == '\\' ? 1 : 0;
+			}
 			pattern = pattern.substr(0, tilde);
 		}
 	}
 	return expand_walk(blocks, pattern, quote_removed, out, keep_unmatched, flags, dialect,
-	                   qualifiers, exclusion, qualifiers != nullptr);
+	                   qualifiers, exclusion, qualifiers != nullptr || excludes);
 }
 
 bool glob_pattern_bad(std::string_view pattern, uint8_t dialect) noexcept {
+	bool groups = zsh_opt::shell_flags == nullptr ||
+		(*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::shglob)) == 0;
+	int depth = 0;
+	bool crosses = false;  // a group holds a `/`, which zsh has for `(x/)#` alone
 	for (size_t i = 0; i < pattern.size(); ++i) {
 		if (pattern[i] == '\\') {
 			++i;
 			continue;
+		}
+		if (pattern[i] == '~' && depth == 0 && (dialect & pattern_extended) != 0)
+			groups = false;  // what is excluded is asked of the whole pathname
+		if (groups) {
+			depth += pattern[i] == '(' ? 1 : pattern[i] == ')' && depth > 0 ? -1 : 0;
+			crosses |= depth > 0 && pattern[i] == '/';
+			if (crosses && depth == 0) {
+				if (pattern.substr(i + 1, 1) != "#")
+					return true;
+				crosses = false;
+			}
 		}
 		if (pattern[i] != '[')
 			continue;
