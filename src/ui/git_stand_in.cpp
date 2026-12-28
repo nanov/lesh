@@ -151,7 +151,7 @@ bool copy_settings(std::string_view answer, tl::small_string& into) {
 
 } // namespace
 
-git_stand_ins::~git_stand_ins() {
+void git_stand_ins::clear() noexcept {
 	if (_owner == ::getpid())
 		for (entry& one : _entries)
 			remove(one);

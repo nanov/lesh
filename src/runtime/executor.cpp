@@ -11118,6 +11118,7 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	                                     !_state.keeps_line_editing_off(tty))
 		(void)::tcsetattr(tty, TCSADRAIN, _state.shell_modes());
 	char* const argv0 = renamed_argv0(argv[0], opts);
+	_state.cooperation().on_exec();
 	const int failure = search_and_exec(argv.data(),
 	                                   opts.clear_environment ? empty_environment
 	                                                          : _state.environment_block(),

@@ -1015,6 +1015,11 @@ public:
 	// next prompt, so a split opened while `cd x && make` runs opens in `x`.
 	void report_directory(std::string_view pwd) noexcept;
 
+	void before_exec() noexcept {
+		if (_shell != nullptr)
+			_shell->before_exec();
+	}
+
 	// --- Rendering -----------------------------------------------------------
 
 	// Lays out and blits. `previous` is kept here, and a full repaint is what
@@ -2285,6 +2290,8 @@ public:
 	void on_directory_changed(std::string_view pwd) noexcept override {
 		_loop->report_directory(pwd);
 	}
+
+	void on_exec() noexcept override { _loop->before_exec(); }
 
 private:
 	event_loop* _loop;

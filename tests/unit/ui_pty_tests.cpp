@@ -309,6 +309,7 @@ public:
 		// to drain, and its own inherited copy of the master kept the pty open.
 		::fcntl(_master, F_SETFD, FD_CLOEXEC);
 		const std::string home_path = home.path();
+		const std::string& temporary = _temporary.dir();
 		_child = ::fork();
 		if (_child == 0) {
 			// `login_tty` and not setsid-plus-ioctl by hand: it makes this process
@@ -320,6 +321,8 @@ public:
 			if (::login_tty(_slave) != 0)
 				::_exit(120);
 			::setenv("HOME", home_path.c_str(), 1);
+			// Most of these shells end by SIGKILL and leave their folders for git.
+			::setenv("TMPDIR", temporary.c_str(), 1);
 			// A null `term` leaves TERM UNSET in the child (#393).
 			if (term != nullptr)
 				::setenv("TERM", term, 1);
@@ -693,6 +696,9 @@ public:
 	[[nodiscard]] const std::string& seen() const noexcept { return _seen; }
 
 	// The terminal goes away: the master closes.
+	// Its `$TMPDIR`.
+	[[nodiscard]] const std::string& temporary() const { return _temporary.dir(); }
+
 	void hang_up() {
 		::close(_master);
 		_master = -1;
@@ -796,6 +802,7 @@ private:
 
 	bool _reported_deadline = false;
 	bool _told_what_runs = false;
+	lesh::testing::temp_path _temporary;
 	int _master = -1;
 	int _slave = -1;
 	pid_t _child = -1;
@@ -1444,6 +1451,54 @@ TEST(UiPtyGitMarks, ATrapSetByTheLineThatEndsTheQuestionDoesNotHearOfIt) {
 			shell.type(":\r");
 		}
 		EXPECT_EQ(shell.count_of("trapped"), 0u) << shell.seen();
+	}
+}
+
+TEST(UiPtyGitMarks, OutsideARepositoryThereIsNoMarkAndNoHarm) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in;
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/none\r");
+		for (int i = 1; i <= 3; ++i) {
+			shell.type("echo a''t-" + std::to_string(i) + "\r");
+			ASSERT_TRUE(shell.wait_for("at-" + std::to_string(i))) << shell.seen();
+		}
+		EXPECT_EQ(in.asked(), 0u);
+	}
+}
+
+// The folders of git_stand_in.h.
+TEST(UiPtyGitMarks, AnExecLeavesNoFolderAndAFailedOneKeepsTheMark) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in;
+		std::ofstream{in.home.path() + "/forbidden"} << "x";
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		const auto folders = [&] { return std::distance(std::filesystem::directory_iterator{shell.temporary()}, {}); };
+		ASSERT_TRUE(shell.wait_until_editing());
+		std::size_t from = shell.uncoloured().size();
+		shell.type("cd ~/repo\r");
+		std::size_t asked = 0;
+		bool changed = false;
+		for (const char* line : {"exec nosuchcommand\r", "exec ~/forbidden\r", "( exec /usr/bin/true )\r"}) {
+			ASSERT_TRUE(in.wait_until_asked(shell, ++asked)) << line << shell.seen();
+			in.open_the_gate();
+			ASSERT_TRUE(wait_behind(shell, from, changed ? "MARK>" : "CLEAN>")) << line << shell.seen();
+			EXPECT_EQ(folders(), 1) << line;
+			changed = !changed;
+			std::ofstream{in.home.path() + "/repo/file"} << (changed ? "two\n" : "one\n");
+			from = shell.uncoloured().size();
+			shell.type(line);
+		}
+		// With the question still open.
+		ASSERT_TRUE(in.wait_until_asked(shell, ++asked)) << shell.seen();
+		shell.type("exec /bin/sh -c 'echo ot''her; read x'\r");
+		ASSERT_TRUE(shell.wait_for("other")) << shell.seen();
+		EXPECT_EQ(folders(), 0);
 	}
 }
 

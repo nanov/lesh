@@ -97,6 +97,9 @@ public:
 	// closed. The session hands the host and the colour depth to the builtin
 	// context (#433). Called from the loop's turn, at most a few times a
 	// session; the default ignores it, as every fake in the loop's tests does.
+	// An `exec` comes next (`cooperation::on_exec`).
+	virtual void before_exec() noexcept {}
+
 	// `zle reset-prompt` (#488): the prompts made again, now.
 	virtual void render_prompt() {}
 

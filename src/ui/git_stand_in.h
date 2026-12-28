@@ -25,6 +25,9 @@
 // includes other files, or lies where a look could wait, is asked for every time. An old
 // copy could show an old setting; it can start nothing.
 //
+// The folders go with the shell, before an `exec` too; a shell that a signal ends at
+// once, as SIGKILL does, leaves its own behind.
+//
 // Needs git 2.26.
 
 #include "leshtl/small_string.h"
@@ -73,7 +76,7 @@ public:
 	explicit git_stand_ins(local_paths& paths, temporary_fn temporary = nullptr,
 	                       const void* userdata = nullptr) noexcept
 		: _paths(&paths), _temporary(temporary), _userdata(userdata) {}
-	~git_stand_ins();
+	~git_stand_ins() { clear(); }
 	git_stand_ins(const git_stand_ins&) = delete;
 	git_stand_ins& operator=(const git_stand_ins&) = delete;
 
@@ -89,6 +92,8 @@ public:
 	static void use(std::string_view directory, lua::run_spec& run);
 	// Git did not like it: somebody may have cleaned up.
 	void forget(std::string_view directory) noexcept;
+	// All of them. The next question makes another.
+	void clear() noexcept;
 
 private:
 	struct entry {

@@ -173,6 +173,10 @@ public:
 	// the line editor's has nobody to tell, and a forked child's no-op host is
 	// what keeps a `( cd x )` from reporting a directory its parent is not in.
 	virtual void on_directory_changed(std::string_view pwd) noexcept { (void)pwd; }
+
+	// `exec` IS ABOUT TO REPLACE THE PROCESS (#518), so no destructor will run: what the
+	// host has on disk goes now. The exec may still fail, and then the host goes on.
+	virtual void on_exec() noexcept {}
 };
 
 // The non-interactive answer, and the default every `shell_state` starts with.

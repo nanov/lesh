@@ -581,6 +581,7 @@ private:
 	// Its two halves: what every way out of a command settles, and the prompts.
 	void command_boundary();
 	void render_prompt() override;
+	void before_exec() noexcept override;
 	void show_prompt();
 	void settle_right_prompt();
 	void fill_prompt_facts();
@@ -1606,6 +1607,13 @@ void session::take_git(const lua::run_outcome* outcome) {
 	show_prompt();
 	_loop.prompt_changed();
 	reconcile_prompt_timer();
+}
+
+// Should the exec fail, the next prompt asks again.
+void session::before_exec() noexcept {
+	stop_git();
+	_git_anew = true;
+	_stand_ins.clear();
 }
 
 // Nothing of a question outlives the prompt it was asked for.
@@ -2890,6 +2898,7 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	_state.set_shell_modes(nullptr);
 	if (!exits) {
 		std::fflush(nullptr);
+		_stand_ins.clear();
 		struct sigaction dies {};
 		dies.sa_handler = SIG_DFL;
 		(void)::sigaction(SIGHUP, &dies, nullptr);
