@@ -5,6 +5,7 @@
 
 #include "runtime/diagnostic.h"
 #include "runtime/nul_values.h"
+#include "substrate/collate.h"
 #include "runtime/option_word.h"
 #include "runtime/escape.h"
 #include "runtime/output_sink.h"
@@ -867,15 +868,28 @@ struct test_failure {
 	bool leftover = false;
 };
 
+// The message of a `-v` whose subscript met an error zsh ends the evaluation for;
+// it is already reported.
+constexpr char kTestAborted[] = "";
+
 // The shell a running `test` asks: `-v`, which dash does not have, and zsh's
 // readings of an operator with no operand. Set for the one call.
-const shell_state* t_test_shell = nullptr;
+shell_state* t_test_shell = nullptr;
 bool t_test_zsh = false;
 
 // `-v NAME` and `-v NAME[SUBSCRIPT]`.
-bool test_variable(const shell_state& state, std::string_view text) {
+bool test_variable(shell_state& state, std::string_view text, test_failure& fail) {
 	if (text.empty())
 		return false;
+	if (t_test_zsh && !shell_name::is(text)) [[unlikely]] {
+		bool aborted = false;
+		const bool set = state.is_variable_set(text, aborted);
+		if (aborted)
+			fail.message = kTestAborted;
+		return set;
+	}
+	if (text == "_" && t_test_zsh)
+		return true;
 	std::string_view name = text;
 	std::string_view subscript;
 	if (const size_t open = text.find('['); open != std::string_view::npos) {
@@ -913,11 +927,11 @@ bool test_variable(const shell_state& state, std::string_view text) {
 	if (subscript == "@" || subscript == "*")
 		return array || state.lookup(name, ignored);
 	arithmetic_result r;
-	evaluate_into(key(subscript), const_cast<shell_state&>(state), state.arithmetic_mode(), r);
+	evaluate_into(key(subscript), state, state.arithmetic_mode(), r);
 	if (!r.ok)
 		return false;
 	const bool ksh = state.opts().on(zsh_opt::opt::ksharrays);
-	const bool scalar = !array && !t_test_zsh && state.lookup(name, ignored);
+	const bool scalar = !array && state.lookup(name, ignored);
 	if (!array && !scalar)
 		return false;
 	const int64_t subscript_at = zsh_opt::subscript_index(r.value, ksh);
@@ -1016,7 +1030,7 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 		return isatty(static_cast<int>(fd)) == 1;
 	}
 	if (op == "-v")
-		return test_variable(*t_test_shell, text);
+		return test_variable(*t_test_shell, text, fail);
 	if (op == "-o")
 		return is_bash_option_on(*t_test_shell, text);
 	// -h and -L ask about the LINK, so they must not follow it; everything else
@@ -1190,6 +1204,9 @@ struct test_parser {
 	test_failure fail;
 	// Open parentheses. See kMaxTestNesting.
 	int depth = 0;
+	// The operand here is read for its form alone: `-v` evaluates a subscript, and
+	// zsh leaves that out as `||` would.
+	bool settled = false;
 
 	[[nodiscard]] std::string_view peek() const {
 		return at < count ? std::string_view{args[at]} : std::string_view{};
@@ -1202,7 +1219,9 @@ struct test_parser {
 			++at;
 			// Not short-circuited: `test x -o BADOP y` must still report the operator,
 			// and POSIX gives `test` no lazy evaluation to hide an error behind.
+			const bool outer = std::exchange(settled, settled || value);
 			const bool right = parse_and();
+			settled = outer;
 			value = value || right;
 		}
 		return value;
@@ -1212,7 +1231,9 @@ struct test_parser {
 		bool value = parse_negation();
 		while (!fail.message && peek() == "-a") {
 			++at;
+			const bool outer = std::exchange(settled, settled || !value);
 			const bool right = parse_negation();
+			settled = outer;
 			value = value && right;
 		}
 		return value;
@@ -1273,7 +1294,7 @@ struct test_parser {
 		    !(t_test_zsh && (next == "-a" || next == "-o"))) {
 			const std::string_view op = peek();
 			at += 2;
-			return test_unary(op, args[at - 1], fail);
+			return !(settled && op == "-v" && t_test_zsh) && test_unary(op, args[at - 1], fail);
 		}
 		char* const left = args[at++];
 		if (!done() && is_test_binary(peek()) && at + 1 < count) {
@@ -1360,6 +1381,8 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 	}
 
 	if (fail.message != nullptr) {
+		if (fail.message == kTestAborted)
+			return {1, control_flow::exit_shell, 1, failure_kind::aborts};
 		// zsh's words for operands left over, `(eval):[:1: too many arguments`.
 		if (zsh_words && fail.leftover)
 			report_zsh(invoked_as, "too many arguments");
@@ -2875,6 +2898,90 @@ builtin_result set_array_operand(shell_state& state, char** argv) {
 	return {0};
 }
 
+builtin_result builtin_set(shell_state& state, char** argv);
+
+// zsh's `s` and `A` in the option words of `set`, `cur` before the first word that
+// has one: `s` sorts the operands, downwards after a `+`, and `-A name`, or
+// `-Aname`, gives them to an Array. The other letters are set's own.
+[[gnu::cold]] builtin_result set_sorted(shell_state& state, char** argv, char** cur) {
+	tl::vector<tl::string> words;
+	char** at = cur + 1;
+	char order = 0;
+	char array = 0;
+	const char* name = nullptr;
+	bool separator = false;
+	for (; *at != nullptr && ((*at)[0] == '-' || (*at)[0] == '+') && name == nullptr; ++at) {
+		const std::string_view word{*at};
+		if (word.size() == 1 || word == "--") {
+			separator = true;
+			++at;
+			break;
+		}
+		tl::string rest;
+		rest.push_back(word[0]);
+		for (const char* c = *at + 1; *c != '\0'; ++c) {
+			if (*c == 's') {
+				order = word[0];
+			} else if (*c == 'A') {
+				array = word[0];
+				name = c[1] != '\0' ? c + 1 : at[1] != nullptr ? *++at : "";
+				break;
+			} else if (*c == 'o') {
+				rest.append(c);
+				if (c[1] == '\0' && at[1] != nullptr) {
+					words.push_back(std::move(rest));
+					rest.assign(*++at);
+				}
+				break;
+			} else {
+				rest.push_back(*c);
+			}
+		}
+		if (rest.size() > 1)
+			words.push_back(std::move(rest));
+	}
+	if (!words.empty()) {
+		tl::vector<char*> options;
+		options.push_back(argv[0]);
+		for (const tl::string& word : words)
+			options.push_back(const_cast<char*>(word.c_str()));
+		options.push_back(nullptr);
+		if (const builtin_result result = builtin_set(state, options.data());
+		    result.status != 0 || result.flow != control_flow::normal)
+			return result;
+	}
+	tl::vector<char*> operands;
+	for (; *at != nullptr; ++at)
+		operands.push_back(*at);
+	if (order != 0) {
+		const ::locale_t locale = collate::named(collate::sorting_name(
+			[&](std::string_view key, std::string_view& value) { return state.lookup(key, value); }));
+		std::sort(operands.begin(), operands.end(), [&](const char* x, const char* y) {
+			if (order == '+')
+				std::swap(x, y);
+			const std::string_view a = state.argument(x);
+			const std::string_view b = state.argument(y);
+			const int c = locale != nullptr ? collate_values(a, b, locale) : 0;
+			return c != 0 ? c < 0 : a < b;
+		});
+	}
+	const bool given = !operands.empty() || separator;
+	operands.push_back(nullptr);
+	if (name == nullptr) {
+		if (given)
+			state.set_positional(operands.data());
+		return {0};
+	}
+	char sign[] = {array, 'A', '\0'};
+	tl::vector<char*> whole;
+	whole.push_back(argv[0]);
+	whole.push_back(sign);
+	whole.push_back(const_cast<char*>(name));
+	for (char* const operand : operands)
+		whole.push_back(operand);
+	return set_array_operand(state, whole.data());
+}
+
 // Whether an option word holds one of the letters only bash has (#469), which
 // kSet does not name: `set -E`, `set -Eeuo pipefail`.
 bool has_bash_letter(const char* word) {
@@ -3024,6 +3131,9 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 			cur += taken;
 			continue;
 		}
+		if ((state.like_zsh() || state.current_emulation().shell == emulation::ksh) &&
+		    zsh_opt::has_zsh_letter(cur[1], "oAs")) [[unlikely]]
+			return set_sorted(state, argv, cur);
 		if (state.like_zsh() && zsh_opt::has_zsh_letter(cur[1])) [[unlikely]] {
 			const size_t taken = apply_letter_word(state, "set", cur + 1, cur[1][0] == '-');
 			if (taken == 0)
@@ -3184,7 +3294,7 @@ void print_trap(const shell_state& state, int signo, bool include_default) {
 	// zsh's TRAPxxx: the trap is the function, and zsh lists it as `functions`
 	// would.
 	if (sigs.is_function_trap(signo)) {
-		if (signo == 0 && sigs.hidden_from_zsh(signo) && state.like_zsh())
+		if (signo == kExitTrap && state.like_zsh() && !state.substitution_runs_exit_function())
 			return;
 		tl::string text;
 		write_function_text(text, state, state.trap_function_name(signo).view());

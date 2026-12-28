@@ -25,3 +25,12 @@ rm -r $d
 
 --- numbers of the same value in names
 LC_ALL=C; : > 0 > 00 > 000 > 0-0 > 1 > 01 > 001 > 0x > 00x > a0 > a00a > a01b > a1a; print *(n); print *(On); setopt numericglobsort; print *
+
+--- a / inside a group is a bad pattern (#347)
+for p in '(*/|)' '(*/)f' 'd(/|)' '(a|b/)c' '(*/|)f(N)' 'd/(e|f/x)'; do ( eval "echo $p" ); echo $?; done; setopt nonomatch; ( eval 'echo (*/|)f' ); echo $?
+
+--- which nobadpattern leaves as it is
+setopt nobadpattern; echo (*/|)f x[a
+
+--- but not one that is quoted, in a condition or excluded
+[[ d/e == (*/|)e ]]; echo $?; echo '(d/e)' \(d/e\); setopt extendedglob; ( echo d/e~(*/|)e ); echo $?

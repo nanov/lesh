@@ -63,12 +63,26 @@ struct counters {
 [[nodiscard]] int load_file(lua_State* L, const tl::small_string& path,
                             std::string_view cache_dir, std::string_view chunkname);
 
-// `require`'s half. Searches `<module_root>/<name>.lua`, then
-// `<module_root>/<name>/init.lua` (dots in `name` are directory separators),
-// through the cache. Returns 0 with the chunk pushed and `resolved` set; -1 with
-// nothing pushed when no file matched; or a load status with a message pushed.
-[[nodiscard]] int load_module(lua_State* L, std::string_view module_root, std::string_view name,
-                              std::string_view cache_dir, tl::small_string& resolved);
+// What `load_module` works in: the two paths a name may have, the entry's, the
+// chunk's name and the entry's bytes. The runtime keeps one for the loads after
+// startup (`lesh.lazy`, #282), so a `require` that hits allocates nothing here.
+// Not mmap: a 44 KB entry takes 17 us to read into the kept buffer and 24 mapped.
+struct module_buffers {
+	tl::small_string first;
+	tl::small_string second;
+	tl::small_string entry;
+	tl::small_string name;
+	tl::small_string bytes;
+	bool in_use = false;
+};
+
+// `require`'s half. Searches `<config_dir>/lua/<name>.lua`, then
+// `<config_dir>/lua/<name>/init.lua` (dots in `name` are directory separators),
+// through the cache. Returns 0 with the chunk pushed; -1 with nothing pushed
+// when no file matched, `in.first` and `in.second` the paths tried; or a load
+// status with a message pushed.
+[[nodiscard]] int load_module(lua_State* L, std::string_view config_dir, std::string_view name,
+                              std::string_view cache_dir, module_buffers& in);
 
 // The whole of a regular file. False when it cannot be read.
 [[nodiscard]] bool read_file(const tl::small_string& path, tl::small_string& out);

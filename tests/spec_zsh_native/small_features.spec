@@ -311,3 +311,11 @@ ARGV0=p sh -c 'echo $0' | cat; ARGV0=p sh -c 'echo $0' & wait; x=$(ARGV0=s sh -c
 
 --- A=1 ARGV0=t B=2 /bin/sh -c 'echo $0 $A $B ${ARGV0-unset}'; ARGV0= sh -
 A=1 ARGV0=t B=2 /bin/sh -c 'echo $0 $A $B ${ARGV0-unset}'; ARGV0= sh -c 'echo "[$0]"'; ARGV0=y nosuch-cmd; echo $?
+
+--- $- under extendedglob (#319)
+setopt extendedglob; echo ${-/f}
+
+--- getopts starts the word again after OPTIND=1 [divergence: zsh keeps its place among the letters of the word and gives b, where its manual and POSIX have OPTIND name the word to begin at]
+set -- -ab; getopts ab o; OPTIND=1; getopts ab o; echo $o $OPTIND
+=== expect
+a 1

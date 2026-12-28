@@ -262,6 +262,11 @@ The ranges overlap on every row, so the engine stays on. What it buys: a fuzzy
 scorer over 5,000 candidates took 5.05 ms interpreted and 0.30 ms under
 `lesh.jit`, 17 times faster.
 
+`S(a, b)` in a reactor's `run` was slow because it was interpreted (#311): 226 ns
+for a run that emits one span, against 62 with a style kept outside. Compiled it is
+64 against 58, and 79 with three arguments, so no path of its own was built for one
+to three arguments. The typed prompt set went from 2.9 to 0.9 µs.
+
 **A compiled function may wait.** #261 asked whether `lesh.jit` must refuse a
 function that yields or parks a fiber, or whether the waits must raise inside a
 trace. Neither is needed. Every wait (`lesh.sleep`, `job:wait`, `lesh.run`,
@@ -289,6 +294,20 @@ The first call costs the same. Compiling costs 80,000 to 250,000 instructions
 once per callback (15 to 50 µs), after some 60 loop iterations or 110 calls, and
 64 to 96 KB of memory for the first one. The worst steady loss is 70
 instructions a call. Startup did not change (`tools/vitals.py`).
+
+**The collector and a config load** (#279, #282). Collecting took 6 to 10 % of the
+instructions of init.lua's load and 11 to 14 % of its time (20 µs of 174 for 70
+lines, 65 to 95 of 460 to 630 for 1,800). So the collector waits until the load is over
+or has allocated 8 MB, whichever is first; from there it runs as usual, and a load
+that builds garbage without end stays bounded. A reload gains next to nothing.
+
+LuaJIT collects only while Lua allocates, so in a shell without Lua keys or hooks a
+config's tables would stay for the session. The session collects them as idle work
+behind the prompt, one `LUA_GCSTEP` of 16 KB at a time, and is idle again when the
+cycle is over. 1,800 lines: 644 KB before, 276 after, in 7 slices of at most
+60 µs (0.2 ms with 14 MB alive), 1.3 M instructions in all. Below 384 KB nothing is
+collected: a small config leaves 40 KB, and a cycle costs 0.3 M instructions, 1.5 %
+of such a shell's start.
 
 **Ctrl-C and the reactors' deadline stop Lua, compiled or not** (#423). LuaJIT is
 built with `LUAJIT_ENABLE_CHECKHOOK`: every compiled loop reads the hook mask
@@ -653,8 +672,16 @@ metatable. The names do not overlap.
   collector's work during startup, but init.lua is arbitrary code: a loop that
   builds strings, a plugin that parses a large file or a config that never
   returns would keep every piece of garbage alive until loading ends, so the
-  shell's memory would depend on what the user wrote. The collector runs
-  normally at every stage (owner, 2026-12-17).
+  shell's memory would depend on what the user wrote (owner, 2026-12-17).
+  Amended on 2026-12-20: it may wait within a budget, see "The collector and a
+  config load".
+- **`lesh.defer(fn)`**, a function run behind the first prompt (#282). Measured
+  with a module of 1,000 lines, in release: the first prompt comes as early with
+  `lesh.lazy` (2.47 ms against 2.55, and 2.72 with a plain `require`; with five
+  such modules 2.58, 2.57 and 3.25). `lesh.defer` would spend 2.0 M instructions a
+  module in every shell, `lesh.lazy` 0.07 M until the module is wanted and then
+  0.2 ms on that key. What has no trigger can wait in
+  `lesh.async(function() lesh.sleep(0) ... end)`, which does the same.
 - **`lesh.exec` as the name for running a program** (Rex's `rex.exec`, Go's
   `os/exec`, Node's `exec`). In a shell, `exec` already means replacing the
   shell (`exec zsh`) or redirecting its own descriptors (`exec 2>log`), so

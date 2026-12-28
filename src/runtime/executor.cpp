@@ -4121,18 +4121,20 @@ void tree_walking_executor::echo_if_verbose(std::string_view unit, bool enabled)
 			return;
 		}
 	}
-	if (n.kind == syntax::node_kind::conditional && n.aux != 0) {
-		const std::string_view word = t.text_of_token(t.token_at(n.aux));
-		const syntax::token& next = t.token_at(n.aux + 1);
+	const bool stopped = n.kind == syntax::node_kind::conditional && (n.aux & syntax::cond_stopped_at) != 0;
+	if (n.kind == syntax::node_kind::conditional && n.aux != 0 && !stopped) {
+		const uint32_t at_word = n.aux & ~syntax::cond_after_whole;
+		const std::string_view word = t.text_of_token(t.token_at(at_word));
+		const syntax::token& next = t.token_at(at_word + 1);
 		// A lone dash is not the parser's to refuse there, and says less.
-		const bool alone = word == "-" && (next.kind != syntax::token_kind::word ||
-		                                   t.text_of_token(next) == "]]");
-		state.set_command_origin(t, t.token_at(n.aux).offset);
+		const bool alone = at_word != n.aux ||
+			(word == "-" && (next.kind != syntax::token_kind::word || t.text_of_token(next) == "]]"));
+		state.set_command_origin(t, t.token_at(at_word).offset);
 		report_zsh({}, "%scondition expected: %.*s", alone ? "" : "parse error: ",
 		           static_cast<int>(word.size()), word.data());
 		return;
 	}
-	uint32_t near = n.last_token;
+	uint32_t near = stopped ? n.aux & ~syntax::cond_stopped_at : n.last_token;
 	// A loop whose body is missing: the word that is not one.
 	if (n.error == syntax::parse_error::missing_terminator && near + 1 < t.token_count() &&
 	    (n.kind == syntax::node_kind::for_loop || n.kind == syntax::node_kind::for_arith ||
@@ -5458,6 +5460,11 @@ bool tree_walking_executor::consume_loop_flow(bool& should_break) {
 	return false;
 }
 
+// zsh's error abort leaves a loop with 1, whatever failed in it.
+int tree_walking_executor::left_loop(int status) const noexcept {
+	return _aborting && _state.like_zsh() ? 1 : status;
+}
+
 int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 	const node& self = t[n];
 	if (self.children_count < 2)
@@ -5482,7 +5489,7 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 			cond = run_node(t, t.child_of(self, 0));
 		}
 		if (_exit_requested)
-			return _aborting && _state.like_zsh() ? 1 : cond;
+			return left_loop(cond);
 		if (_flow != control_flow::normal) {
 			bool should_break = false;
 			if (consume_loop_flow(should_break))
@@ -5506,7 +5513,7 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 		status = run_node(t, t.child_of(self, 1));
 		inside.end_iteration(t);
 		if (_exit_requested)
-			return status;
+			return left_loop(status);
 		if (_flow != control_flow::normal) {
 			bool should_break = false;
 			if (consume_loop_flow(should_break)) {
@@ -5636,7 +5643,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		status = run_node(t, t.child_of(self, word_count));
 		inside.end_iteration(t);
 		if (_exit_requested)
-			return status;
+			return left_loop(status);
 		if (_flow != control_flow::normal) {
 			bool should_break = false;
 			if (consume_loop_flow(should_break)) {
@@ -5685,7 +5692,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		status = run_node(t, t.child_of(self, self.children_count - 1));
 		inside.end_iteration(t);
 		if (_exit_requested)
-			return status;
+			return left_loop(status);
 		if (_flow != control_flow::normal) {
 			bool should_break = false;
 			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
@@ -5814,7 +5821,7 @@ byte_read read_select_line(shell_state& state, tl::string& line) {
 		status = run_node(t, t.child_of(self, self.children_count - 1));
 		inside.end_iteration(t);
 		if (_exit_requested)
-			return status;
+			return left_loop(status);
 		if (_flow != control_flow::normal) {
 			bool should_break = false;
 			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
@@ -6068,7 +6075,7 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 		status = run_node(t, t.child_of(self, 0));
 		inside.end_iteration(t);
 		if (_exit_requested)
-			return status;
+			return left_loop(status);
 		if (_flow != control_flow::normal) {
 			bool should_break = false;
 			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
@@ -6113,7 +6120,7 @@ int tree_walking_executor::run_repeat(const tree& t, node_index n) {
 		status = run_node(t, t.child_of(self, 1));
 		inside.end_iteration(t);
 		if (_exit_requested)
-			return status;
+			return left_loop(status);
 		if (_flow != control_flow::normal) {
 			bool should_break = false;
 			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)

@@ -7,30 +7,57 @@ The order file puts them side by side. The list is what the scripts below reach,
 in the order they first reach it, and after them what a prompt reaches: a start
 with a small init.lua, a few keys, one command (#354).
 
+The functions come from a build of its own, the `order` preset: the release build
+in which each function reports its first call (tools/function_trace.c). The report
+is put in after inlining, so the functions are the release binary's own.
+
+  cmake --preset release && cmake --build --preset release
+  cmake --preset order && cmake --build --preset order --target lesh
+  python3 tools/order_file.py
+
+The list is mended, not written anew: a function that is missing goes behind the one
+that was reached before it, a name that is gone goes away, and the others stay, those
+that no run reaches any more among them. For some functions report nothing: assembly
+(the stubs of src/lazy_libsystem.c, LuaJIT's interpreter) and what the compiler adds
+by itself. Of the latter, a file's initializers all run, so a new one goes to the
+front, and a thunk is known again when its class's layout has changed its name. A new
+stub or thunk is not found.
+
 The constants that `lesh -c true` reads go side by side too, first in their
 sections (#418): spread over the file, they cost a page fault each, and how many
 changed with every few KB of code added anywhere. The tables go into the order
 file by name. The linker orders no string literals, but it keeps equal ones once,
 where the first object has them: src/start_strings.cpp, first in the release
-link, says each of them. That part takes about a minute.
+link, says each of them. Only `--constants` looks for them again, which takes
+about a minute and needs lldb (`xcrun lldb`) and with it macOS's Developer Mode.
+Without it the tables in the list and the strings stay as they are.
 
-  cmake --build --preset release && python3 tools/order_file.py
-
-needs lldb (`xcrun lldb`) and a release binary with its symbols. A name that no
-longer exists is ignored by the linker, so a stale list costs page faults and
-nothing else: run this when startup has moved, not on every change.
+A name that no longer exists is ignored by the linker, so a stale list costs page
+faults and nothing else: run this when startup has moved, not on every change.
 """
+import argparse
 import bisect
+import fcntl
 import os
+import re
+import select
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 from pathlib import Path
+
+import memory_guard
 
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "build" / "release" / "lesh"
+TRACED = ROOT / "build" / "order" / "lesh"
 ORDER = ROOT / "src" / "lesh.order"
 STRINGS = ROOT / "src" / "start_strings.cpp"
+
+IMAGE = 0x100000000
 
 # First what every start does, then what ordinary scripts do.
 SCRIPTS = [
@@ -84,7 +111,9 @@ lesh.reactor{
 }
 return {}
 """
-KEYS = b"true\recho hi\x7f\x7fx\rexit\r"
+# And the configuration that tools/vitals.py starts with.
+VITALS_LUA = ROOT / "tools" / "vitals_init.lua"
+KEYS = [b"true\r", b"echo hi\x7f\x7fx\r", b"exit\r"]
 
 # Tables of pointers that scripts read (#347), after the ones the trace finds. A
 # page of them is copied and fixed up when it is first read, which costs more
@@ -113,31 +142,6 @@ __ZN4lesh7runtime12_GLOBAL__N_17kHashesE
 __ZN4lesh7runtime11write_hooks12_GLOBAL__N_112kSpecialTiesE
 __ZN4lesh7runtime12_GLOBAL__N_112kOptionTableE
 """.split()
-
-LLDB = r'''
-import lldb
-
-def functions(debugger, argument, result, internal):
-	debugger.SetAsync(False)
-	target = debugger.GetSelectedTarget()
-	points = target.BreakpointCreateByRegex(".", target.GetExecutable().GetFilename())
-	error = lldb.SBError()
-	info = lldb.SBLaunchInfo(open(argument + ".args").read().split("\0"))
-	info.SetEnvironmentEntries(open(argument + ".env").read().split("\0"), False)
-	terminal = open(argument + ".tty").read()
-	if terminal:
-		for fd in (0, 1, 2):
-			info.AddOpenFileAction(fd, terminal, True, True)
-	process = target.Launch(info, error)
-	with open(argument, "w") as out:
-		while process.GetState() == lldb.eStateStopped:
-			thread = process.GetSelectedThread()
-			if thread.GetStopReason() == lldb.eStopReasonBreakpoint:
-				symbol = thread.GetFrameAtIndex(0).GetSymbol()
-				out.write("_" + (symbol.GetMangledName() or symbol.GetName()) + "\n")
-				points.FindLocationByID(thread.GetStopReasonDataAtIndex(1)).SetEnabled(False)
-			process.Continue()
-'''
 
 # The address of every constant that a run reads: the pages of constants are made
 # unreadable, and each read is let through by one step.
@@ -200,10 +204,25 @@ def constants(debugger, argument, result, internal):
 '''
 
 
-def sections():
-	"""Address, size and file offset of the sections with constants."""
+def nm(file):
+	"""Address, type and name of each symbol, by address."""
+	found = []
+	for line in subprocess.run(["nm", "-n", str(file)], check=True, capture_output=True,
+			text=True).stdout.splitlines():
+		address, kind, name = line.split(" ", 2)
+		if address:
+			found.append((int(address, 16), kind, name))
+	return found
+
+
+def code(file):
+	return [(address, name) for address, kind, name in nm(file) if kind in "tT"]
+
+
+def sections(file):
+	"""Address, size and file offset of each section."""
 	found, now = {}, {}
-	for line in subprocess.run(["otool", "-l", str(BINARY)], check=True, capture_output=True,
+	for line in subprocess.run(["otool", "-l", str(file)], check=True, capture_output=True,
 			text=True).stdout.splitlines():
 		word, _, value = line.strip().partition(" ")
 		now[word] = value.strip()
@@ -224,19 +243,14 @@ def constants(tmp):
 		"-o", "command script add -f constants.constants constants",
 		"-o", f"constants {reads}", str(BINARY)],
 		check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-	symbols = []
-	for line in subprocess.run(["nm", "-n", str(BINARY)], check=True, capture_output=True,
-			text=True).stdout.splitlines():
-		address, _, name = line.split(" ", 2)
-		if address:
-			symbols.append((int(address, 16), name))
-	addresses = [address for address, _ in symbols]
-	base, size, offset = sections()["__TEXT", "__cstring"]
+	symbols = nm(BINARY)
+	addresses = [address for address, _, _ in symbols]
+	base, size, offset = sections(BINARY)["__TEXT", "__cstring"]
 	text = BINARY.read_bytes()[offset:offset + size]
 	tables, strings = {}, {}
 	for address in map(int, reads.read_text().split()):
 		if not base <= address < base + size:
-			tables[symbols[bisect.bisect_right(addresses, address) - 1][1]] = None
+			tables[symbols[bisect.bisect_right(addresses, address) - 1][2]] = None
 			continue
 		# strlen and its like read 16 bytes at once, from before the string.
 		at = address - base
@@ -267,53 +281,121 @@ def write_strings(strings):
 		+ "};\n\n} // namespace\n")
 
 
-def reached(arguments, tmp, terminal=""):
-	module, names = tmp / "functions.py", tmp / "names"
-	module.write_text(LLDB)
-	(tmp / "names.args").write_text("\0".join(arguments))
-	(tmp / "names.tty").write_text(terminal)
-	(tmp / "names.env").write_text("\0".join([
-		"PATH=/usr/bin:/bin", "TERM=xterm-256color", "LANG=en_US.UTF-8", f"HOME={tmp}",
-		f"XDG_CONFIG_HOME={tmp}", f"XDG_CACHE_HOME={tmp}", f"XDG_DATA_HOME={tmp}"]))
-	subprocess.run(["xcrun", "lldb", "-b",
-		"-o", f"command script import {module}",
-		"-o", "command script add -f functions.functions functions",
-		"-o", f"functions {names}", str(BINARY)],
-		check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-	return names.read_text().splitlines()
+def environment(tmp, trace):
+	return {
+		"PATH": "/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "en_US.UTF-8", "HOME": str(tmp),
+		"XDG_CONFIG_HOME": str(tmp), "XDG_CACHE_HOME": str(tmp), "XDG_DATA_HOME": str(tmp),
+		"LESH_FUNCTION_TRACE": str(trace)}
 
 
-def reached_at_a_prompt(tmp):
-	(tmp / "lesh").mkdir(exist_ok=True)
-	(tmp / "lesh" / "init.lua").write_text(INIT_LUA)
-	(tmp / "lesh" / "lua").mkdir(exist_ok=True)
+def run_script(script, tmp, trace):
+	subprocess.run([TRACED, "-c", script], env=environment(tmp, trace), stdin=subprocess.DEVNULL,
+		stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, timeout=30)
+
+
+def run_prompt(init, tmp, trace):
+	(tmp / "lesh" / "lua").mkdir(parents=True, exist_ok=True)
+	(tmp / "lesh" / "init.lua").write_text(init)
 	(tmp / "lesh" / "lua" / "extra.lua").write_text(EXTRA_LUA)
 	ours, theirs = os.openpty()
-	os.write(ours, KEYS)
-	drain = subprocess.Popen(["/bin/cat"], stdin=ours, stdout=subprocess.DEVNULL)
+	fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack("4H", 24, 80, 0, 0))
+	shell = subprocess.Popen([TRACED, "-i"], env=environment(tmp, trace), stdin=theirs,
+		stdout=theirs, stderr=theirs, start_new_session=True,
+		preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+	os.close(theirs)
 	try:
-		return reached(["-i"], tmp, os.ttyname(theirs))
+		# Each line is typed once the shell has said nothing for a while.
+		keys, end = list(KEYS), time.monotonic() + 30
+		while shell.poll() is None:
+			if time.monotonic() > end:
+				raise RuntimeError("the prompt did not end")
+			if select.select([ours], [], [], 0.5)[0]:
+				try:
+					said = os.read(ours, 65536)
+				except OSError:
+					break
+				# What a terminal is asked for last, and every one answers.
+				if b"\x1b[c" in said:
+					os.write(ours, b"\x1b[?62;22c")
+			elif keys:
+				os.write(ours, keys.pop(0))
+		if shell.wait(10) != 0:
+			raise RuntimeError(f"the prompt exited with {shell.returncode}")
 	finally:
-		drain.kill()
-		drain.wait()
-		os.close(theirs)
+		if shell.poll() is None:
+			shell.kill()
+			shell.wait()
 		os.close(ours)
 
 
-def main():
+def reached():
+	"""The functions the runs reach, in the order they first do."""
+	symbols = code(TRACED)
+	addresses = [address for address, _ in symbols]
 	order = {}
-	with tempfile.TemporaryDirectory() as tmp:
-		for script in SCRIPTS:
-			order.update(dict.fromkeys(reached(["-c", script], Path(tmp))))
-		order.update(dict.fromkeys(reached_at_a_prompt(Path(tmp))))
-		tables, strings = constants(Path(tmp))
-	if len(order) < 100:
-		print(f"order_file: only {len(order)} functions seen; is {BINARY} stripped?")
+	with tempfile.TemporaryDirectory() as name:
+		tmp, trace = Path(name), Path(name) / "trace"
+		runs = [lambda script=script: run_script(script, tmp, trace) for script in SCRIPTS]
+		for run in [*runs, lambda: run_prompt(INIT_LUA, tmp, trace),
+				lambda: run_prompt(VITALS_LUA.read_text(), tmp, trace)]:
+			run()
+			for offset, in struct.iter_unpack("=I", trace.read_bytes()):
+				order[symbols[bisect.bisect_right(addresses, IMAGE + offset) - 1][1]] = None
+			trace.unlink()
+	return list(order)
+
+
+def lasting(name):
+	"""A thunk's name without the offset, which changes with the class's layout."""
+	return re.sub(r"^__ZTh(n\d+|v\d+_n?\d+)_", "__ZTh_", name)
+
+
+def merged(old, new, functions):
+	"""The old list with each new function behind the one that was reached before it."""
+	existing = set(functions)
+	renamed = {lasting(name): name for name in existing.difference(old) if name.startswith("__ZTh")}
+	current = (name if name in existing else renamed.get(lasting(name)) for name in old)
+	order = [name for name in dict.fromkeys(current) if name]
+	have, at = set(order), 0
+	for name in new:
+		if name not in have:
+			order.insert(at, name)
+			have.add(name)
+			at += 1
+		else:
+			at = order.index(name) + 1
+	return [name for name in functions
+		if name.startswith("__GLOBAL__sub_I_") and name not in have] + order
+
+
+def main():
+	parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+	parser.add_argument("--constants", action="store_true",
+		help="look for the tables and strings again as well (needs lldb)")
+	options = parser.parse_args()
+	memory_guard.start()
+	old = [line for line in ORDER.read_text().splitlines() if not line.startswith("#")]
+	release = nm(BINARY)
+	functions = [name for _, kind, name in release if kind in "tT"]
+	seen = reached()
+	if len(seen) < 100:
+		print(f"order_file: only {len(seen)} functions seen; is {TRACED} stripped?")
 		return 1
+	missing = [name for name in seen if name not in functions]
+	order = merged(old, [name for name in seen if name in functions], functions)
+	if options.constants:
+		with tempfile.TemporaryDirectory() as tmp:
+			tables, strings = constants(Path(tmp))
+		write_strings(strings)
+		print(f"{STRINGS.name}: {len(strings)} strings")
+	else:
+		data = {name for _, _, name in release}.difference(functions)
+		tables = dict.fromkeys(name for name in old if name in data)
 	tables.update(dict.fromkeys(DATA))
 	ORDER.write_text("# Written by tools/order_file.py (#435).\n" + "\n".join([*order, *tables]) + "\n")
-	write_strings(strings)
-	print(f"{ORDER}: {len(order)} functions, {len(tables)} tables; {STRINGS.name}: {len(strings)} strings")
+	print(f"{ORDER}: {len(order)} functions, {len(tables)} tables")
+	for name in missing:
+		print(f"not in the release binary: {name}")
 	return 0
 
 

@@ -71,6 +71,9 @@ enum arithmetic_mode : arith_modes {
 	// The caller asks only whether the answer is zero, as `(( ))` does: a float's
 	// is 1 or 0, not its integer part, which `(( 0.5 ))` has none of.
 	arith_truth = 1u << 9,
+	// The caller keeps the base of the last constant (literal_base): an
+	// assignment to an integer variable.
+	arith_want_base = 1u << 10,
 };
 
 // ONE ARITHMETIC VALUE: an integer or, under zsh's reading, a double. Sixteen
@@ -167,6 +170,21 @@ public:
 		(void)text;
 		return false;
 	}
+	// set_value for a write `[#base]` came before: any variable but an integer or
+	// a float takes the text in that form.
+	[[nodiscard]] virtual bool set_shaped(std::string_view name, arith_value& value) {
+		return set_value(name, value);
+	}
+	// That form while such a write is made, to an element too; else null.
+	const struct arithmetic_format* output_form = nullptr;
+	// zsh: an integer variable without an output base takes that of the last
+	// constant read before the write, and one the write makes `[#base]`'s first.
+	// The write follows set_value's; `output` is 0 for a variable that was there.
+	virtual void keep_base(std::string_view name, int8_t literal, int8_t output) {
+		(void)name, (void)literal, (void)output;
+	}
+	// Under arith_want_base, the base of the last constant that names one, 0 for none.
+	int8_t literal_base = 0;
 	// `name[index]`, the index as written - 1-based, or 0-based under
 	// ksharrays, which the table applies. `expression` as for read_value.
 	[[nodiscard]] virtual arith_value read_element(std::string_view name, int64_t index,

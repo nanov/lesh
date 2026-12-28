@@ -193,6 +193,8 @@ OPS = [
     op("n=$((n+1))", 5, "n=$((n+1))", setup="n=0", pre="n=0", end="echo $n"),
     op("((n++))", 4, "((n++))", setup="n=0", pre="n=0", end="echo $n", **NO),
     op("(( n < 5 && i > 2 ))", 3, "(( n < 5 && i > 2 ))", setup="n=3", end="echo $?", **NO),
+    op("an integer's ((n++))", 4, "((n++))", setup="typeset -i n=0", pre="n=0", end="echo $n", **NO),
+    op("an integer's i=5", 3, "n=5", setup="typeset -i n=0", end="echo $n", **NO),
     # ${ }
     op("${x:-d}, set", 5, "x=${y:-d}", setup="y=abc"),
     op("${x:-d}, unset", 5, "x=${u:-d}"),

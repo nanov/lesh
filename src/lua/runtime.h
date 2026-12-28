@@ -34,6 +34,7 @@
 // string a C ABI verb needs is `tl::nul_terminated`, on the stack. Nothing in
 // src/lua keeps a view of a Lua string past the call that read it.
 
+#include "lua/cache.h"
 #include "lua/locations.h"
 #include "leshtl/small_string.h"
 
@@ -113,6 +114,13 @@ public:
 	// lesh would miss the helpers they call, where every trace would end.
 	void loaded(lua_State* L);
 	void load_over() noexcept;
+
+	// WHAT A CONFIG LOAD LEAVES AS GARBAGE (#282): its tables, strings and the
+	// chunk itself. LuaJIT collects only while Lua allocates, so in a shell
+	// without Lua keys or hooks it would stay all session. `load_over` owes a
+	// collection when the heap is large enough to be worth one, and the session
+	// pays it as idle work, one slice a call. False when nothing was owed.
+	bool collect_slice() noexcept;
 
 	// `lesh.reload`'s phase 2 (#361): `reload` with the error kept here, so the
 	// binding pushes it with nothing alive in its own frame.
@@ -206,6 +214,8 @@ private:
 	lua_State* _L = nullptr;
 	int _mark_ref = 0;  // `loaded` and `load_over` as Lua functions
 	int _lift_ref = 0;
+	int _collect_ref = 0;       // `collect_slice`'s step as one
+	int _collections = 0;       // cycles still owed
 	lesh_registry* _registry = nullptr;
 	binding_host* _host = nullptr;
 	const prompt_abi* _prompt = nullptr;
@@ -224,6 +234,7 @@ private:
 	tl::small_string _reload_error;
 	tl::small_string _source_error;
 	tl::small_string _module_search;
+	cache::module_buffers _module;  // `find_module`'s, after startup
 	bool _report = true;
 };
 

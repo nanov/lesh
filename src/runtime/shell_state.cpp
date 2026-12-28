@@ -146,6 +146,7 @@ constexpr const char* kScalarRefusal = "subscript assignment to a scalar is not 
 constexpr const char* kDeriveFirst = "attributes";
 // An odd list for a hash, which zsh words without the name.
 constexpr const char* kOddPairs = "bad set of key/value pairs for associative array";
+constexpr const char* kNotAName = "not an identifier";
 // A refusal that names the value (#262), worded into storage that outlives the
 // call so `report_readonly` can print it.
 thread_local tl::string t_refusal_text;
@@ -2046,14 +2047,14 @@ arith_value shell_state::read_value(std::string_view name, bool& is_set,
 	if (!is_set)
 		return read_array_value(name, is_set, expression);
 	arith_value value = number_of(text, expression);
-	if (_numbers_apart && (!expression.empty() || _numbers_cut)) [[unlikely]]
+	if (_numbers != 0 && (!expression.empty() || (_numbers & numbers_cut) != 0)) [[unlikely]]
 		read_kept_number(name, value, expression);
 	return value;
 }
 
 [[gnu::noinline]] void shell_state::read_kept_number(std::string_view name, arith_value& value,
                                                      std::string_view& expression) const {
-	if (!_options.on(zsh_opt::opt::zsharithmetic))
+	if (!_options.on(zsh_opt::opt::zsharithmetic) && (_numbers & numbers_based) == 0)
 		return;
 	name = read_name(name);
 	const variable* const v = _vars.find(name);
@@ -2187,6 +2188,14 @@ std::string_view shown_value(const arith_value& value, char* text, size_t size) 
 	}
 	return {text, format_float(value.d, 0, 0, text, size)};
 }
+
+// The same in `[#base]`'s form.
+[[gnu::cold]] std::string_view shaped_value(const arith_value& value, arithmetic_format form, char* text,
+                                            size_t size) noexcept {
+	form.is_float = value.is_float;
+	form.real = value.is_float ? value.d : 0;
+	return {text, format_arithmetic(value.is_float ? value.as_integer() : value.i, form, text, size)};
+}
 } // namespace
 
 // THE WRITE ARITHMETIC MAKES. A plain scalar - nearly every `i++` - is
@@ -2194,13 +2203,15 @@ std::string_view shown_value(const arith_value& value, char* text, size_t size) 
 // path for a name with no hook, no attribute and no array; everything else goes
 // through set() and then reads back what was stored.
 bool shell_state::set_value(std::string_view name, arith_value& value) {
-	if (_numbers_apart && store_float(name, value)) [[unlikely]]
+	if ((_numbers & numbers_apart) != 0 && store_float(name, value)) [[unlikely]]
 		return true;
 	char text[kArithmeticTextMax];
 	const std::string_view shown = shown_value(value, text, sizeof text);
 	const auto it = _vars.find(name);
 	if (it != nullptr && it->assigned && it->array_slot == 0 && !it->readonly &&
-	    (it->attrs & kSlowWriteAttributes) == 0 && !has_write_hook(name)) [[likely]] {
+	    (it->attrs & (kSlowWriteAttributes & ~attr_integer)) == 0 && !has_write_hook(name)) [[likely]] {
+		if ((it->attrs & attr_integer) != 0)
+			return store_integer(*it, name, value, shown);
 		const bool unchanged = in_environment(*it) && it->value == shown;
 		it->value = shown;
 		it->exported = it->exported || _options.all_export;
@@ -2245,6 +2256,8 @@ int64_t shell_state::read_integer(std::string_view name, bool& is_set, bool& pla
 	const numeric_result r = parse_integer(text, numeric_site::variable_as_number);
 	if (r.status != numeric_parse::ok) [[unlikely]] {
 		if (r.status == numeric_parse::not_a_number || _options.on(zsh_opt::opt::basharrays)) {
+			if ((_numbers & numbers_based) != 0)
+				return kept_integer(name, plain);
 			plain = false;
 			return 0;
 		}
@@ -2309,6 +2322,20 @@ void shell_state::restore_integer(const arith_undo& undo) {
 	note_write(it->exported);
 }
 
+namespace {
+// The scalars zsh itself keeps, as `${(t)}` names them.
+constexpr std::string_view kShownIntegers[] = {"UID", "EUID", "GID", "EGID", "SHLVL", "FUNCNEST", "HISTSIZE",
+                                               "SAVEHIST"};
+constexpr std::string_view kShownReadonlyIntegers[] = {"status", "LINENO", "ARGC", "PPID", "TTYIDLE", "HISTCMD",
+                                                       "ZSH_SUBSHELL"};
+constexpr std::string_view kShownScalars[] = {"USERNAME", "TERM", "WORDCHARS", "NULLCMD", "READNULLCMD",
+                                              "histchars", "HISTCHARS", "PROMPT", "prompt"};
+template <size_t N>
+bool one_of(const std::string_view (&names)[N], std::string_view name) noexcept {
+	return std::find(std::begin(names), std::end(names), name) != std::end(names);
+}
+} // namespace
+
 bool shell_state::set_value_slowly(std::string_view name, arith_value& value,
                                    std::string_view shown) {
 	// zsh makes a name arithmetic CREATES numeric: `(( n = 3 ))` leaves an
@@ -2316,10 +2343,12 @@ bool shell_state::set_value_slowly(std::string_view name, arith_value& value,
 	// posixidentifiers, where it is a scalar as in POSIX.
 	const auto it = _vars.find(name);
 	const bool fresh = it == nullptr || !it->assigned || it->array_slot != 0;
-	const bool typed = fresh && (it == nullptr || !it->readonly) &&
+	// `export n` made a scalar in zsh.
+	const bool typed = fresh && (it == nullptr || it->assigned || !it->exported) && (it == nullptr || !it->readonly) &&
 	                   _options.on(zsh_opt::opt::zsharithmetic) &&
 	                   !_options.on(zsh_opt::opt::posixidentifiers);
 	bool stored = false;
+	const int8_t base = literal_base;
 	if (typed) {
 		const creation_hold numeric{*this, _creates == creation::quiet ? creation::quiet
 		                                                               : creation::numeric};
@@ -2332,9 +2361,14 @@ bool shell_state::set_value_slowly(std::string_view name, arith_value& value,
 		return false;
 	}
 	if (typed) {
-		set_numeric_format(name, value.is_float ? 'f' : 0, 0);
+		const bool ten = has_write_hook(name) && one_of(kShownIntegers, name);
+		set_numeric_format(name, value.is_float ? 'f' : 0, 0, ten && !value.is_float ? 10 : 0);
 		(void)change_attributes(name, attr_integer, 0, 0);
 	}
+	literal_base = base;
+	// As a constant its digits are one too large.
+	if (typed && !value.is_float && value.i == INT64_MIN) [[unlikely]]
+		return set_value(name, value);
 	// What was stored is what the assignment answers: an integer variable
 	// keeps the integer part, a float one a float.
 	const auto now = _vars.find(name);
@@ -2408,7 +2442,9 @@ element_write shell_state::set_keyed(std::string_view name, std::string_view key
 		return element_write::refused;
 	}
 	char text[kArithmeticTextMax];
-	return set_key(name, key, shown_value(value, text, sizeof text), false)
+	const std::string_view shown = output_form != nullptr ? shaped_value(value, *output_form, text, sizeof text)
+	                                                      : shown_value(value, text, sizeof text);
+	return set_key(name, key, shown, false)
 	           ? element_write::ok
 	           : element_write::bad_subscript;
 }
@@ -2419,7 +2455,9 @@ element_write shell_state::set_element_value(std::string_view name, int64_t inde
 	if (i == 0)
 		return element_write::bad_subscript;
 	char text[kArithmeticTextMax];
-	if (set_element(name, i, shown_value(value, text, sizeof text))) [[likely]]
+	const std::string_view shown = output_form != nullptr ? shaped_value(value, *output_form, text, sizeof text)
+	                                                      : shown_value(value, text, sizeof text);
+	if (set_element(name, i, shown)) [[likely]]
 		return element_write::ok;
 	if (!is_readonly(name))
 		return element_write::bad_subscript;
@@ -2443,8 +2481,83 @@ bool shell_state::store_float(std::string_view name, arith_value& value) {
 	return true;
 }
 
+int64_t shell_state::kept_integer(std::string_view name, bool& plain) const noexcept {
+	plain = false;
+	name = read_name(name);
+	const variable* const v = _vars.find(name);
+	if (v == nullptr || (v->attrs & attr_integer) == 0 || !v->assigned || v->array_slot != 0)
+		return 0;
+	const attribute_extra* const extra = _attribute_extras.find(name);
+	if (extra == nullptr || extra->holds_real)
+		return 0;
+	const numeric_result r = parse_integer(extra->raw.view(), numeric_site::test_operand);
+	plain = r.status == numeric_parse::ok;
+	return plain ? r.value : 0;
+}
+
+// An integer variable takes the number itself: its digits need no evaluation.
+bool shell_state::store_integer(variable& v, std::string_view name, arith_value& value,
+                                std::string_view shown) {
+	attribute_extra* const extra = _attribute_extras.find(name);
+	if (extra == nullptr || extra->numeric_kind != 0 || value.is_float)
+		return set_value_slowly(name, value, shown);
+	t_refusal = nullptr;
+	extra->keep(shown);
+	show_integer(v, *extra);
+	return true;
+}
+
+bool shell_state::set_shaped(std::string_view name, arith_value& value) {
+	const variable* const v = _vars.find(name);
+	if (v == nullptr || !v->assigned || v->array_slot != 0) {
+		// One the write makes is numeric, or a scalar.
+		if (!_options.on(zsh_opt::opt::posixidentifiers) && (v == nullptr || v->assigned || !v->exported))
+			return set_value(name, value);
+	} else if ((v->attrs & attr_integer) != 0 || has_write_hook(name)) {
+		return set_value(name, value);
+	}
+	char text[kArithmeticTextMax];
+	return set_value_slowly(name, value, shaped_value(value, *output_form, text, sizeof text));
+}
+
+void shell_state::keep_base(std::string_view name, int8_t literal, int8_t output) {
+	name = read_name(name);
+	variable* const v = _vars.find(name);
+	if (v == nullptr || (v->attrs & attr_integer) == 0 || !v->assigned || v->array_slot != 0)
+		return;
+	attribute_extra* const extra = _attribute_extras.find(name);
+	if (extra == nullptr || extra->numeric_kind != 0 || extra->base != 0)
+		return;
+	extra->base = output != 0 ? output : literal;
+	show(*v, *extra, extra->raw.view());
+}
+
+void shell_state::note_based(const attribute_extra& extra) noexcept {
+	_bases_shown_for = base_options();
+	_numbers |= numbers_based;
+	// `FF`, `010` and what a width cut read as other numbers.
+	if ((extra.base < 0 || extra.width != 0 || (extra.base == 8 && _bases_shown_for == 3)) &&
+	    (_numbers & numbers_cut) == 0) {
+		_numbers |= numbers_cut;
+		refresh_recorded_mode();
+	}
+}
+
+[[gnu::cold, gnu::noinline]] void shell_state::show_bases_again() {
+	if (base_options() == _bases_shown_for)
+		return;
+	_bases_shown_for = base_options();
+	_attribute_extras.for_each([&](std::string_view name, attribute_extra& extra) {
+		if (extra.numeric_kind != 0 || (extra.base != 8 && extra.base != 16))
+			return;
+		variable* const v = _vars.raw().find(name);
+		if (v != nullptr && (v->attrs & attr_integer) != 0 && v->assigned && v->array_slot == 0)
+			show(*v, extra, extra.raw.view());
+	});
+}
+
 void shell_state::set_numeric_format(std::string_view name, char kind, uint8_t precision,
-                                     uint8_t base) {
+                                     int8_t base) {
 	name = read_name(name);
 	_vars.touch(name);
 	attribute_extra& extra = _attribute_extras[name];
@@ -2459,13 +2572,13 @@ void shell_state::set_numeric_format(std::string_view name, char kind, uint8_t p
 		extra.base = base;
 }
 
-uint8_t shell_state::numeric_base(std::string_view name) const noexcept {
+int8_t shell_state::numeric_base(std::string_view name) const noexcept {
 	name = read_name(name);
 	const auto v = _vars.find(name);
 	if (v == nullptr || (v->attrs & attr_integer) == 0)
-		return 10;
+		return 0;
 	const auto it = _attribute_extras.find(name);
-	return it == nullptr || it->numeric_kind != 0 || it->base == 0 ? 10 : it->base;
+	return it == nullptr || it->numeric_kind != 0 ? int8_t{0} : it->base;
 }
 
 char shell_state::numeric_kind(std::string_view name) const noexcept {
@@ -2522,17 +2635,6 @@ bool shell_state::assign_element(std::string_view name, int64_t first, int64_t l
 }
 
 namespace {
-// The scalars zsh itself keeps, as `${(t)}` names them.
-constexpr std::string_view kShownIntegers[] = {"UID", "EUID", "GID", "EGID", "SHLVL", "FUNCNEST", "HISTSIZE",
-                                               "SAVEHIST"};
-constexpr std::string_view kShownReadonlyIntegers[] = {"status", "LINENO", "ARGC", "PPID", "TTYIDLE", "HISTCMD",
-                                                       "ZSH_SUBSHELL"};
-constexpr std::string_view kShownScalars[] = {"USERNAME", "TERM", "WORDCHARS", "NULLCMD", "READNULLCMD",
-                                              "histchars", "HISTCHARS", "PROMPT", "prompt"};
-template <size_t N>
-bool one_of(const std::string_view (&names)[N], std::string_view name) noexcept {
-	return std::find(std::begin(names), std::end(names), name) != std::end(names);
-}
 } // namespace
 
 bool shell_state::special_parameter(std::string_view name) const {
@@ -2788,6 +2890,8 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	}
 	if (kReadonlyShown.may_have(name) && refuses_write(name)) [[unlikely]]
 		return false;
+	if (_options.on(zsh_opt::opt::posixidentifiers) && refuses_name(name)) [[unlikely]]
+		return false;
 	// Key and value built in the node, each copied once from the caller's bytes.
 	if (value.size() >= tl::memory_limit::kCounted && !takes_large(nullptr, value.size()))
 		[[unlikely]]
@@ -2910,6 +3014,8 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 		if (t_readonly_reported)
 			report_zsh({}, "read-only variable: %.*s", static_cast<int>(name.size()),
 			           name.data());
+		else if (why == kNotAName)
+			report_zsh({}, "%s: %.*s", why, static_cast<int>(name.size()), name.data());
 		else if (why == kOddPairs)
 			report_zsh(who, "%s", why);
 		else
@@ -2928,6 +3034,16 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	report("%.*s: %.*s: %s",
 	       static_cast<int>(who.size()), who.data(),
 	       static_cast<int>(name.size()), name.data(), why);
+}
+
+// The parser read the name before posixidentifiers was on.
+bool shell_state::refuses_name(std::string_view name) noexcept {
+	for (const char c : name)
+		if (static_cast<unsigned char>(c) >= 0x80) {
+			t_refusal = kNotAName;
+			return true;
+		}
+	return false;
 }
 
 bool shell_state::take_integer_report() noexcept {
@@ -3578,6 +3694,8 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 		return it;
 	}
 	if (kReadonlyShown.may_have(name) && refuses_write(name)) [[unlikely]]
+		return nullptr;
+	if (_options.on(zsh_opt::opt::posixidentifiers) && refuses_name(name)) [[unlikely]]
 		return nullptr;
 	note_write(false);
 	variable* const placed = _vars.try_emplace(name, std::string_view{}, _options.all_export).first;
@@ -5391,6 +5509,7 @@ void justify_right(tl::small_string& value, uint32_t width, bool zeros, bool num
 
 bool shell_state::evaluate_number(std::string_view text, arith_value& out) {
 	out = {};
+	literal_base = 0;
 	// Blank is zero, as `$((  ))` is.
 	size_t first = 0;
 	while (first < text.size() && (is_blank(text[first]) || text[first] == '\n'))
@@ -5399,7 +5518,7 @@ bool shell_state::evaluate_number(std::string_view text, arith_value& out) {
 		return true;
 	arithmetic_result r;
 	arithmetic_format format;
-	evaluate_into(text, *this, arithmetic_mode(), r, &format);
+	evaluate_into(text, *this, arithmetic_mode() | arith_want_base, r, &format);
 	if (!r.ok && r.assignment_refused) {
 		t_refusal = "";  // reported where it happened
 		return false;
@@ -5423,7 +5542,7 @@ tl::small_string shell_state::attribute_extra::number_text() const {
 }
 
 bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view raw,
-                               tl::small_string& out, bool evaluate_integer, uint8_t base) {
+                               tl::small_string& out, bool evaluate_integer, int8_t base) {
 	if (evaluate_integer && (attrs & attr_integer) != 0) {
 		arith_value number;
 		if (!evaluate_number(raw, number))
@@ -5432,7 +5551,7 @@ bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view r
 	} else {
 		out.assign(raw);
 	}
-	if (base > 1 && base != 10 && (attrs & attr_integer) != 0) [[unlikely]] {
+	if (base != 0 && base != 10 && (attrs & attr_integer) != 0) [[unlikely]] {
 		// `typeset -i 16`: the number in its base, as `$(( [#16] x ))`
 		// prints it - `16#FF`, `0xFF` under cbases.
 		int64_t number = 0;
@@ -5440,7 +5559,8 @@ bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view r
 		const auto parsed = std::from_chars(text.data(), text.data() + text.size(), number);
 		if (parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size()) {
 			arithmetic_format f{};
-			f.base = base;
+			f.base = static_cast<uint8_t>(base < 0 ? -base : base);
+			f.bare = base < 0;
 			f.c_bases = (_recorded_mode & arith_c_bases) != 0;
 			f.octal_zeroes = _options.on(zsh_opt::opt::octalzeroes);
 			char digits[kArithmeticTextMax];
@@ -5484,7 +5604,13 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 	};
 	if ((v.attrs & attr_integer) != 0) {
 		arith_value number;
-		if (!evaluate_number(value, number))
+		literal_base = 0;
+		// Digits are the number they say, unless a math function's answer is this one.
+		if (!value.empty() && value[0] >= '1' && value[0] <= '9' && value.size() < 19 &&
+		    (_recorded_mode & arith_calls) == 0 &&
+		    std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; }))
+			std::from_chars(value.data(), value.data() + value.size(), number.i);
+		else if (!evaluate_number(value, number))
 			return false;
 		// A math function the value called (#444) may have moved or unset the
 		// variable; the number then goes in as a write of its own.
@@ -5496,14 +5622,16 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 		settle_width();
 		if (extra.numeric_kind != 0) [[unlikely]] {
 			extra.keep(number.as_double());
-			_numbers_apart = true;
+			_numbers |= numbers_apart;
 			show_float(v, extra);
 			return true;
 		}
 		// The number it came to is kept, so `typeset -p` prints `i=3` for
 		// `i=1+2`, as zsh does.
 		extra.keep(std::string_view{tl::decimal{number.as_integer()}});
-		show(v, extra, extra.raw.view());
+		if (literal_base != 0 && extra.base == 0) [[unlikely]]
+			extra.base = literal_base;
+		show_integer(v, extra);
 		return true;
 	}
 	settle_width();
@@ -5541,12 +5669,31 @@ tl::small_string shell_state::plain_form(const attribute_extra& extra) {
 	return out;
 }
 
+void shell_state::show_integer(variable& v, attribute_extra& extra) {
+	const std::string_view text = extra.raw;
+	if (v.attrs != attr_integer || (extra.base != 0 && extra.base != 10) || extra.width != 0 ||
+	    v.array_slot != 0) [[unlikely]] {
+		show(v, extra, text);
+		return;
+	}
+	// A plain decimal is its own text.
+	const bool same = in_environment(v) && v.value == text;
+	v.value = text;
+	v.exported = v.exported || _options.all_export;
+	v.assigned = true;
+	note_write(v.exported && !same);
+}
+
 void shell_state::show(variable& v, attribute_extra& extra, std::string_view text) {
 	tl::small_string shown;
-	(void)derive_value(v.attrs, extra.width, text, shown, false,
-	                   extra.numeric_kind == 0 ? extra.base : 0);
-	if ((v.attrs & attr_integer) != 0 && shown.size() < text.size() && !_numbers_cut) [[unlikely]] {
-		_numbers_apart = _numbers_cut = true;
+	const int8_t base = extra.numeric_kind == 0 ? extra.base : int8_t{0};
+	(void)derive_value(v.attrs, extra.width, text, shown, false, base);
+	if (base != 0 && base != 10) [[unlikely]] {
+		if ((v.attrs & attr_integer) != 0)
+			note_based(extra);
+	} else if ((v.attrs & attr_integer) != 0 && shown.size() < text.size() &&
+	           (_numbers & numbers_cut) == 0) [[unlikely]] {
+		_numbers |= numbers_apart | numbers_cut;
 		refresh_recorded_mode();
 	}
 	const bool unchanged = in_environment(v) && v.value == shown;
@@ -6067,12 +6214,12 @@ bool shell_state::float_value(std::string_view name, double& out) const noexcept
 }
 
 bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t off,
-                                    uint32_t width) {
+                                    uint32_t width, bool replaced) {
 	name = read_name(name);
 	t_refusal = nullptr;
 	// `x='f()'; integer x` runs shell code (#444): before anything below holds
 	// on to the variable.
-	if ((_recorded_mode & arith_calls) != 0 && (on & attr_integer) != 0) [[unlikely]] {
+	if ((_recorded_mode & arith_calls) != 0 && (on & attr_integer) != 0 && !replaced) [[unlikely]] {
 		std::string_view text;
 		const auto was = _vars.find(name);
 		// A numeric variable holds a number, which calls nothing.
@@ -6186,6 +6333,8 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 	} else {
 		raw = v.value;
 	}
+	if (replaced && retyped && (now & attr_integer) != 0)
+		raw.clear();
 	const uint8_t was = v.attrs;
 	attribute_extra& extra = _attribute_extras[name];
 	if (width != 0)
@@ -7417,6 +7566,7 @@ void shell_state::install_emulation(emulation_mode mode) {
 		if (lookup("GLOBIGNORE", ignore) && !ignore.empty())
 			note_globignore(&ignore);
 	}
+	note_base_options();
 }
 
 void shell_state::note_bash_glob(std::string_view ignore) noexcept {
@@ -7567,6 +7717,7 @@ void shell_state::put_option_state(const option_state& saved) noexcept {
 	_emulation = saved.mode;
 	note_trace_options();
 	refresh_recorded_mode();
+	note_base_options();
 }
 
 void shell_state::localize_set_options() {

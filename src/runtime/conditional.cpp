@@ -217,6 +217,8 @@ int tree_walking_executor::condition_number(std::string_view text, arith_value& 
 			report("bad math expression: %s: \"%.*s\"",
 			       r.error != nullptr ? r.error : "invalid expression",
 			       static_cast<int>(text.size()), text.data());
+		if (_state.like_zsh())
+			(void)abort_to_eval();
 		return 1;
 	}
 	out = r.formatted && format.is_float ? arith_value::real(format.real) : arith_value{r.value};
@@ -329,9 +331,19 @@ int tree_walking_executor::condition_number(std::string_view text, arith_value& 
 			(void)value_of({"${@[", subscript, "]+1}"});
 		return expansion_failed(ex) ? kExpansionError : 1;
 	}
+	const size_t flags_end = subscript.starts_with('(') ? subscript.find(')') : 0;
+	if (flags_end == std::string_view::npos) {
+		report_zsh({}, "invalid subscript");
+		(void)abort_to_eval();
+		return 1;
+	}
+	const std::string_view flags = subscript.substr(flags_end != 0 ? 1 : 0, flags_end != 0 ? flags_end - 1 : 0);
 	if (hash) {
-		if (!subscript.starts_with('('))
+		if (flags_end == 0)
 			return -1;
+		// zsh looks for a word of the values and answers for a key.
+		if (flags.find('w') != std::string_view::npos)
+			return 1;
 		const std::string_view key = value_of({"${(k)", operand, "}"});
 		return expansion_failed(ex) ? kExpansionError : key.empty() ? 1 : 0;
 	}
@@ -339,8 +351,10 @@ int tree_walking_executor::condition_number(std::string_view text, arith_value& 
 	                                                   : _state.array_length(name));
 	if (const size_t comma = subscript.find(',');
 	    comma != std::string_view::npos && comma != 0 && comma + 1 != subscript.size() &&
-	    subscript.find_first_of("([,", comma + 1) == std::string_view::npos &&
 	    subscript.find_first_of("([") == std::string_view::npos) {
+		// `a[1,2,3]` is no range.
+		if (subscript.find(',', comma + 1) != std::string_view::npos)
+			return 1;
 		(void)value_of({"$((", subscript.substr(0, comma), "))"});
 		if (expansion_failed(ex))
 			return kExpansionError;
@@ -356,12 +370,6 @@ int tree_walking_executor::condition_number(std::string_view text, arith_value& 
 			++end;
 		return end != 0 && end <= count ? 0 : 1;
 	}
-	if (!subscript.starts_with('('))
-		return -1;
-	const size_t flags_end = subscript.find(')');
-	if (flags_end == std::string_view::npos)
-		return -1;
-	const std::string_view flags = subscript.substr(1, flags_end - 1);
 	if (flags.find_first_of("iI") == std::string_view::npos)
 		return -1;
 	const std::string_view index = value_of({"${", operand, "}"});
@@ -371,6 +379,34 @@ int tree_walking_executor::condition_number(std::string_view text, arith_value& 
 	// nothing is set, and `(i)` that finds the last element is not.
 	const numeric_result n = parse_integer(index, numeric_site::arithmetic_literal);
 	return n.status == numeric_parse::ok && count != 0 && n.value < count ? 0 : 1;
+}
+
+int tree_walking_executor::variable_set(std::string_view operand, bool bash, expander& ex) {
+	// What names no parameter is not set, rather than a bad substitution.
+	if (!may_be_set(operand, bash))
+		return 1;
+	if (operand == "_")
+		return 0;  // from the start, as in zsh and bash
+	// zsh's issetvar where it is stricter than `${NAME+1}` (C02cond).
+	if (!bash && operand.find('[') != std::string_view::npos)
+		if (const int answer = condition_subscript_set(operand, ex); answer >= 0)
+			return answer;
+	// `${NAME+1}`, which knows Arrays, elements and the special parameters.
+	tl::string text;
+	text.reserve(operand.size() + 5);
+	text.append("${").append(operand).append("+1}");
+	const std::string_view value = ex.expand_value(text, value_context::assignment);
+	if (expansion_failed(ex))
+		return kExpansionError;
+	return value.empty() ? 1 : 0;
+}
+
+[[gnu::cold]] bool tree_walking_executor::is_variable_set(std::string_view operand, bool& aborted) {
+	expander ex = make_expander(false);
+	const int answer = variable_set(operand, false, ex);
+	_expansion_error = false;
+	aborted = answer == kExpansionError || _exit_requested;
+	return answer == 0;
 }
 
 int tree_walking_executor::condition_unary(const tree& t, const node& self, expander& ex,
@@ -469,23 +505,7 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 						return truth(_state.lookup_key(name, operand.substr(operand.size() - 2, 1), value));
 					}
 			}
-			// What names no parameter is not set, rather than a bad substitution.
-			if (!may_be_set(operand, bash))
-				return 1;
-			if (operand == "_")
-				return 0;  // from the start, as in zsh and bash
-			// zsh's issetvar where it is stricter than `${NAME+1}` (C02cond).
-			if (!bash && operand.find('[') != std::string_view::npos)
-				if (const int answer = condition_subscript_set(operand, ex); answer >= 0)
-					return answer;
-			// `${NAME+1}`, which knows Arrays, elements and the special parameters.
-			tl::string text;
-			text.reserve(operand.size() + 5);
-			text.append("${").append(operand).append("+1}");
-			const std::string_view value = ex.expand_value(text, value_context::assignment);
-			if (expansion_failed(ex))
-				return kExpansionError;
-			return truth(!value.empty());
+			return variable_set(operand, bash, ex);
 		}
 		case cond_op::terminal: {
 			int64_t fd = 0;
@@ -787,7 +807,7 @@ int tree_walking_executor::condition(const tree& t, node_index n, expander& ex,
 			if (_cond_trace != nullptr) [[unlikely]]
 				_cond_trace->append("! ");
 			const int s = condition(t, t.child_of(self, 0), ex, scratch);
-			return s > 1 ? s : 1 - s;
+			return s > 1 || _exit_requested ? s : 1 - s;
 		}
 		case node_kind::cond_and:
 		case node_kind::cond_or: {
@@ -798,6 +818,8 @@ int tree_walking_executor::condition(const tree& t, node_index n, expander& ex,
 			// An option zsh does not know, 3, is not the end of an `||`.
 			for (uint32_t i = 0; i < self.children_count &&
 			                     (s == keep_going || (s == 3 && keep_going == 1)); ++i) {
+				if (i != 0 && _exit_requested) [[unlikely]]
+					break;  // zsh's error abort
 				if (i != 0 && _cond_trace != nullptr) [[unlikely]]
 					_cond_trace->append(keep_going == 0 ? "&& " : "|| ");
 				s = condition(t, t.child_of(self, i), ex, scratch);

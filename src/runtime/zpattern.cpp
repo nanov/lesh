@@ -48,16 +48,18 @@ inline char32_t upper(char32_t c) noexcept {
 
 struct extended_pattern::ast {
 	enum class kind : uint8_t {
-		empty, seq, alt, chr, any, star, bracket, num, repeat, group, exclude, negate, at_start, at_end
+		empty, seq, alt, chr, any, star, bracket, num, repeat, group, exclude, negate, at_start, at_end,
+		slack
 	};
 	kind what = kind::empty;
 	uint8_t fold = 0;
 	uint8_t group = 0;          // group: its number, 1-based
+	uint8_t errors = 0;         // what `(#aN)` allows here
 	uint32_t first = kNone;     // first child
 	uint32_t sibling = kNone;   // next child of the same parent
 	char32_t value = 0;
 	uint32_t at = 0;
-	uint64_t low = 0;           // num bounds; repeat min and max
+	uint64_t low = 0;           // num bounds; repeat min and max; chr: see node
 	uint64_t high = 0;
 };
 
@@ -72,6 +74,8 @@ struct parser {
 	tl::vector<ast>& tree;
 	size_t i = 0;
 	uint8_t fold = 0;
+	uint8_t errors = 0;
+	uint8_t most_errors = 0;
 	bool backrefs = false;
 	bool any_backrefs = false;
 	bool whole = false;
@@ -92,6 +96,7 @@ struct parser {
 		ast a;
 		a.what = what;
 		a.fold = fold;
+		a.errors = errors;
 		tree.push_back(a);
 		return static_cast<uint32_t>(tree.size() - 1);
 	}
@@ -118,9 +123,19 @@ struct parser {
 		return c == '/' || !(c == '|' || c == ')' || c == '~');
 	}
 
+	// `one` and then as many characters more as there are errors left.
+	uint32_t slackened(uint32_t one) {
+		if (errors == 0 || bad) [[likely]]
+			return one;
+		const uint32_t kids[] = {one, add(ast::kind::slack)};
+		const uint32_t s = add(ast::kind::seq);
+		adopt(s, kids, 2);
+		return s;
+	}
+
 	uint32_t alternation(bool paren) {
 		tl::vector<uint32_t> kids;
-		kids.push_back(exclusion(paren));
+		kids.push_back(paren ? exclusion(paren) : slackened(exclusion(paren)));
 		while (!bad && i < p.size() && p[i] == '|') {
 			++i;
 			// At the top, each alternative starts from no flags, as zsh's
@@ -128,8 +143,9 @@ struct parser {
 			if (!paren) {
 				fold = initial_fold();
 				backrefs = false;
+				errors = 0;
 			}
-			kids.push_back(exclusion(paren));
+			kids.push_back(paren ? exclusion(paren) : slackened(exclusion(paren)));
 		}
 		if (kids.size() == 1)
 			return kids[0];
@@ -144,17 +160,32 @@ struct parser {
 			return main;
 		tl::vector<uint32_t> kids;
 		kids.push_back(main);
+		// What is excluded is matched exactly, unless it says otherwise itself.
+		const uint8_t saved_errors = errors;
 		while (!bad && at_tilde()) {
 			++i;
-			kids.push_back(branch(paren));
+			errors = 0;
+			kids.push_back(slackened(branch(paren)));
 		}
+		errors = saved_errors;
 		const uint32_t e = add(ast::kind::exclude);
 		adopt(e, kids.data(), kids.size());
 		return e;
 	}
 
+	// Two characters written side by side, which may be swapped in the subject.
+	void join(const tl::vector<uint32_t>& kids, uint32_t one) {
+		const ast& now = tree[one];
+		if (joins && now.what == ast::kind::chr && !kids.empty())
+			if (ast& before = tree[kids.back()]; before.what == ast::kind::chr)
+				before.low = 1;
+		joins = now.what == ast::kind::chr;
+	}
+	bool joins = false;  // the piece before was a character no flag stands after
+
 	uint32_t branch(bool paren) {
 		tl::vector<uint32_t> kids;
+		joins = false;
 		while (!bad && i < p.size()) {
 			const char c = p[i];
 			if ((c == '|' && (paren || !bash())) || (c == ')' && paren && bare == 0) || at_tilde())
@@ -164,15 +195,22 @@ struct parser {
 			if (c == '^' && extended()) {
 				// The rest of the branch, negated.
 				++i;
-				const uint32_t rest = branch(paren);
+				const uint8_t saved_errors = std::exchange(errors, 0);
+				const uint32_t rest = slackened(branch(paren));
+				errors = saved_errors;
 				const uint32_t n = add(ast::kind::negate);
 				tree[n].first = rest;
 				kids.push_back(n);
 				break;
 			}
+			const bool grouped = p[i] == '(' || (ksh() && p.substr(i + 1, 1) == "(");
 			const uint32_t one = piece(paren);
+			if (errors != 0 && !grouped && one != kNone) [[unlikely]]
+				join(kids, one);
 			if (one != kNone)
 				kids.push_back(one);
+			else
+				joins = false;
 		}
 		if (kids.size() == 1)
 			return kids[0];
@@ -266,6 +304,7 @@ struct parser {
 	uint32_t group(char wrap) {
 		const size_t open = i;
 		const uint8_t saved_fold = fold;
+		const uint8_t saved_errors = errors;
 		const bool saved_backrefs = backrefs;
 		const unsigned saved_groups = groups;
 		const uint8_t number = backrefs && groups < pattern_captures::kMax ? static_cast<uint8_t>(++groups) : 0;
@@ -279,6 +318,8 @@ struct parser {
 		bare = saved_bare;
 		--depth;
 		fold = saved_fold;
+		errors = saved_errors;
+		joins = false;
 		backrefs = saved_backrefs;
 		if (bad)
 			return kNone;
@@ -326,11 +367,17 @@ struct parser {
 				case 'u': case 'U': break;
 				case 's': result = add(ast::kind::at_start); break;
 				case 'e': result = add(ast::kind::at_end); break;
-				case 'a':
-					// Approximate matching is accepted and matched exactly.
-					while (j < p.size() && p[j] >= '0' && p[j] <= '9')
-						++j;
+				case 'a': {
+					const lesh::digit_run digits = lesh::scan_digits(p.substr(j), 10, 255);
+					if (digits.consumed == 0 || digits.value > 254) {
+						bad = true;
+						return kNone;
+					}
+					j += digits.consumed;
+					errors = static_cast<uint8_t>(digits.value);
+					most_errors = std::max(most_errors, errors);
 					break;
+				}
 				case 'q':
 					// A glob qualifier: the matcher ignores all of it.
 					while (j < p.size() && p[j] != ')')
@@ -454,6 +501,7 @@ uint32_t extended_pattern::emit(const tl::vector<ast>& tree, uint32_t at, uint32
 		node n;
 		n.what = what;
 		n.fold = a.fold;
+		n.slot = a.errors;
 		n.next = successor;
 		_nodes.push_back(n);
 		return static_cast<uint32_t>(_nodes.size() - 1);
@@ -468,12 +516,14 @@ uint32_t extended_pattern::emit(const tl::vector<ast>& tree, uint32_t at, uint32
 		case ast::kind::chr: {
 			const uint32_t n = add(node::kind::chr, next);
 			_nodes[n].value = a.value;
+			_nodes[n].low = a.low;
 			return n;
 		}
 		case ast::kind::any: return add(node::kind::any, next);
 		case ast::kind::star: return add(node::kind::star, next);
 		case ast::kind::at_start: return add(node::kind::at_start, next);
 		case ast::kind::at_end: return add(node::kind::at_end, next);
+		case ast::kind::slack: return add(node::kind::slack, next);
 		case ast::kind::bracket: {
 			const uint32_t n = add(node::kind::bracket, next);
 			_nodes[n].at = a.at;
@@ -587,6 +637,7 @@ bool extended_pattern::compile(std::string_view pattern, uint8_t dialect) noexce
 	_groups = ps.groups;
 	_backrefs = ps.any_backrefs;
 	_whole = ps.whole;
+	_errors = ps.most_errors;
 	_longest = (dialect & pattern_bash) != 0;
 	if (_too_big) {
 		_nodes.clear();
@@ -610,7 +661,19 @@ struct extended_pattern::context {
 	bool ascii;
 };
 
+// The errors a state was reached with are part of it: `layers` states for each
+// (node, position), and an end's bits likewise.
+struct extended_pattern::approximate : context {
+	size_t layers;
+	uint32_t errors;  // what the walk starts with
+};
+
 namespace {
+
+// A choice's node, and above it the errors: kMaxNodes is well below.
+constexpr unsigned kErrorShift = 24;
+static_assert(kMaxNodes <= size_t{1} << kErrorShift);
+
 
 struct region {
 	tl::vector<uint64_t>& words;
@@ -629,7 +692,12 @@ struct region {
 
 } // namespace
 
+template <bool Approximate>
 bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexcept {
+	const size_t layers = Approximate ? static_cast<const approximate&>(c).layers : 1;
+	uint32_t errors = Approximate ? static_cast<const approximate&>(c).errors : 0;
+	// The node with the errors made so far, as a choice keeps it.
+	const auto with = [&](uint32_t node) { return Approximate ? node | errors << kErrorShift : node; };
 	const size_t stack_base = _stack.size();
 	const uint32_t log_base = static_cast<uint32_t>(_log.size());
 	const std::string_view text = c.text;
@@ -653,35 +721,49 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 		}
 		return pattern_detail::read_char(text, pos, length);
 	};
+	const auto is_character = [](const node& x, char32_t v) __attribute__((always_inline)) {
+		if (x.fold == 0)
+			return v == x.value;
+		if (x.fold == 1)
+			return lower(v) == lower(x.value);
+		return v == x.value || (upper(x.value) != x.value && v == upper(x.value));
+	};
 	// A wildcard never takes a leading `.` of a name, when that is the rule.
 	const auto hidden = [&](size_t pos) { return c.period && pos == 0 && !text.empty() && text[0] == '.'; };
 
-	_stack.push_back({start, log_base, from, npos});
+	_stack.push_back({with(start), log_base, from, npos});
 	while (_stack.size() > stack_base) {
 		const choice ch = _stack.back();
 		_stack.pop_back();
 		rollback(ch.log);
 		uint32_t n = ch.node;
 		size_t pos = ch.pos;
+		if constexpr (Approximate) {
+			errors = n >> kErrorShift;
+			n &= (1u << kErrorShift) - 1;
+		}
 		if (ch.low != npos) {
 			// One position of a star's range; the next lower one waits below.
 			if (pos > ch.low) {
 				const size_t previous = c.ascii ? pos - 1 : grapheme::character_before(text, pos);
-				_stack.push_back({n, ch.log, previous < ch.low ? ch.low : previous, ch.low});
+				_stack.push_back({ch.node, ch.log, previous < ch.low ? ch.low : previous, ch.low});
 			}
 			const node& after = _nodes[n];
-			if (after.what == node::kind::chr && after.fold == 0 && after.value < 0x80 &&
+			if (!Approximate && after.what == node::kind::chr && after.fold == 0 && after.value < 0x80 &&
 			    (pos >= c.limit || static_cast<unsigned char>(text[pos]) != after.value))
 				continue;
 		}
 		for (;;) {
-			const size_t bit = static_cast<size_t>(n) * c.width + (pos - c.base);
+			size_t bit = static_cast<size_t>(n) * c.width + (pos - c.base);
+			if constexpr (Approximate)
+				bit = bit * layers + errors;
 			uint64_t& word = _visited[c.visited + bit / 64];
 			const uint64_t mask = uint64_t{1} << (bit % 64);
 			if ((word & mask) != 0)
 				break;
 			word |= mask;
 			const node& x = _nodes[n];
+			[[maybe_unused]] const size_t entered = pos;
 			bool ok = false;
 			switch (x.what) {
 				case node::kind::end:
@@ -691,7 +773,9 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 							_stack.resize(stack_base);
 							return true;
 						}
-						const size_t e = pos - c.base;
+						size_t e = pos - c.base;
+						if constexpr (Approximate)
+							e = e * layers + errors;
 						_ends[c.ends + e / 64] |= uint64_t{1} << (e % 64);
 						break;
 					}
@@ -707,12 +791,7 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 					const char32_t v = value_at(pos, length);
 					if (pos + length > c.limit)
 						break;
-					if (x.fold == 0)
-						ok = v == x.value;
-					else if (x.fold == 1)
-						ok = lower(v) == lower(x.value);
-					else
-						ok = v == x.value || (upper(x.value) != x.value && v == upper(x.value));
+					ok = is_character(x, v);
 					pos += length;
 					break;
 				}
@@ -748,17 +827,20 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 				}
 				case node::kind::star: {
 					const size_t high = hidden(pos) ? pos : c.limit;
-					if (x.next == 0 && !c.record) {
+					if (!Approximate && x.next == 0 && !c.record) {
 						if (high == c.limit) {
 							pos = c.limit;
 							ok = true;
 						}
 						break;
 					}
-					_stack.push_back({x.next, static_cast<uint32_t>(_log.size()), high, pos});
+					_stack.push_back({with(x.next), static_cast<uint32_t>(_log.size()), high, pos});
+					if constexpr (Approximate)
+						goto left;
 					break;
 				}
 				case node::kind::num: {
+					[[maybe_unused]] const size_t waiting = _stack.size();
 					size_t run = 0;
 					while (pos + run < c.limit && text[pos + run] >= '0' && text[pos + run] <= '9')
 						++run;
@@ -767,12 +849,15 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 						const auto d = static_cast<uint64_t>(text[pos + length - 1] - '0');
 						std::ignore = lesh::accumulate_digit(value, d, 10, kUnbounded);
 						if (value >= x.low && value <= x.high)
-							_stack.push_back({x.next, static_cast<uint32_t>(_log.size()), pos + length, npos});
+							_stack.push_back({with(x.next), static_cast<uint32_t>(_log.size()), pos + length, npos});
 					}
+					if constexpr (Approximate)
+						if (_stack.size() > waiting)
+							goto left;
 					break;
 				}
 				case node::kind::split:
-					_stack.push_back({x.alt, static_cast<uint32_t>(_log.size()), pos, npos});
+					_stack.push_back({with(x.alt), static_cast<uint32_t>(_log.size()), pos, npos});
 					ok = true;
 					n = x.next;
 					continue;
@@ -788,13 +873,48 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 				case node::kind::at_end:
 					ok = pos == text.size();
 					break;
+				case node::kind::slack:
+					if constexpr (Approximate)
+						if (errors < x.slot && pos < c.limit && !hidden(pos)) {
+							const uint32_t before = errors++;
+							_stack.push_back({with(n), static_cast<uint32_t>(_log.size()),
+							                  pos + length_at(pos), npos});
+							errors = before;
+						}
+					ok = true;
+					break;
 				case node::kind::span: {
+					if constexpr (Approximate) {
+						const size_t width = c.limit - pos + 1;
+						region visited(_visited, _nodes.size() * width * layers);
+						region ends(_ends, width * layers);
+						approximate sub{{text, pos, c.limit, width, visited.at, ends.at, true, nullptr, c.period, c.ascii}, layers, errors};
+						std::ignore = run<true>(sub, x.alt, pos);
+						for (size_t e = 0; e < width; ++e) {
+							int excluded = -1;  // not asked yet
+							for (size_t made = layers; made-- > 0;) {
+								const size_t at = e * layers + made;
+								if ((_ends[ends.at + at / 64] & (uint64_t{1} << (at % 64))) == 0)
+									continue;
+								for (uint64_t k = 0; k < x.high && excluded <= 0; ++k) {
+									region seen(_visited, _nodes.size() * (e + 1) * layers);
+									approximate check{{text, pos, pos + e, e + 1, seen.at, 0, false, nullptr, false, c.ascii}, layers, 0};
+									excluded = run<true>(check, _exclusions[x.low + k], pos) ? 1 : 0;
+								}
+								if (excluded == 1)
+									break;
+								_stack.push_back({x.next | static_cast<uint32_t>(made) << kErrorShift,
+								                  static_cast<uint32_t>(_log.size()), pos + e, npos});
+							}
+						}
+						goto left;
+					}
 					// Every end the main part reaches from here...
 					const size_t width = c.limit - pos + 1;
 					region visited(_visited, _nodes.size() * width);
 					region ends(_ends, width);
 					context sub{text, pos, c.limit, width, visited.at, ends.at, true, nullptr, c.period, c.ascii};
-					std::ignore = run(sub, x.alt, pos);
+					std::ignore = run<false>(sub, x.alt, pos);
 					// ...that no exclusion also matches, the longest tried first.
 					for (size_t e = 0; e < width; ++e) {
 						if ((_ends[ends.at + e / 64] & (uint64_t{1} << (e % 64))) == 0)
@@ -804,7 +924,7 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 							const size_t w = e + 1;
 							region seen(_visited, _nodes.size() * w);
 							context check{text, pos, pos + e, w, seen.at, 0, false, nullptr, false, c.ascii};
-							excluded = run(check, _exclusions[x.low + k], pos);
+							excluded = run<false>(check, _exclusions[x.low + k], pos);
 						}
 						if (!excluded)
 							_stack.push_back({x.next, static_cast<uint32_t>(_log.size()), pos + e, npos});
@@ -812,10 +932,39 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 					break;
 				}
 			}
-			if (!ok)
-				break;
+			if (!ok) {
+				if constexpr (!Approximate) {
+					break;
+				} else {
+					// zsh's order, which decides what a group captures: a character of
+					// the subject too many, two swapped, one wrong, one missing.
+					if (errors >= x.slot || x.what == node::kind::end || (c.period && entered == 0 && !text.empty() && text[0] == '.'))
+						break;
+					++errors;
+					const auto log = static_cast<uint32_t>(_log.size());
+					const bool written = x.what == node::kind::chr;
+					if (written)
+						_stack.push_back({with(x.next), log, entered, npos});
+					if (entered >= c.limit)
+						break;
+					const size_t past = entered + length_at(entered);
+					if (past > c.limit)
+						break;
+					if (written) {
+						_stack.push_back({with(x.next), log, past, npos});
+						size_t length = 1;
+						if (x.low != 0 && past < c.limit &&
+						    is_character(_nodes[x.next], value_at(entered, length)) &&
+						    is_character(x, value_at(past, length)) && past + length <= c.limit)
+							_stack.push_back({with(_nodes[x.next].next), log, past + length, npos});
+					}
+					pos = past;
+					continue;
+				}
+			}
 			n = x.next;
 		}
+	left:;
 	}
 	rollback(log_base);
 	return false;
@@ -828,11 +977,12 @@ bool extended_pattern::match(std::string_view text, size_t from, size_t to, bool
 	for (size_t& s : _slots)
 		s = npos;
 	const size_t width = to - from + 1;
-	region visited(_visited, _nodes.size() * width);
+	const size_t layers = size_t{1} + _errors;
+	region visited(_visited, _nodes.size() * width * layers);
 	const bool ascii = pattern_detail::ascii(text);
-	context c{text, from, to, width, visited.at, 0, false, nullptr, period_is_special, ascii};
+	approximate c{{text, from, to, width, visited.at, 0, false, nullptr, period_is_special, ascii}, layers, 0};
 	const uint32_t log_base = static_cast<uint32_t>(_log.size());
-	const bool matched = run(c, _start, from);
+	const bool matched = _errors == 0 ? run<false>(c, _start, from) : run<true>(c, _start, from);
 	_log.resize(log_base);
 	if (matched && caps != nullptr) {
 		caps->backrefs = _backrefs;
@@ -850,24 +1000,68 @@ bool extended_pattern::match(std::string_view text, size_t from, size_t to, bool
 	return matched;
 }
 
+bool extended_pattern::counts_errors(std::string_view text, uint32_t& errors) const noexcept {
+	if (_errors == 0)
+		return true;  // matched as it is
+	const size_t width = text.size() + 1;
+	const size_t layers = std::max<size_t>(_errors, errors) + 1;
+	region visited(_visited, _nodes.size() * width * layers);
+	region found(_ends, width * layers);
+	approximate c{{text, 0, text.size(), width, visited.at, found.at, true, nullptr, false, pattern_detail::ascii(text)}, layers, errors};
+	std::ignore = run<true>(c, _start, 0);
+	for (size_t made = errors; made < layers; ++made) {
+		const size_t at = text.size() * layers + made;
+		if ((_ends[found.at + at / 64] & (uint64_t{1} << (at % 64))) != 0) {
+			errors = static_cast<uint32_t>(made);
+			return true;
+		}
+	}
+	return false;
+}
+
+// The shortest is asked for one length at a time: what the subject holds after a
+// match decides which characters count as missing.
+size_t extended_pattern::approximate_end(std::string_view text, size_t from, size_t to,
+                                         bool shortest) const noexcept {
+	if (shortest) {
+		for (size_t end = from;; end += grapheme::character_length(text, end)) {
+			if (match(text, from, end, false, nullptr))
+				return end;
+			if (end >= to)
+				return no_end;
+		}
+	}
+	size_t out = no_end;
+	const size_t width = to - from + 1;
+	const size_t layers = size_t{1} + _errors;
+	region visited(_visited, _nodes.size() * width * layers);
+	approximate c{{text, from, to, width, visited.at, 0, true, &out, false, pattern_detail::ascii(text)}, layers, 0};
+	const uint32_t log_base = static_cast<uint32_t>(_log.size());
+	std::ignore = run<true>(c, _start, from);
+	_log.resize(log_base);
+	return out;
+}
+
 size_t extended_pattern::match_end(std::string_view text, size_t from, size_t to,
                                    bool shortest) const noexcept {
 	size_t out = no_end;
 	if (_nodes.empty())
 		return out;
+	if (_errors != 0) [[unlikely]]
+		return approximate_end(text, from, to, shortest);
 	const size_t width = to - from + 1;
 	region visited(_visited, _nodes.size() * width);
 	const bool ascii = pattern_detail::ascii(text);
 	if (!shortest && !_longest) {
 		context c{text, from, to, width, visited.at, 0, true, &out, false, ascii};
 		const uint32_t log_base = static_cast<uint32_t>(_log.size());
-		std::ignore = run(c, _start, from);
+		std::ignore = run<false>(c, _start, from);
 		_log.resize(log_base);
 		return out;
 	}
 	region found(_ends, width);
 	context c{text, from, to, width, visited.at, found.at, true, nullptr, false, ascii};
-	std::ignore = run(c, _start, from);
+	std::ignore = run<false>(c, _start, from);
 	for (size_t e = 0; e < width; ++e) {
 		if ((_ends[found.at + e / 64] & (uint64_t{1} << (e % 64))) == 0)
 			continue;

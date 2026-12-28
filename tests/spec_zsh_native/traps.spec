@@ -281,3 +281,9 @@ trap '' HUP; "$TESTEE" -fc 'zmodload zsh/system; (kill -HUP $sysparams[pid]; ech
 === expect
 kept
 kept
+
+--- a substitution lists the TRAPEXIT that runs at its end (#319)
+TRAPEXIT() { echo hi }; x=$(trap); echo "<$x>"; x=`trap`; echo "<$x>"; x=$(:; eval trap); echo "<$x>"; echo "$( (trap); trap )"; cat <(trap | grep hi)
+
+--- a function lists none its caller set, unless posixtraps
+TRAPEXIT() { echo hi }; f() { trap; echo "$(trap)" }; f; g() { TRAPEXIT() { echo ho }; trap; f }; g; unfunction TRAPEXIT; setopt posixtraps; TRAPEXIT() { echo hi }; f

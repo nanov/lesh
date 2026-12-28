@@ -1715,6 +1715,9 @@ private:
 
 	// The operand position the grammar requires something in, and nothing is.
 	node_index cond_missing() noexcept {
+		if (_cond_defect == parse_error::none && _zsh_grammar && _cond_no_condition == 0 &&
+		    peek().kind != token_kind::end)
+			_cond_no_condition = _index | cond_stopped_at;
 		record_missing(_cond_defect, parse_error::missing_operand);
 		return no_node;
 	}
@@ -1846,7 +1849,8 @@ private:
 			                                    : lex_mode::conditional_operand);
 			if (!at_cond_word()) {
 				_scratch.truncate(mark);
-				return cond_missing();
+				return binary == cond_op::str_lt || binary == cond_op::str_gt ? cond_missing()
+				                                                              : cond_expected(first);
 			}
 			const word_role role = binary == cond_op::str_eq || binary == cond_op::str_ne
 				? word_role::cond_pattern
@@ -1970,8 +1974,12 @@ private:
 			_scratch.push(expr);
 			skip_cond_newlines();
 			// Something other than `]]` after a whole expression: `[[ a ) ]]`.
-			if (!at_cond_close() && peek().kind != token_kind::end)
-				cond_missing();
+			if (!at_cond_close() && peek().kind != token_kind::end) {
+				if (at_cond_word() && _tree[expr].kind == node_kind::cond_binary)
+					cond_expected(_tree[expr].first_token | cond_after_whole);
+				else
+					cond_missing();
+			}
 		}
 		// Recovery: step over what is left of a malformed expression, up to its
 		// `]]` or to whatever ends a command, so none of it is read as commands.

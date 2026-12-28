@@ -946,3 +946,73 @@ TEST_F(ExecutorTypeset, TypesetTTiesAPairAndPrintsIt) {
 TEST_F(ExecutorTypeset, TypesetUPathThenAppendStaysUnique) {
 	EXPECT_EQ(capture("PATH=/a:/b:/a; typeset -U path; path+=(/b /c); echo $PATH"), "/a:/b:/c\n");
 }
+
+// The base an integer is shown in (#319). What zsh prints is pinned in
+// tests/spec_zsh_native/number_bases.spec; here is what the state keeps.
+
+TEST_F(ExecutorTypeset, AnIntegerKeepsItsBaseBesideItsDigits) {
+	ASSERT_EQ(run("(( x = 0xff ))"), 0);
+	EXPECT_EQ(value_of(state, "x"), "16#FF");
+	EXPECT_EQ(state.numeric_base("x"), 16);
+	EXPECT_EQ(state.get("x"), 255);
+	ASSERT_EQ(run("(( x += 1 )); y=$x; (( z = x ))"), 0);
+	EXPECT_EQ(value_of(state, "x"), "16#100");
+	EXPECT_EQ(value_of(state, "z"), "256");
+	EXPECT_EQ(state.numeric_base("y"), 0);
+	EXPECT_EQ(state.numeric_base("z"), 0);
+}
+
+TEST_F(ExecutorTypeset, AConstantReadInOneEvaluationIsForgottenInTheNext) {
+	ASSERT_EQ(run("integer i; : $(( 0x1f )); (( i = 3 )); a=(1 2); (( j = a[0x1] )); for (( k = 0; k < 2; k++ )); do :; done"), 0);
+	EXPECT_EQ(value_of(state, "i"), "3");
+	EXPECT_EQ(value_of(state, "j"), "1");
+	EXPECT_EQ(value_of(state, "k"), "2");
+}
+
+TEST_F(ExecutorTypeset, TheSmallestIntegerInABase) {
+	ASSERT_EQ(run("(( x = -0x7fffffffffffffff - 1 )); (( y = x ))"), 0);
+	EXPECT_EQ(value_of(state, "x"), "-16#8000000000000000");
+	EXPECT_EQ(value_of(state, "y"), "-9223372036854775808");
+	ASSERT_EQ(run("typeset -i 2 x"), 0);
+	EXPECT_EQ(value_of(state, "x"), "-2#1" + std::string(63, '0'));
+}
+
+TEST_F(ExecutorTypeset, TheBaseFollowsCbasesAndLocals) {
+	ASSERT_EQ(run("(( x = 0xff )); setopt cbases"), 0);
+	EXPECT_EQ(value_of(state, "x"), "0xFF");
+	ASSERT_EQ(run("unsetopt cbases; f() { local x; x=5; setopt localoptions cbases; g; }; g() { seen=$x; }; f"), 0);
+	EXPECT_EQ(value_of(state, "x"), "16#FF");
+	EXPECT_EQ(value_of(state, "seen"), "5");
+	ASSERT_EQ(run("y=$(x=1; unset x; echo ${x-gone})"), 0);
+	EXPECT_EQ(value_of(state, "y"), "gone");
+	EXPECT_EQ(value_of(state, "x"), "16#FF");
+}
+
+TEST_F(ExecutorTypeset, AnExpressionStartedAgainReadsItsBasesOnce) {
+	// The float makes the evaluator begin again in its wide pass.
+	ASSERT_EQ(run("(( x = 0xff, f = 1.5, y = 3 ))"), 0);
+	EXPECT_EQ(value_of(state, "x"), "16#FF");
+	EXPECT_EQ(value_of(state, "y"), "16#3");
+}
+
+TEST_F(ExecutorTypeset, TheShAndBashPresetsShowDecimal) {
+	for (const auto shell : {emulation::sh, emulation::bash}) {
+		state.install_emulation({shell, true});
+		ASSERT_EQ(run("unset x; (( x = 0xff )) || : $(( x = 0xff ))"), 0);
+		EXPECT_EQ(value_of(state, "x"), "255");
+	}
+}
+
+TEST_F(ExecutorTypeset, AWriteAfterAnOutputBaseIsUndoneAndMadeOnce) {
+	// The integer pass writes `a` before it meets the base; the wide one makes both writes.
+	ASSERT_EQ(run("a=1 b=1 n=0; (( n++, a = 20, b = [#16] 30 ))"), 0);
+	EXPECT_EQ(value_of(state, "n"), "1");
+	EXPECT_EQ(value_of(state, "a"), "20");
+	EXPECT_EQ(value_of(state, "b"), "16#1E");
+	EXPECT_EQ(state.output_form, nullptr);
+	ASSERT_EQ(run("(( b = [#2_1] -0x7fffffffffffffff - 1 ))"), 0);
+	EXPECT_EQ(value_of(state, "b").size(), 3 + 64 + 63u);
+	ASSERT_EQ(run("a=(1 2); (( a[1] = [#16] 30 ))"), 0);
+	EXPECT_EQ(elements_of(state, "a"), (strings{"16#1E", "2"}));
+	EXPECT_EQ(state.output_form, nullptr);
+}

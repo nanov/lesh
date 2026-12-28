@@ -69,6 +69,19 @@ the other way. A name the table does not have is an error, status 1, as in zsh.
 `-h`, `-H`, `-t`, `-f`, and an integer base other than 10 (lesh's arithmetic
 reads no `base#n`). Each reports and returns 2.
 
+**The base of an integer** (#319, which replaces the refusal above). In the
+presets with zsh's arithmetic an integer without a base takes the base of the
+last constant that names one (`0xff`, `16#ff`, `[16]255`, `010` under
+octalzeroes), of those read in the same evaluation before the write. It keeps
+that base until it is unset, its type changes or `typeset -i N` names another.
+A constant in a subscript, in the value of a variable or in a math function's
+argument does not count, and elements and scalars never have a base. They take
+the text in the form of the last `[#base]` read before the write, if there is
+one. A declaration with a value leaves the variable's old text out:
+`a=16#A; integer a=5` is 5, and `integer a` alone is `16#A`. The
+variable holds the text it is shown as, `16#FF`, with the digits and the base
+in the side table of attributes. No variable is larger for it.
+
 ## Consequences
 
 - B02typeset goes from 0/79 to 21/79. The rest needs what this ticket does not

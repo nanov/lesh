@@ -30,7 +30,8 @@ namespace lesh::runtime {
 //   (#b) (#B)        groups after it capture into match/mbegin/mend
 //   (#m) (#M)        the whole match into MATCH/MBEGIN/MEND
 //   (#s) (#e)        the start, the end of the subject
-//   (#aN)            approximate matching: ACCEPTED and matched exactly
+//   (#aN)            up to N errors, a character changed, missing, added or
+//                    swapped with the next one
 //   (#q...)          a glob qualifier: ignored by the matcher
 //   @( *( +( ?( !(   ksh's forms (pattern_ksh)
 //
@@ -41,6 +42,11 @@ namespace lesh::runtime {
 // pattern.cpp's `*` loop gets from remembering one star. An exclusion or a
 // negation is a SPAN: its main part is run once to collect every end it can
 // reach, each end the exclusions do not also match continues the match.
+//
+// `(#aN)` is zsh's walk: an error is taken only where a node fails, and only the
+// characters written in the pattern may be missing, wrong or swapped. The state is
+// then (node, position, errors), in an instance of the walk of its own, so that a
+// pattern without the flag runs the code it always did.
 
 enum pattern_dialect : uint8_t {
 	pattern_extended = 1u << 0,  // extendedglob
@@ -105,28 +111,36 @@ public:
 	[[nodiscard]] size_t match_end(std::string_view text, size_t from, size_t to,
 	                               bool shortest) const noexcept;
 
+	// Whether `text` matches after `errors` made elsewhere; adds the fewest it takes.
+	[[nodiscard]] bool counts_errors(std::string_view text, uint32_t& errors) const noexcept;
+
 	[[nodiscard]] bool wants_captures() const noexcept { return _backrefs || _whole; }
 	[[nodiscard]] bool numbered_groups() const noexcept { return _groups != 0; }
 
 	struct node {
 		enum class kind : uint8_t {
-			end, chr, any, bracket, star, num, split, open, close, at_start, at_end, span
+			end, chr, any, bracket, star, num, split, open, close, at_start, at_end, span,
+			slack  // before an end where errors are allowed: a character too many
 		};
 		kind what = kind::end;
 		uint8_t fold = 0;   // 0 exact, 1 (#i), 2 (#l)
-		uint16_t slot = 0;  // open/close: the capture slot
+		uint16_t slot = 0;  // open/close: the capture slot; else the errors allowed here
 		uint32_t next = 0;
 		uint32_t alt = 0;   // split: the second choice; span: the main part
 		char32_t value = 0; // chr
 		uint32_t at = 0;    // bracket: its `[` in the pattern
-		uint64_t low = 0;   // num: the bounds; span: first exclusion, and count
+		uint64_t low = 0;   // num: the bounds; span: first exclusion, and count;
+		                    // chr: whether the next node is the next character
 		uint64_t high = 0;
 	};
 	struct ast;
 
 private:
 	struct context;
+	struct approximate;
+	template <bool Approximate>
 	bool run(context& c, uint32_t start, size_t pos) const noexcept;
+	size_t approximate_end(std::string_view text, size_t from, size_t to, bool shortest) const noexcept;
 	uint32_t emit(const tl::vector<ast>& tree, uint32_t at, uint32_t next) noexcept;
 
 	std::string_view _pattern;
@@ -138,6 +152,7 @@ private:
 	bool _whole = false;
 	bool _longest = false;  // bash's reading: the longest end, not the first
 	bool _too_big = false;
+	uint8_t _errors = 0;    // the most any `(#aN)` of it allows
 
 	// Scratch, kept between matches so a directory scan allocates once.
 	mutable tl::vector<uint64_t> _visited;
