@@ -1983,6 +1983,13 @@ std::int32_t session::execute(std::string_view line) {
 			ev.line = line.data();
 			ev.line_len = line.size();
 			_state.run_hooks(ev);
+			// Nor one in these (#423), which leave it to be taken here.
+			if (_state.signals().pending(SIGINT)) [[unlikely]] {
+				if (!called_off)
+					_executor.begin_line();
+				(void)_executor.traps_at_prompt();
+				called_off = called_off || _executor.interrupter() == SIGINT;
+			}
 		}
 
 		const auto began = tl::steady_clock::now();

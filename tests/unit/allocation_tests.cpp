@@ -3009,6 +3009,10 @@ size_t lesh_side(size_t counted, std::uint64_t lua_made) {
 	return counted >= lua_made ? counted - static_cast<size_t>(lua_made) : counted;
 }
 
+// Rounds before a count that includes Lua's own heap: what is hot is compiled
+// once, traces and side traces (#423), and that is not what a round costs.
+constexpr int kUntilCompiled = 200;
+
 struct lua_editor {
 	lesh::testing::temp_path dir;
 	tl::buffer_pool pool{BUFFER_POOL_SIZE};
@@ -3127,6 +3131,8 @@ TEST_F(AllocationTest, ComposingAKeyWithKCostsNoHeapAtAll) {
 	                  "end\n"
 	                  "compose()"))
 		<< e.lua.last_error();
+	for (int i = 0; i < kUntilCompiled; ++i)
+		(void)e.run("compose()");
 	const size_t counted = mallocs_during([&] { (void)e.run("compose()"); });
 	// `run_string` loads a chunk, which is Lua's and not the composition's: the
 	// same call with an empty body is the baseline.
@@ -3167,7 +3173,7 @@ TEST_F(AllocationTest, AWarmLuaReactorEmitCostsNoHeapAtAll) {
 		ui::run_reactor_here("warm", found->fn, found->userdata, snapshot, superseded,
 		                     batch);
 	};
-	for (int i = 0; i < 4; ++i)
+	for (int i = 0; i < kUntilCompiled; ++i)
 		round();
 	ASSERT_EQ(batch.spans.size(), 2u) << "the reactor emitted nothing to keep";
 	ASSERT_EQ(batch.texts.size(), 1u);
@@ -3215,7 +3221,7 @@ TEST_F(AllocationTest, AWarmLuaReactorEmitWithAStylesValueCostsNoHeapAtAll) {
 		ui::run_reactor_here("warm_pen", found->fn, found->userdata, snapshot, superseded,
 		                     batch);
 	};
-	for (int i = 0; i < 4; ++i)
+	for (int i = 0; i < kUntilCompiled; ++i)
 		round();
 	ASSERT_EQ(batch.spans.size(), 2u) << "the reactor emitted nothing to keep";
 	ASSERT_EQ(reg.literal_pens.size(), 4u);
@@ -3422,9 +3428,11 @@ TEST_F(AllocationTest, ComposingATypedPromptCostsNothingWarm) {
 	                  "end\n"
 	                  "function nothing() end\n"
 	                  "function many(f) for i = 1, 100 do f() end end\n"
-	                  "many(compose); many(nothing)\n"
-	                  "collectgarbage('stop')"))
+	                  "many(compose); many(nothing)"))
 		<< e.lua.last_error();
+	for (int i = 0; i < kUntilCompiled; ++i)
+		(void)e.run("many(compose) many(nothing)");
+	ASSERT_TRUE(e.run("collectgarbage('stop')")) << e.lua.last_error();
 	std::uint64_t lua_before = lua::key_bindings::lua_allocations();
 	const size_t with = mallocs_during([&] { ASSERT_TRUE(e.run("many(compose)")) << e.lua.last_error(); });
 	const std::uint64_t lua_with = lua::key_bindings::lua_allocations() - lua_before;
@@ -3462,9 +3470,11 @@ TEST_F(AllocationTest, SettingThePromptFromEitherFormCostsOnlyTheEngine) {
 	                  "end\n"
 	                  "function nothin() end\n"
 	                  "function many(f) for i = 1, 100 do f() end end\n"
-	                  "many(typed); many(templ); many(nothin)\n"
-	                  "collectgarbage('stop')"))
+	                  "many(typed); many(templ); many(nothin)"))
 		<< e.lua.last_error();
+	for (int i = 0; i < kUntilCompiled; ++i)
+		(void)e.run("many(typed) many(templ) many(nothin)");
+	ASSERT_TRUE(e.run("collectgarbage('stop')")) << e.lua.last_error();
 	const auto measure = [&](const char* chunk, std::uint64_t& lua_made) {
 		const std::uint64_t before = lua::key_bindings::lua_allocations();
 		const size_t counted = mallocs_during([&] { ASSERT_TRUE(e.run(chunk)) << e.lua.last_error(); });

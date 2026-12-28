@@ -194,6 +194,9 @@ public:
 	// The signal that ended the line since begin_line: SIGINT without a trap, or
 	// minus the signal whose TRAPxxx said so. 0 for none.
 	[[nodiscard]] int interrupter() const noexcept { return _interrupter; }
+	// Whether it is still ending the line: what runs commands of its own - Lua's
+	// `lesh.cmd` - is to end as well.
+	[[nodiscard]] bool line_given_up() const noexcept { return _flow == control_flow::interrupted; }
 	[[nodiscard]] bool ran_command() const noexcept { return _ran_command; }
 	// `jobs` told of them, so the next `exit` need not: zsh's and bash's rule.
 	[[nodiscard]] bool listed_jobs() const noexcept { return _listed_jobs; }

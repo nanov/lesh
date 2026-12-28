@@ -121,7 +121,7 @@ void arm(reactors::record& r) {
 
 void disarm(reactors::record& r) {
 	g_running = nullptr;
-	guard_disarm(r.thread, r.slice);
+	guard_disarm(r.slice);
 }
 
 int req_len(lua_State* L) {

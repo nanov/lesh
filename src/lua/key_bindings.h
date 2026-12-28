@@ -44,6 +44,7 @@
 
 #include "lua/context.h"
 #include "lua/run.h"
+#include "lua/runaway_guard.h"
 #include "lua/stdlib.h"
 #include "lua/terminal.h"
 #include "leshtl/clock.h"
@@ -107,6 +108,10 @@ public:
 	// it has, `kitty_keyboard()`'s false means "not yet", not "no". A host with
 	// no terminal to ask has its answer already.
 	[[nodiscard]] virtual bool keyboard_answered() const noexcept { return true; }
+	// Whether the terminal sends Ctrl-C as a key now, which nobody reads while
+	// Lua runs; and to have it sent as SIGINT until the host's next turn (#423).
+	[[nodiscard]] virtual bool interrupt_is_a_key() const noexcept { return false; }
+	virtual void send_interrupts() noexcept {}
 	// A binding suspended: a request is waiting in `take_request`. Called from
 	// inside the action, so the host only notes it.
 	virtual void binding_suspended() noexcept = 0;
@@ -406,7 +411,7 @@ private:
 class entered {
 public:
 	entered(key_bindings& hub, entry kind, std::uint64_t scope = 0) noexcept
-		: _hub(hub), _outer(hub._context) {
+		: _hub(hub), _outer(hub._context), _running(hub._L, hub._host) {
 		hub._context = hub.nested(kind, scope);
 	}
 	~entered() {
@@ -421,6 +426,7 @@ public:
 private:
 	key_bindings& _hub;
 	context _outer;
+	lua_running _running;
 };
 
 } // namespace lesh::lua

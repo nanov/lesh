@@ -20,6 +20,7 @@ extern "C" {
 
 #include <atomic>
 #include <charconv>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 
@@ -546,10 +547,15 @@ std::int32_t key_bindings::drive(slot& s, lesh_editor* editor, int nargs) {
 	s.at = slot::phase::running;
 	const auto started = tl::steady_clock::now();
 	int status = 0;
+	bool cut = false;
 	{
 		const entered in{*this, entry::task, s.serial};
 		status = protected_resume(s.thread, nargs);
+		cut = status != 0 && status != LUA_YIELD && lua_running::interrupted();
 	}
+	// The line being typed stays, as when Ctrl-C ends the program a binding runs.
+	if (cut && editor != nullptr)
+		_shell.signals().discard_pending(SIGINT);
 	time_slice(*s.origin, tl::steady_clock::now() - started);
 	s.editor = nullptr;
 
@@ -576,7 +582,7 @@ std::int32_t key_bindings::drive(slot& s, lesh_editor* editor, int nargs) {
 	if (status == LUA_YIELD)
 		report(*s.origin, "a coroutine yielded outside a lesh wait (lesh.run, lesh.sleep, "
 		                  "job:wait); it was abandoned");
-	else {
+	else if (!cut) {
 		const char* message = lua_tostring(s.thread, -1);
 		report(*s.origin, message != nullptr ? message : "(error object is not a string)");
 	}
@@ -815,7 +821,10 @@ const run_outcome& key_bindings::run_now(lua_State* L) noexcept {
 	_blocking_spec.clear();
 	_blocking_outcome.clear();
 	read_run_spec(L, _blocking_spec);
-	run_blocking(_blocking_spec, _shell, _blocking_outcome);
+	{
+		const lua_waiting wait;
+		run_blocking(_blocking_spec, _shell, _blocking_outcome);
+	}
 	_blocking_spec.clear();
 	return _blocking_outcome;
 }

@@ -937,7 +937,7 @@ int search_config(lua_State* L) {
 	}
 	if (status != 0)
 		return lua_error(L);
-	interpret_only(L);
+	self->loaded(L);
 	return 1;
 }
 

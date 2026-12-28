@@ -255,8 +255,8 @@ function lesh.in_subshell() end
 ---@return number ms
 function lesh.now() end
 
----Lets LuaJIT compile `fn` and the functions defined inside it. Ctrl-C does not
----interrupt a compiled loop.
+---Lets LuaJIT compile `fn` and the functions defined inside it while the config
+---loads. After the load it does so without being asked.
 ---@generic F: function
 ---@param fn F
 ---@return F

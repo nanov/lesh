@@ -26,6 +26,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
@@ -130,12 +131,63 @@ void attach_error_finalizer(lua_State*) {}
 void set_jit_engine(bool on) noexcept { g_jit_engine = on; }
 bool jit_engine() noexcept { return g_jit_engine; }
 
-void interpret_only(lua_State* L) noexcept {
-	if (g_jit_engine)
-		(void)luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_OFF);
+namespace {
+
+// The registry's list of what `load_over` has to do: chunks to compile, and the
+// user's own `jit.off` and `jit.on` calls as {function, its arguments}.
+constexpr const char* kLoaded = "lesh.loaded";
+
+// Appends what is on top of `L`, and pops it.
+void note_loaded(lua_State* L) {
+	lua_getfield(L, LUA_REGISTRYINDEX, kLoaded);
+	if (lua_isnil(L, -1)) {
+		lua_pop(L, 1);
+		lua_newtable(L);
+		lua_pushvalue(L, -1);
+		lua_setfield(L, LUA_REGISTRYINDEX, kLoaded);
+	}
+	lua_insert(L, -2);
+	lua_rawseti(L, -2, static_cast<int>(lua_objlen(L, -2)) + 1);
+	lua_pop(L, 1);
 }
 
-namespace {
+// `runtime::loaded` and `load_over` allocate, so where no Lua is below them they
+// run in a protected call of these. Both are made with the state: pushing a new
+// C function could raise as well.
+int mark_loaded(lua_State* L) {
+	static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)))->loaded(L);
+	return 0;
+}
+
+int lift_marks(lua_State* L) {
+	lua_getfield(L, LUA_REGISTRYINDEX, kLoaded);
+	if (!lua_istable(L, 1))
+		return 0;
+	const int noted = static_cast<int>(lua_objlen(L, 1));
+	for (int i = 1; i <= noted; ++i) {
+		lua_rawgeti(L, 1, i);
+		if (lua_isfunction(L, -1))
+			(void)luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_ON);
+		lua_pop(L, 1);
+	}
+	lua_pushnil(L);
+	lua_setfield(L, LUA_REGISTRYINDEX, kLoaded);
+	// The user's own calls over them, in their order.
+	for (int i = 1; i <= noted; ++i) {
+		lua_rawgeti(L, 1, i);
+		if (lua_istable(L, -1)) {
+			for (int at = 1; at <= 3; ++at)
+				lua_rawgeti(L, 2, at);
+			lua_call(L, 2, 0);
+		}
+		lua_settop(L, 1);
+	}
+	return 0;
+}
+
+runtime& runtime_of(lua_State* L) {
+	return *static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(2)));
+}
 
 // Whether `message` starts `<name>:<digits>:`, the shape LuaJIT gives a
 // positioned error. The name runs to the first colon and holds no space.
@@ -152,8 +204,8 @@ bool has_position(std::string_view message) {
 }
 
 // `load`, `loadstring`, `loadfile` and `dofile`: the stock ones, then the
-// chunk they made marked interpreted, so code a script loads for itself is not
-// compiled behind its back either. Upvalue 1 is the stock function.
+// chunk they made marked as `runtime::loaded` marks it. Upvalue 1 is the stock
+// function, 2 the runtime.
 int marked_loader(lua_State* L) {
 	const int n = lua_gettop(L);
 	lua_pushvalue(L, lua_upvalueindex(1));
@@ -161,7 +213,7 @@ int marked_loader(lua_State* L) {
 	lua_call(L, n, LUA_MULTRET);
 	if (lua_gettop(L) >= 1 && lua_isfunction(L, 1) && !lua_iscfunction(L, 1)) {
 		lua_pushvalue(L, 1);
-		interpret_only(L);
+		runtime_of(L).loaded(L);
 		lua_pop(L, 1);
 	}
 	return lua_gettop(L);
@@ -171,23 +223,65 @@ int marked_dofile(lua_State* L) {
 	const char* const name = luaL_optstring(L, 1, nullptr);
 	if (luaL_loadfile(L, name) != 0)
 		return lua_error(L);
-	interpret_only(L);
+	runtime_of(L).loaded(L);
 	lua_call(L, 0, LUA_MULTRET);
 	return lua_gettop(L) - 1;
 }
 
-void mark_stock_loaders(lua_State* L) {
+// `jit.off` and `jit.on` (upvalue 1): one made for a function while a config
+// loads is made again when the load is over, which would lift it.
+int kept_mode(lua_State* L) {
+	lua_settop(L, 2);
+	if (lua_isboolean(L, 1) && lua_toboolean(L, 1) != 0) {
+		// `true` is the function that called, which this frame hides.
+		lua_Debug ar;
+		if (lua_getstack(L, 1, &ar) != 0 && lua_getinfo(L, "f", &ar) != 0)
+			lua_replace(L, 1);
+	}
+	if (lua_isfunction(L, 1) && runtime_of(L).bindings()->in_config()) {
+		lua_createtable(L, 3, 0);
+		lua_pushvalue(L, lua_upvalueindex(1));
+		lua_rawseti(L, -2, 1);
+		for (int at = 1; at <= 2; ++at) {
+			lua_pushvalue(L, at);
+			lua_rawseti(L, -2, at + 1);
+		}
+		note_loaded(L);
+	}
+	lua_pushvalue(L, lua_upvalueindex(1));
+	lua_insert(L, 1);
+	// With no argument it is the engine's switch.
+	const int args = lua_isnil(L, 2) ? 0 : 2;
+	lua_settop(L, 1 + args);
+	lua_call(L, args, 0);
+	return 0;
+}
+
+void wrap(lua_State* L, lua_CFunction with, runtime& self) {
+	lua_pushlightuserdata(L, &self);
+	lua_pushcclosure(L, with, 2);
+}
+
+void mark_stock_loaders(lua_State* L, runtime& self) {
 	for (const char* name : {"load", "loadstring", "loadfile"}) {
 		lua_getglobal(L, name);
 		if (!lua_isfunction(L, -1)) {
 			lua_pop(L, 1);
 			continue;
 		}
-		lua_pushcclosure(L, marked_loader, 1);
+		wrap(L, marked_loader, self);
 		lua_setglobal(L, name);
 	}
-	lua_pushcfunction(L, marked_dofile);
+	lua_pushnil(L);
+	wrap(L, marked_dofile, self);
 	lua_setglobal(L, "dofile");
+	lua_getglobal(L, "jit");
+	for (const char* name : {"off", "on"}) {
+		lua_getfield(L, -1, name);
+		wrap(L, kept_mode, self);
+		lua_setfield(L, -2, name);
+	}
+	lua_pop(L, 1);
 }
 
 tl::small_string message_of(lua_State* L) {
@@ -218,6 +312,7 @@ runtime::~runtime() {
 	if (_bindings != nullptr)
 		_bindings->set_reactors(nullptr);
 	_reactors.reset();
+	lesh::runtime::release_cpu_tick();
 	if (_L != nullptr)
 		lua_close(_L);
 	_bindings.reset();
@@ -291,13 +386,18 @@ lua_State* runtime::state() {
 		open_libraries(L, *this, path.c_str());
 	}
 	attach_error_finalizer(L);
-	// ADR-0006 AS #261 REFINED IT: the engine runs, and every chunk lesh loads
-	// is marked interpreted as it is loaded (`interpret_only`), so nothing is
-	// compiled unless `lesh.jit(fn)` opts it in. `set_jit_engine(false)` is
-	// ADR-0006's global off.
+	// ADR-0006 AS #261 AND #423 REFINED IT: the engine runs, and a config load is
+	// marked interpreted (`loaded`). `set_jit_engine(false)` is ADR-0006's
+	// global off.
 	if (g_jit_engine)
-		mark_stock_loaders(L);
+		mark_stock_loaders(L, *this);
 	(void)luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | (g_jit_engine ? LUAJIT_MODE_ON : LUAJIT_MODE_OFF));
+
+	lua_pushlightuserdata(L, this);
+	lua_pushcclosure(L, &mark_loaded, 1);
+	_mark_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	lua_pushcfunction(L, &lift_marks);
+	_lift_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 
 	// The cache's door to stripping, taken before user code can replace it.
 	lua_getglobal(L, "string");
@@ -326,15 +426,40 @@ lua_State* runtime::state() {
 	return _L;
 }
 
+void runtime::loaded(lua_State* L) {
+	if (!g_jit_engine || !_bindings->in_config())
+		return;
+	(void)luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_OFF);
+	lua_pushvalue(L, -1);
+	note_loaded(L);
+}
+
+void runtime::load_over() noexcept {
+	lua_State* const L = _L;
+	if (!g_jit_engine || _bindings->in_config())
+		return;
+	lua_rawgeti(L, LUA_REGISTRYINDEX, _lift_ref);
+	if (protected_call(L, 0, 0) != 0)
+		lua_pop(L, 1);
+}
+
 bool runtime::call_loaded(int load_status, std::string_view chunkname) {
 	lua_State* const L = _L;
 	if (load_status == 0) {
-		interpret_only(L);
-		// CONFIG TIME (#277) for as long as the chunk runs: what `lesh.lazy`
-		// asks before it agrees to anything. A job it starts belongs to the
-		// session (scope 0).
-		const entered in{*_bindings, entry::config};
-		load_status = protected_call(L, 0, 0);
+		{
+			// CONFIG TIME (#277) for as long as the chunk runs: what `lesh.lazy`
+			// asks before it agrees to anything. A job it starts belongs to the
+			// session (scope 0).
+			const entered in{*_bindings, entry::config};
+			lua_rawgeti(L, LUA_REGISTRYINDEX, _mark_ref);
+			lua_pushvalue(L, -2);
+			load_status = protected_call(L, 1, 0);
+			if (load_status == 0)
+				load_status = protected_call(L, 0, 0);
+			else
+				lua_remove(L, -2);
+		}
+		load_over();
 		if (load_status == 0) {
 			_last_error.clear();
 			return true;
@@ -374,7 +499,10 @@ bool runtime::run_init() {
 int runtime::run_command(std::string_view source) noexcept {
 	const no_raise phase_two;
 	lesh::runtime::want_stdin();
-	const int status = _executor.run_eval(source);
+	lua_waiting wait;
+	const int status = wait.refused() ? 128 + SIGINT : _executor.run_eval(source);
+	if (_executor.line_given_up())
+		wait.given_up();
 	_state.set_last_status(status);
 	return status;
 }
@@ -406,7 +534,15 @@ bool runtime::source_file(std::string_view path, tl::small_string& error) noexce
 	}
 	int status = 0;
 	lesh::runtime::want_stdin();
-	if (_executor.run_named_file(file, status))
+	lua_waiting wait;
+	if (wait.refused()) {
+		_state.set_last_status(128 + SIGINT);
+		return true;
+	}
+	const bool ran = _executor.run_named_file(file, status);
+	if (_executor.line_given_up())
+		wait.given_up();
+	if (ran)
 		return true;
 	error = file + ": stopped by an error";
 	return false;

@@ -230,14 +230,25 @@ generation, and the result is left on the handle, so a handle kept after its
 record was reused still answers; `lesh.cmd.start` (#280) can hand out the same
 handle. A warm job-callback dispatch measured 317-333 ns in release.
 
-**The JIT engine is on; every chunk lesh loads is interpreted** (#261,
-refining ADR-0006). lesh's loader marks each chunk `jit.off(chunk, true)` as it
-loads it: the prelude, init.lua, every required module, `run_string`, and what
-a script loads itself with `load`, `loadstring`, `loadfile` or `dofile`.
-Config load stays interpreted, as #284 measured it must. `lesh.jit(fn)` opts
-`fn` and the functions nested in it into the compiler.
+**The JIT engine is on; a config load is interpreted, and what it leaves behind
+is compiled** (#261, #423, refining ADR-0006). lesh's loader marks each chunk
+`jit.off(chunk, true)` as it loads it: the prelude, init.lua, every required
+module, `run_string`, and what a script loads itself with `load`, `loadstring`,
+`loadfile` or `dofile`. A load runs once, so its traces would be thrown away
+(#284). When the outermost load returns, the marks are lifted, and LuaJIT
+compiles what is hot in builtins, hooks, reactors, completion providers, prompt
+modules, key bindings, timers and job callbacks.
 
-The acceptance rule was that the engine on with everything marked must cost
+The marks are lifted for whole chunks, not only for the functions handed to
+lesh. A trace ends at a call to a function that is marked interpreted, so a
+callback whose loop calls a local helper or a module's function would not
+compile. After the load, all of the config's Lua runs in callbacks anyway. A
+chunk that a callback loads is not marked at all. A `jit.off(fn)` made while the
+config loads still holds after it, and `jit.off()` turns the compiler off, so
+#423's `lesh.interpret` and global switch were not built. `lesh.jit(fn)` compiles
+`fn` during the load itself.
+
+#261's acceptance rule was that the engine on with everything marked must cost
 nothing against the global off, or the global off stays and `lesh.jit` goes.
 Measured in release on Apple Silicon with `lesh_bench lua`, four runs of each:
 
@@ -257,9 +268,56 @@ trace. Neither is needed. Every wait (`lesh.sleep`, `job:wait`, `lesh.run`,
 `req:superseded()`) is a `lua_CFunction`, and LuaJIT's recorder never puts a
 call to one in a trace: the loop leaves its trace by a side exit and the call
 runs in the interpreter. Two tests prove it, a `lesh.jit` task sleeping inside
-a compiled loop and a `lesh.jit` reactor polling inside one. **Ctrl-C does not
-interrupt a compiled loop**, because compiled code skips the count hook the
-deadline check runs in.
+a compiled loop and a `lesh.jit` reactor polling inside one. 
+
+What #423 changed, in instructions per call, release, arm64 macOS:
+
+| Callback | Interpreted | Compiled, once hot |
+|---|---|---|
+| hook: count, one C call | 429 | 499 |
+| prompt module: one `string.format` | 1,308 | 1,204 |
+| key: walk back over a word | 4,939 | 995 |
+| timer: a table and a closure | 1,860 | 1,864 |
+| provider: 30 candidates | 32,209 | 24,512 |
+| provider: `gmatch` over 40 lines | 106,851 | 108,478 |
+| reactor: `find` over words | 9,034 | 9,256 |
+| reactor: `string.byte` scan of a line | 14,058 | 2,471 |
+| builtin: 1,000 lines built | 746,450 | 524,086 |
+| builtin: 100,000 nested iterations | 7,269,854 | 2,839,445 |
+
+The first call costs the same. Compiling costs 80,000 to 250,000 instructions
+once per callback (15 to 50 µs), after some 60 loop iterations or 110 calls, and
+64 to 96 KB of memory for the first one. The worst steady loss is 70
+instructions a call. Startup did not change (`tools/vitals.py`).
+
+**Ctrl-C and the reactors' deadline stop Lua, compiled or not** (#423). LuaJIT is
+built with `LUAJIT_ENABLE_CHECKHOOK`: every compiled loop reads the hook mask
+once an iteration, about 3 instructions, and leaves its trace when a hook is
+set. The read happens when the trace runs, not when it is recorded, and the error
+is raised by the interpreter after the exit, never on the trace. A hook that is
+always set would leave nothing compiled (a sum loop took 61 ns an iteration with
+one, 5.6 interpreted, 0.9 compiled), so the hook is set only when Lua is to stop:
+
+- Ctrl-C: SIGINT's handler sets it. Before #423 only `lesh.run`, `lesh.cmd` and
+  reads noticed Ctrl-C; a Lua loop of any other kind ran on, interpreted ones
+  too. Lua gets 100,000 more instructions, so that a short callback finishes, and
+  then every instruction raises until the callback returns. A `pcall` cannot keep
+  it. A builtin's status is 130 and the rest of the line is dropped; a key binding
+  is abandoned and the line stays; a `preexec` hook takes the command with it.
+  Shell code that took the Ctrl-C (`lesh.cmd`) counts too, and once it has come
+  no more shell code starts: a loop around `lesh.cmd('sleep 30')` would sleep on.
+- A deadline: a one-shot CPU timer (`ITIMER_PROF`, 5 ms) looks at the slice's
+  budget, so a slice is stopped at the first tick past it. It is armed only while
+  a slice runs, never in an idle shell, and is stopped before an `exec` in place,
+  which would hand it on. Where the user traps SIGPROF, a count hook every 10,000
+  instructions does the work for the length of the slice.
+- Under the kitty keyboard protocol Ctrl-C is a key, which nobody reads while Lua
+  holds the loop. After 20 ms of CPU time in one entry lesh turns the protocol
+  off until the next turn of the loop, and Ctrl-C is a signal again.
+
+Two things stay out of reach, as they were in the interpreter: one long call into
+C, such as `string.find` with a pattern that backtracks, and a `__gc` function,
+where LuaJIT calls no hook.
 
 **A reactor's 25 ms budget is the thread's CPU time, not wall time** (#363,
 amending #309). The guard is a spin detector: it stops a reactor whose Lua runs
@@ -271,18 +329,15 @@ failed 8 runs in 30. A reactor is not to blame for being descheduled. The
 budget now reads `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`, which counts user
 and system time. A reactor that really spins burns 25 ms of CPU and is still
 stopped (30 of 30 under the same load). Every slice runs on the host thread,
-and the budget is the difference from the slice's own start, read lazily at the
-first hook call, so a fiber parked in `req:superseded()` accrues nothing from
+and the budget is the difference from the slice's own start, or from the first
+tick when one was already on its way, so a fiber parked in `req:superseded()` accrues nothing from
 the work done while it is parked. Time a reactor spends blocked in a call such as
 a read is not counted, but the wall clock never stopped those either: the hook
 fires between Lua instructions, not inside a call.
 
 The read is a syscall, not a commpage load: 87 ns against `CLOCK_MONOTONIC_RAW`'s
-14 ns, and `thread_info` costs 630 ns. It happens once every `kHookCount` (10,000)
-instructions, about 10 µs of interpreted work, so it costs under 1% there. The
-short reactor rows in `lesh_bench lua` never reach the hook and did not move. A
-100,000-iteration walk, which reads the clock about 20 times, measured 313-317 µs
-on both clocks, within the noise. The other clocks in `src/lua/` stay on wall
+14 ns, and `thread_info` costs 630 ns. It happens once a tick, every 5 ms of CPU
+time. The other clocks in `src/lua/` stay on wall
 time: the per-binding duration warning reports what the user waited, and timers
 and `lesh.run` deadlines are wall-clock by definition.
 
