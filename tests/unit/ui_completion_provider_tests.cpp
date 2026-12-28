@@ -350,6 +350,29 @@ TEST(UiCompleteProviders, LeshperOffersEveryVerbItHas) {
 	          (std::vector<std::string>{"accept-line", "convert", "import", "lua", "reset-prompt"}));
 }
 
+// #502: the subcommands and options are the ones the builtin parses.
+TEST(UiCompleteProviders, PathOffersItsSubcommandsAndTheirWords) {
+	fixture f;
+	f.shell.define(name_domain::variable, {{"MANPATH", ""}});
+	std::vector<std::string> names;
+	for (const auto& one : lesh::runtime::path_commands()) {
+		names.emplace_back(one.name);
+		EXPECT_EQ(fixture::description_of(f.run("path " + names.back()), names.back()), one.description);
+	}
+	std::sort(names.begin(), names.end());
+	EXPECT_EQ(fixture::texts(f.run("path ")), names);
+	EXPECT_EQ(fixture::texts(f.run("path prepend ")), (std::vector<std::string>{"alpha", "beta"}));
+	EXPECT_EQ(fixture::texts(f.run("path prepend -")), (std::vector<std::string>{"-v"}));
+	EXPECT_EQ(fixture::texts(f.run("path prepend -v MAN")), (std::vector<std::string>{"MANPATH"}));
+	EXPECT_EQ(fixture::texts(f.run("path basename no")), (std::vector<std::string>{"notes.md"}));
+	EXPECT_EQ(fixture::texts(f.run("path sort --key ")),
+	          (std::vector<std::string>{"basename", "dirname", "path"}));
+	EXPECT_EQ(fixture::texts(f.run("path is -t li")), (std::vector<std::string>{"link"}));
+	EXPECT_TRUE(fixture::texts(f.run("path change-extension no")).empty()) << "an extension";
+	EXPECT_EQ(fixture::texts(f.run("path change-extension mp3 no")),
+	          (std::vector<std::string>{"notes.md"}));
+}
+
 TEST(UiCompleteProviders, LeshperOffersFilesOnlyWhereItTakesOne) {
 	fixture f;
 	EXPECT_EQ(fixture::texts(f.run("leshper lua check no")), (std::vector<std::string>{"notes.md"}));

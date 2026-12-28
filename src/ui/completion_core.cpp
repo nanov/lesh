@@ -219,6 +219,44 @@ tl::unique<spec::command_spec> build_leshper() {
 	return b.finish();
 }
 
+// --- path --------------------------------------------------------------------------
+
+// From the table the builtin runs by (#502), its options from the ones it parses.
+tl::unique<spec::command_spec> build_path() {
+	spec::builder b{"path", "edit PATH and take paths apart"};
+	b.rest(spec::builder::root, b.value());
+	const spec::index files = b.value(spec::file, "PATH");
+	const spec::index folders = b.value(spec::directory, "DIR");
+	const spec::index variables = b.value(spec::variable, "NAME");
+	tl::small_string letter;
+	tl::small_string name;
+	for (const runtime::path_command& one : runtime::path_commands()) {
+		const spec::index node = b.subcommand(spec::builder::root, one.name, one.description);
+		for (const args::option& row : one.options) {
+			spec::index value = spec::kNone;
+			if (row.takes == args::arg::required) {
+				value = row.name == nullptr ? variables : b.value(0, row.placeholder);
+				if (row.name != nullptr)
+					for (const std::string_view word : runtime::path_option_words(row.name))
+						b.choice(value, word);
+			}
+			std::string_view spelled[2];
+			std::size_t count = 0;
+			if (row.letter != '\0') {
+				letter.assign("-").push_back(row.letter);
+				spelled[count++] = letter;
+			}
+			if (row.name != nullptr)
+				spelled[count++] = name.assign("--").append(row.name);
+			b.option(node, std::span<const std::string_view>{spelled, count}, row.help_text, value);
+		}
+		if (one.operand == "EXTENSION")
+			b.positional(node, b.value(0, one.operand));
+		b.rest(node, one.operand == "DIR" ? folders : files);
+	}
+	return b.finish();
+}
+
 // --- fg, bg, wait, disown, jobs --------------------------------------------------
 
 class jobs_provider final : public completion_provider {
@@ -467,6 +505,7 @@ const directories_provider kDirectories;
 const files_provider kFiles;
 const spec_provider kKill{&build_kill};
 const spec_provider kLeshper{&build_leshper};
+const spec_provider kPath{&build_path};
 const jobs_provider kJobs;
 const table_provider kParameters{name_domain::variable, pager_origin::variable};
 const table_provider kAliases{name_domain::alias, pager_origin::alias};
@@ -532,6 +571,7 @@ void register_core_providers(provider_registry& into) {
 		into.set_core(name, &kFiles);
 	into.set_core("kill", &kKill);
 	into.set_core("leshper", &kLeshper);
+	into.set_core("path", &kPath);
 	for (const std::string_view name : {"fg", "bg", "wait", "disown", "jobs"})
 		into.set_core(name, &kJobs);
 	for (const std::string_view name : {"unset", "export", "typeset", "local", "declare",
