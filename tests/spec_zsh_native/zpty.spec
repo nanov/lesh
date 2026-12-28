@@ -2,6 +2,10 @@
 #
 # The cases wait for what they expect and not for a time. macOS also drops what a
 # command wrote when nobody has read it 0.6 s after its end, in every shell.
+#
+# zsh now and then loses output of a command that has ended, a line of about one
+# terminal in a thousand (#521); lesh loses none. The cases that read such a
+# command say what they expect instead of asking zsh. Otherwise zsh answers the same.
 
 --- the module
 {
@@ -13,13 +17,24 @@ zmodload zsh/zpty; echo $?; zmodload -lF zsh/zpty; whence -w zpty
 zmodload zsh/zpty; zpty cat cat; echo $? ${REPLY//[0-9]/N}; zpty -w cat a line; zpty -r cat l; echo $?; print -r -- ${(qqqq)l}; zpty -d cat; echo $?; zpty -d cat; echo $?
 } 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
 
---- every line, and the status after the last
+--- every line, and the status after the last [divergence: zsh may lose output of a command that has ended]
 {
 zmodload zsh/zpty; zpty p 'echo one; echo two; echo three; exit 3'; while zpty -r p l; do print -r -- ${(qqqq)l}; done; echo $?; while zpty -t p; do sleep .01; done; zpty -t p; echo $?; zpty -r p; echo $?; zpty; zpty -d p; echo $?
 } 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+=== expect
+$'one\r\n'
+$'two\r\n'
+$'three\r\n'
+0
+1
+2
+(finished) p: 'echo one; echo two; echo three; exit 3'
+0
 
---- commands that end at once, and every line of them
+--- commands that end at once, and every line of them [divergence: zsh may lose output of a command that has ended]
 zmodload zsh/zpty; for i in {1..40}; do zpty p "echo $i"; zpty -r p l || echo lost $i; [[ $l == $i$'\r\n' ]] || echo "$i: ${(qqqq)l}"; zpty -d p; done; echo end
+=== expect
+end
 
 --- without waiting
 {
@@ -42,31 +57,47 @@ zmodload zsh/zpty; zpty; echo $?; zpty -d nosuch; echo $?; zpty -r nosuch; echo 
 zmodload zsh/zpty; zpty c cat; echo from stdin | zpty -w c; zpty -r c l; print -rn -- $l; zpty -w -n c abc; zpty -w c d; zpty -r c l;print -r -- ${(qqqq)l}; zpty -n -w c 1; zpty -w c 'a b' c; zpty -r c l; print -r -- ${(qqqq)l}
 } 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
 
---- a function, the shell's variables, and a terminal on all three descriptors
+--- a function, the shell's variables, and a terminal on all three descriptors [divergence: zsh may lose output of a command that has ended]
 zmodload zsh/zpty; f() { echo in f $1 $v; [[ -t 0 && -t 1 && -t 2 ]] && echo tty }; v=val; zpty p f arg
-while zpty -r p l; do print -rn -- $l; done; zpty q 'print -r -- $1 $# $ZSH_SUBSHELL' a b; zpty -r q l; print -rn -- $l
+while zpty -r p l; do print -r -- ${(qqqq)l}; done; zpty q 'print -r -- $1 $# $ZSH_SUBSHELL' a b; zpty -r q l; print -r -- ${(qqqq)l}
+=== expect
+$'in f arg val\r\n'
+$'tty\r\n'
+$'0 0 a b\r\n'
 
 --- until a pattern
 zmodload zsh/zpty; zpty p 'echo hello world; echo more; cat'; zpty -r p l '*wor'; print -r -- $? ${(qqqq)l}
 zpty -r p l '*more*'; print -r -- $? ${(qqqq)l}; zpty -d
 
---- echo
+--- echo [divergence: zsh may lose output of a command that has ended]
 zmodload zsh/zpty; zpty -e p 'read x; echo got $x'; zpty -w p a; zpty -r p l; print -r -- ${(qqqq)l}; zpty -r p l; print -r -- ${(qqqq)l}
+=== expect
+$'a\r\n'
+$'got a\r\n'
 
 --- a list
 zmodload zsh/zpty; zpty p 'sleep 5'; zpty -b q sleep 6; zpty | sed 's/[0-9][0-9]*/N/' | sort; zpty -L | sort; zpty -d p q; zpty -L
 
---- the command has its own process id
+--- the command has its own process id [divergence: zsh may lose output of a command that has ended]
 (
 zmodload zsh/zpty zsh/system; p=$$
 zpty a 'print -r -- $$ $sysparams[pid] $PPID $ZSH_SUBSHELL'; zpty -r a l; x=(${=l%$'\r\n'}); print -r -- $(( x[1] == x[2] )) $(( x[1] == p )) $(( x[3] == p )) $x[4]
 l=; zpty b 'kill -TERM $$; echo no'; while zpty -t b; do sleep .01; done; zpty -r b l; echo $? "$l"; echo alive
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+=== expect
+1 0 0 1
+2 
+alive
 
---- the end of a command that is not waited for
+--- the end of a command that is not waited for [divergence: zsh may lose output of a command that has ended]
 (
-zmodload zsh/zpty; zpty -b a 'sleep .1; echo done'; zpty -t a; echo $?; until zpty -r a x; do sleep .01; done; echo $? ${(qqqq)x}; while zpty -t a; do sleep .01; done; zpty -r a x; echo $?; zpty -t a; echo $?
+zmodload zsh/zpty; zpty -b a 'sleep .1; echo done'; zpty -t a; echo $?; until zpty -r a x; do sleep .01; done; print -r -- $? ${(qqqq)x}; while zpty -t a; do sleep .01; done; zpty -r a x; echo $?; zpty -t a; echo $?
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+=== expect
+0
+0 $'done\r\n'
+2
+1
 
 --- a word with a NUL, both ways
 (
