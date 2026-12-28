@@ -432,33 +432,35 @@ TEST(UiPromptEngine, RegistersTheBuiltInsAndListsThemSorted) {
 
 	lesh::tl::vector<lesh::tl::small_string> names;
 	which.module_names(names);
-	const std::vector<std::string> expected{"char", "duration", "env",    "jobs", "mode",
-	                                        "path",     "status", "time"};
+	const std::vector<std::string> expected{"char",      "duration",   "env",
+	                                        "git_ahead", "git_behind", "git_changed",
+	                                        "git_clean", "git_dirty",  "host",
+	                                        "jobs",      "mode",       "path",
+	                                        "status",    "time",       "user"};
 	EXPECT_EQ(lesh::tl::as_std(names), expected);
 
 	EXPECT_TRUE(which.module_exists("path"));
-	// SEVEN, AND `git` IS NOT ONE OF THEM (#163). It is leshnici's, and a bare
+	// `git` IS NOT ONE OF THEM (#163). It is leshnici's, and a bare
 	// engine has never heard of it - which is what makes the wiring site's
 	// `install_prompt_modules` the only way a prompt gets one.
 	EXPECT_FALSE(which.module_exists("git"));
 	EXPECT_FALSE(which.module_exists("weather"));
 }
 
-TEST(UiPromptEngine, PlacesSaysWhetherAModuleIsOnAnySurface) {
+TEST(UiPromptEngine, NeedsSaysWhatTheModulesOnAnySurfaceRead) {
 	// #356: the session reads the wall clock only when `time` is placed, so the
 	// first prompt of a shell without a clock never loads the time zone.
 	engine which;
-	EXPECT_FALSE(which.places(&prompt::kModuleTime)) << "the default prompt shows no clock";
-	EXPECT_TRUE(which.places(&prompt::kModulePath));
+	EXPECT_FALSE(which.needs() & prompt::need_clock) << "the default prompt shows no clock";
 	lesh::tl::small_string error;
 	ASSERT_TRUE(which.set_template(surface_id::continuation, "{status}[{time::24hs}]> ", error))
 		<< error;
-	EXPECT_TRUE(which.places(&prompt::kModuleTime));
+	EXPECT_TRUE(which.needs() & prompt::need_clock);
 	ASSERT_TRUE(which.set_template(surface_id::continuation, "> ", error)) << error;
-	EXPECT_FALSE(which.places(&prompt::kModuleTime));
+	EXPECT_FALSE(which.needs() & prompt::need_clock);
 	// Inside a group too.
 	ASSERT_TRUE(which.set_template(surface_id::left, "{path}( {time}) > ", error)) << error;
-	EXPECT_TRUE(which.places(&prompt::kModuleTime));
+	EXPECT_TRUE(which.needs() & prompt::need_clock);
 }
 
 TEST(UiPromptEngine, RegistrationReplacesAndValidatesTheName) {
@@ -2037,6 +2039,151 @@ TEST(UiPromptAbi, TheTemplateVerbsTravelAndTheMessageFollowsTheCopyOutConvention
 	EXPECT_EQ(prompt::set_placements(&registry, 7u, cyan_items), LESH_ERR_INVAL);
 	EXPECT_EQ(lesh_prompt_set_placements(nullptr, LESH_PROMPT_LEFT, cyan_items, 1), LESH_ERR_INVAL);
 	EXPECT_EQ(lesh_prompt_text(&registry, 7u, buffer, sizeof buffer, &out_length), LESH_ERR_INVAL);
+}
+
+// ---------------------------------------------------------------------------
+// Marks, two styles, who and where (#515)
+// ---------------------------------------------------------------------------
+
+std::string drawn(engine& which, std::string_view source, const prompt::state& facts) {
+	lesh::tl::small_string error;
+	EXPECT_TRUE(which.set_template(surface_id::left, source, error)) << source << ": " << error;
+	which.render_full(facts);
+	return std::string{which.output(surface_id::left)};
+}
+
+TEST(UiPromptStyleByStatus, ASlashHasTheStyleAfterAFailureBehindIt) {
+	engine which;
+	prompt::state facts = quiet();
+	facts.getvar = &fake_getvar;
+	EXPECT_EQ(drawn(which, "{literal:green/red.bold::x}", facts), "\x1b[32mx\x1b[0m");
+	EXPECT_EQ(drawn(which, "{literal:/red::x}", facts), "x");
+	EXPECT_EQ(drawn(which, "{literal:green/::x}", facts), "\x1b[32mx\x1b[0m");
+	facts.status = 1;
+	EXPECT_EQ(drawn(which, "{literal:green/red.bold::x}", facts), "\x1b[1;31mx\x1b[0m");
+	EXPECT_EQ(drawn(which, "{literal:/red::x}", facts), "\x1b[31mx\x1b[0m");
+	EXPECT_EQ(drawn(which, "{literal:green/::x}", facts), "x");
+	EXPECT_EQ(drawn(which, "{path:blue/red}", facts), "\x1b[31m~/src\x1b[0m");
+	EXPECT_EQ(drawn(which, "{path:blue}", facts), "\x1b[34m~/src\x1b[0m");
+	// Both halves are checked, and the byte is counted in the template.
+	lesh::tl::small_string error;
+	EXPECT_FALSE(which.set_template(surface_id::left, "{path:blue/rde}", error));
+	EXPECT_EQ(error, "bad style 'rde' at byte 11");
+	EXPECT_FALSE(which.set_template(surface_id::left, "{path:bleu/red}", error));
+	EXPECT_EQ(error, "bad style 'bleu' at byte 6");
+	EXPECT_FALSE(which.set_template(surface_id::left, "{path:blue/red/green}", error));
+}
+
+TEST(UiPromptStyleByStatus, TheSegmentAroundASegment) {
+	engine which;
+	lesh_registry registry;
+	registry.host_prompt = &which;
+	const lesh_prompt_segment inner[] = {{.module = "path", .pen = {.fg = 0x102}},
+	                                     {.module = "path"}};
+	lesh_prompt_segment outer{.module = LESH_PROMPT_FAILED, .pen = {.fg = 0x101}};
+	outer.children = inner;
+	outer.child_count = 1;
+	const auto apply = [&](const lesh_prompt_segment& one) {
+		const lesh_prompt_surface_spec spec{.surface = LESH_PROMPT_LEFT, .segments = &one, .segment_count = 1};
+		std::size_t which_failed = 0;
+		std::size_t length = 0;
+		return lesh_prompt_set_surfaces(&registry, &spec, 1, &which_failed, nullptr, 0, &length);
+	};
+	ASSERT_EQ(apply(outer), LESH_OK);
+	prompt::state facts = quiet();
+	which.render_full(facts);
+	EXPECT_EQ(which.output(surface_id::left), "\x1b[32m~/src\x1b[0m");
+	facts.status = 2;
+	which.render_full(facts);
+	EXPECT_EQ(which.output(surface_id::left), "\x1b[31m~/src\x1b[0m");
+	outer.child_count = 2;
+	EXPECT_EQ(apply(outer), LESH_ERR_INVAL);
+	const lesh_prompt_segment group{.children = inner, .child_count = 1};
+	outer.children = &group;
+	outer.child_count = 1;
+	EXPECT_EQ(apply(outer), LESH_ERR_INVAL);
+}
+
+TEST(UiPromptGitModules, ShowNothingUntilGitHasAnswered) {
+	const std::string all = "{git_dirty}{git_changed::c}{git_clean}{git_ahead}{git_behind}";
+	engine which;
+	prompt::state facts = quiet();
+	EXPECT_EQ(drawn(which, all, facts), "");
+	facts.git.known = true;
+	EXPECT_EQ(drawn(which, all, facts), "✔");
+	facts.git.untracked = true;
+	EXPECT_EQ(drawn(which, all, facts), "*");
+	facts.git.changed = true;
+	EXPECT_EQ(drawn(which, all, facts), "*c");
+	facts.git.untracked = false;
+	facts.git.ahead = 2;
+	facts.git.behind = 13;
+	EXPECT_EQ(drawn(which, all, facts), "*c213");
+	EXPECT_EQ(drawn(which, "a{git_dirty:red:✗: }{git_ahead:green:: ↑}", facts),
+	          "a\x1b[31m ✗\x1b[0m\x1b[32m ↑2\x1b[0m");
+	EXPECT_TRUE(refuses_type(prompt::kModuleGitAhead, "x"));
+	EXPECT_TRUE(refuses_type(prompt::kModuleGitDirty, std::string(17, 'x')));
+}
+
+TEST(UiPromptGitModules, NeedsNamesTheQuestionAndALateAnswerReRendersItsReaders) {
+	engine which;
+	EXPECT_EQ(which.needs(), 0);
+	struct counting final : prompt::typed_module<prompt::no_params> {
+		mutable int calls = 0;
+		constexpr std::string_view name() const noexcept override { return "counted"; }
+		constexpr bool parse(std::string_view, prompt::no_params&, prompt::parse_error&) const override {
+			return true;
+		}
+		int render(const prompt::state&, const prompt::no_params&, prompt::sink& out) const override {
+			out.append(lesh::tl::decimal{++calls}.view());
+			return prompt::code(element_status::ready);
+		}
+	} counted;
+	ASSERT_EQ(which.register_module("counted", &counted), LESH_OK);
+	prompt::state facts = quiet();
+	EXPECT_EQ(drawn(which, "{git_changed}", facts), "");
+	EXPECT_EQ(which.needs(), prompt::need_git);
+	EXPECT_EQ(drawn(which, "{counted}({git_dirty}!){git_ahead}", facts), "1");
+	EXPECT_EQ(which.needs(), prompt::need_git | prompt::need_git_untracked | prompt::need_git_upstream);
+	facts.git = {.known = true};
+	EXPECT_FALSE(which.render_late(facts, prompt::need_git)) << "clean shows nothing either";
+	facts.git.changed = true;
+	EXPECT_TRUE(which.render_late(facts, prompt::need_git));
+	EXPECT_EQ(which.output(surface_id::left), "1*!");
+	EXPECT_EQ(counted.calls, 1) << "a module that reads nothing of it was run again";
+}
+
+TEST(UiPromptWho, UserAndHostAndOnlyOverSsh) {
+	static std::vector<std::pair<std::string_view, std::string_view>> set;
+	prompt::state facts = quiet();
+	facts.getvar = [](const void*, std::string_view name, std::string_view& out) {
+		for (const auto& [one, value] : set)
+			if (one == name) {
+				out = value;
+				return true;
+			}
+		return false;
+	};
+	set = {{"USER", ""}, {"LOGNAME", "bob"}};
+	EXPECT_EQ(run_module(prompt::kModuleUser, "", facts).bytes, "bob");
+	set[0].second = "ann";
+	EXPECT_EQ(run_module(prompt::kModuleUser, "", facts).bytes, "ann");
+	EXPECT_EQ(run_module(prompt::kModuleHost, "", facts).status, element_status::omitted);
+	facts.host = "box";
+	EXPECT_EQ(run_module(prompt::kModuleHost, "", facts).bytes, "box");
+	EXPECT_EQ(run_module(prompt::kModuleHost, "ssh", facts).status, element_status::omitted);
+	EXPECT_EQ(run_module(prompt::kModuleUser, "ssh", facts).status, element_status::omitted);
+	for (const std::string_view name : {"SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"}) {
+		set = {{"USER", "ann"}, {name, "1"}};
+		EXPECT_EQ(run_module(prompt::kModuleHost, "ssh", facts).bytes, "box") << name;
+		EXPECT_EQ(run_module(prompt::kModuleUser, "ssh", facts).bytes, "ann") << name;
+	}
+	lesh::tl::small_string error;
+	engine which;
+	EXPECT_FALSE(which.set_template(surface_id::left, "{host::shh}", error));
+	EXPECT_EQ(error, "host: expected 'ssh' or nothing, not 'shh' at byte 7");
+	EXPECT_EQ(prompt::kModuleHost.needs(), prompt::need_host);
+	EXPECT_EQ(prompt::kModuleUser.needs(), 0);
 }
 
 } // namespace

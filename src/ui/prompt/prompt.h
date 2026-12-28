@@ -202,9 +202,34 @@ struct placement {
 	const module* core = nullptr;   // null for `{literal:…}` and for a free literal run
 	params_blob params{};           // the parsed type slot, opaque here, typed inside the module
 	style pen{};                    // default = unstyled: no SGR emitted, no reset
+	style failed{};                 // the same after a failed command; `pen` unless one is given
 	bytes prefix{};
 	bytes postfix{};
 };
+
+// A STYLE SLOT, WITH AN OPTIONAL SECOND STYLE BEHIND A `/` (#515): `green/red` is
+// green after a success and red after a failure. Either half may be empty, which
+// is unstyled. Any placement takes it, so any text can.
+struct pens {
+	style pen{};
+	style failed{};
+};
+struct pens_parse {
+	pens value{};
+	bool ok = false;
+	std::size_t error_at = 0;   // `style_parse`'s, in the whole slot
+};
+
+[[nodiscard]] constexpr pens_parse parse_pens(std::string_view spec) noexcept {
+	const std::size_t slash = spec.find('/');
+	const style_parse first = parse_style(spec.substr(0, slash));
+	if (!first.ok)
+		return {{}, false, first.error_at};
+	if (slash == std::string_view::npos)
+		return {{first.value, first.value}, true, 0};
+	const style_parse second = parse_style(spec.substr(slash + 1));
+	return {{first.value, second.value}, second.ok, second.ok ? 0 : slash + 1 + second.error_at};
+}
 
 // One entry of the flat program: a placement, or a group over the entries that
 // follow it.
@@ -285,11 +310,12 @@ template <class RunCore>
 constexpr element_status render_placement(const placement& one, const char* arena,
                                           const state& facts, sink& out, sink& scratch,
                                           RunCore& run_core) {
-	const bool styled = !(one.pen == style{});
+	const style& pen = facts.status == 0 ? one.pen : one.failed;
+	const bool styled = !(pen == style{});
 
 	if (one.core == nullptr) {
 		if (styled)
-			out.write_style(one.pen);
+			out.write_style(pen);
 		out.append(view_of(one.prefix, arena));
 		out.append(view_of(one.postfix, arena));
 		if (styled)
@@ -307,7 +333,7 @@ constexpr element_status render_placement(const placement& one, const char* aren
 	}
 
 	if (styled)
-		out.write_style(one.pen);
+		out.write_style(pen);
 	out.append(view_of(one.prefix, arena));
 	out.splice(scratch);
 	out.append(view_of(one.postfix, arena));
@@ -564,7 +590,7 @@ constexpr void unescape_into(const template_slice& piece, Out& out) {
 //
 // A policy provides:
 //   const module* resolve(std::string_view name) const;   // null: nobody has that name
-//   void on_placement(const module* core, const params_blob& params, const style& pen,
+//   void on_placement(const module* core, const params_blob& params, const pens& styles,
 //                     std::string_view prefix, std::string_view postfix);
 //   void on_open_group();
 //   void on_close_group();
@@ -637,7 +663,7 @@ template <class Builder>
 			unescape_into(template_slice{text.substr(run_start, run_end - run_start), run_start,
 			                             run_escaped},
 			              prefix_bytes);
-			build.on_placement(nullptr, params_blob{}, style{}, prefix_bytes, std::string_view{});
+			build.on_placement(nullptr, params_blob{}, pens{}, prefix_bytes, std::string_view{});
 		}
 		if (i >= text.size())
 			break;
@@ -727,23 +753,21 @@ template <class Builder>
 		const template_slice& prefix = field[3];
 		const template_slice& postfix = field[4];
 
-		style pen{};
+		pens styles{};
 		if (!style_slot.empty()) {
-			// NOT UNESCAPED FIRST: a style spec is names, digits, `#`, `+`, `.` and
-			// `-`, and none of the eight escapes can appear in a valid one, so the raw
+			// NOT UNESCAPED FIRST: a style spec is names, digits, `#`, `+`, `.`, `-`
+			// and `/`, and none of the eight escapes can appear in a valid one, so the raw
 			// bytes are the spec and an escaped byte simply fails to parse.
-			const style_parse parsed = parse_style(style_slot.raw);
+			const pens_parse parsed = parse_pens(style_slot.raw);
 			if (!parsed.ok) {
 				// The failing ITEM, not the whole spec: `bad style 'blod'` is what the
 				// author has to fix, and the offset is absolute so they can find it in
 				// a long line.
 				std::string_view item = style_slot.raw.substr(parsed.error_at);
-				const std::size_t dot = item.find('.');
-				if (dot != std::string_view::npos)
-					item = item.substr(0, dot);
+				item = item.substr(0, item.find_first_of("./"));
 				return fail(template_error::bad_style, style_slot.at + parsed.error_at, item);
 			}
-			pen = parsed.value;
+			styles = parsed.value;
 		}
 
 		prefix_bytes.clear();
@@ -756,7 +780,7 @@ template <class Builder>
 				return fail(template_error::literal_takes_no_type, type_slot.at, name);
 			if (prefix.empty() && postfix.empty())
 				return fail(template_error::literal_needs_text, field[0].at, name);
-			build.on_placement(nullptr, params_blob{}, pen, prefix_bytes, postfix_bytes);
+			build.on_placement(nullptr, params_blob{}, styles, prefix_bytes, postfix_bytes);
 			i = k;
 			continue;
 		}
@@ -787,7 +811,7 @@ template <class Builder>
 			return refused;
 		}
 
-		build.on_placement(core, params, pen, prefix_bytes, postfix_bytes);
+		build.on_placement(core, params, styles, prefix_bytes, postfix_bytes);
 		i = k;
 	}
 
@@ -804,7 +828,7 @@ struct template_validator {
 		return builtin_module_named(name);
 	}
 
-	constexpr void on_placement(const module*, const params_blob&, const style&, std::string_view,
+	constexpr void on_placement(const module*, const params_blob&, const pens&, std::string_view,
 	                            std::string_view) const noexcept {}
 	constexpr void on_open_group() const noexcept {}
 	constexpr void on_close_group() const noexcept {}
@@ -861,7 +885,7 @@ struct measuring_policy {
 		return builtin_module_named(name);
 	}
 
-	constexpr void on_placement(const module*, const params_blob&, const style&,
+	constexpr void on_placement(const module*, const params_blob&, const pens&,
 	                            std::string_view prefix, std::string_view postfix) noexcept {
 		++counted.steps;
 		counted.bytes += prefix.size() + postfix.size();
@@ -904,7 +928,7 @@ struct building_policy {
 		return span;
 	}
 
-	constexpr void on_placement(const module* core, const params_blob& params, const style& pen,
+	constexpr void on_placement(const module* core, const params_blob& params, const pens& styles,
 	                            std::string_view prefix, std::string_view postfix) {
 		if (used_steps >= Steps) {
 			overflowed = true;
@@ -913,7 +937,8 @@ struct building_policy {
 		step& one = made.steps[used_steps++];
 		one.place.core = core;
 		one.place.params = params;
-		one.place.pen = pen;
+		one.place.pen = styles.pen;
+		one.place.failed = styles.failed;
 		one.place.prefix = intern(prefix);
 		one.place.postfix = intern(postfix);
 	}
@@ -1192,12 +1217,15 @@ public:
 	// request to be handed `$PS1` again.
 	[[nodiscard]] bool configured() const noexcept { return _configured; }
 
-	// Whether `which` is placed on any surface - a question about the program,
-	// asked by a caller deciding whether a fact is worth computing. The session
-	// asks it for `time` (#356): the wall clock is a `localtime_r`, and the
-	// first one in a process loads the time zone (~0.23 ms), which a prompt
-	// that shows no clock has no reason to pay for.
-	[[nodiscard]] bool places(const module* which) const noexcept;
+	// The `need` bits of every module placed, for the caller that fills the facts:
+	// a prompt without a clock loads no time zone (#356), and one without git's
+	// marks asks git nothing (#515). Worked out when a surface is set.
+	[[nodiscard]] std::uint8_t needs() const noexcept {
+		std::uint8_t all = 0;
+		for (const surface& one : _surfaces)
+			all |= one.needs;
+		return all;
+	}
 
 	// The theme the left prompt was set from (#514), and whether from a file of the
 	// user's; empty when it was set from none.
@@ -1253,6 +1281,10 @@ public:
 	// of asking (§6.10: unchanged output produces no write).
 	bool render_tick(const state& facts);
 
+	// A fact came late (#515): only the items with a module that reads one of `late`
+	// are re-invoked. The answer is `render_tick`'s.
+	bool render_late(const state& facts, std::uint8_t late);
+
 	[[nodiscard]] std::string_view output(surface_id which) const;
 
 	// The earliest armed deadline over both surfaces, as an absolute tick. Zero is
@@ -1294,6 +1326,7 @@ private:
 		// reconfiguration from giving back the strings' capacity.
 		tl::vector<slot> slots;
 		tl::vector<std::size_t> tops;   // step index of each top-level item
+		std::uint8_t needs = 0;         // `engine::needs`, this surface's part
 
 		tl::small_string bytes;
 
@@ -1328,7 +1361,8 @@ private:
 	// The typed door (#260): the same builder, a typed pen, and a sentence for a
 	// refusal. LESH_OK, LESH_ERR_INVAL (structure) or 1 with `error_out` set.
 	static std::int32_t build_segments(builder& build, const lesh_prompt_segment* items,
-	                                   std::size_t count, tl::small_string& error_out);
+	                                   std::size_t count, tl::small_string& error_out,
+	                                   const style* failed = nullptr);
 	static placements_error build_placements(builder& build, const lesh_prompt_placement* items,
 	                                         std::size_t count);
 
@@ -1371,6 +1405,9 @@ private:
 	void touched(surface& target);
 
 	void render_surface(surface& target, const state& facts);
+	template <class Due>
+	bool render_due(const state& given, Due due);
+	[[nodiscard]] static std::uint8_t needs_of(std::span<const step> steps) noexcept;
 	void rebuild(surface& target);
 
 	// Hashed, listed in name order (`module_names`).

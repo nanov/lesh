@@ -2603,8 +2603,9 @@ local panels = setmetatable({
 -- a module given options, `P.group(...)` and `P(...)` write one record to
 -- `stack` and answer a HANDLE: 2^51 + generation * 2^24 + the record's
 -- position. A record is `kind, generation` then its fields: LITERAL style,
--- text; CHAR style, normal, root; MODULE code, style, type, prefix, postfix
--- (absent fields `false`, seven slots in all); GROUP and PROMPT n and n
+-- text, failed; CHAR style, normal, root, failed (seven slots each); MODULE
+-- code, style, type, prefix, postfix, failed (eight). An absent field is
+-- `false`; `failed` is a style (#515). GROUP and PROMPT n and n
 -- children (leaves, handles or strings). Lua evaluates arguments before the
 -- call, so a parent's children are always below it.
 --
@@ -2751,8 +2752,8 @@ local function push_list(kind, who, ...)
 	return HANDLE + generation * FIELD + base
 end
 
--- LITERAL, CHAR or MODULE: seven slots.
-local function push_record(who, kind, a, b, c, d, e)
+-- A MODULE.
+local function push_record(who, code, style, slot, prefix, postfix, failed)
 	if top == 0 then
 		open_stack()
 	elseif running() ~= owner then
@@ -2760,25 +2761,41 @@ local function push_record(who, kind, a, b, c, d, e)
 	end
 	local s = stack
 	local base = top + 1
-	s[base], s[base + 1], s[base + 2] = kind, generation, a
-	s[base + 3], s[base + 4] = b or false, c or false
-	s[base + 5], s[base + 6] = d or false, e or false
-	top = base + 6
+	s[base], s[base + 1], s[base + 2], s[base + 3] = MODULE, generation, code, style
+	s[base + 4], s[base + 5] = slot or false, prefix or false
+	s[base + 6], s[base + 7] = postfix or false, failed or false
+	top = base + 7
 	return HANDLE + generation * FIELD + base
 end
 
 local segment_options = { type = "string", prefix = "string", postfix = "string" }
-local segment_option_names = sorted_keys(segment_options)
+local segment_option_names = { "failed", "postfix", "prefix", "type" }
 
--- `{ type, prefix, postfix }` as three values; called by a constructor.
+-- `{ failed }` of a text, as a style; called by a constructor.
+local function read_failed(opts, who)
+	if type(opts) ~= "table" then
+		error(who .. ": options must be a table, not " .. type(opts), 3)
+	end
+	for k in next, opts do
+		if k ~= "failed" then
+			local file, line = caller(2)
+			unknown(file, line, who .. " option", tostring(k), { "failed" })
+		end
+	end
+	return opts.failed ~= nil and check_style(opts.failed, who, 3)
+end
+
+-- `{ type, prefix, postfix, failed }` as four values; called by a constructor.
 local function read_options(opts, who)
 	if type(opts) ~= "table" then
 		error(who .. ": options must be a table, not " .. type(opts), 3)
 	end
-	local slot, prefix, postfix
+	local slot, prefix, postfix, failed
 	for k, v in next, opts do
 		local want = segment_options[k]
-		if want == nil then
+		if k == "failed" then
+			failed = check_style(v, who, 3)
+		elseif want == nil then
 			local file, line = caller(2)
 			unknown(file, line, who .. " option", tostring(k), segment_option_names)
 		elseif type(v) ~= want then
@@ -2791,7 +2808,7 @@ local function read_options(opts, who)
 			postfix = v
 		end
 	end
-	return slot, prefix, postfix
+	return slot, prefix, postfix, failed
 end
 
 -- `P.path(style, opts)` and every other module by name: a leaf, or a MODULE
@@ -2804,8 +2821,8 @@ local function module_constructor(name)
 		if opts == nil then
 			return LEAF + code * CODE + id
 		end
-		local slot, prefix, postfix = read_options(opts, who)
-		local h = push_record(who, MODULE, code, id, slot, prefix, postfix)
+		local slot, prefix, postfix, failed = read_options(opts, who)
+		local h = push_record(who, code, id, slot, prefix, postfix, failed)
 		return h
 	end
 end
@@ -2831,11 +2848,12 @@ local prompt_constructors = {
 	end,
 	-- The two hot records write their slots here rather than through
 	-- push_record: one call fewer each. The checks' cold halves are calls.
-	literal = function(text, style)
+	literal = function(text, style, opts)
 		if type(text) ~= "string" or text == "" then
 			check_text(text, "lesh.prompt.literal")
 		end
 		local id = style == nil and NONE or check_style(style, "lesh.prompt.literal", 2)
+		local failed = opts ~= nil and read_failed(opts, "lesh.prompt.literal")
 		if top == 0 then
 			open_stack()
 		elseif running() ~= owner then
@@ -2843,11 +2861,12 @@ local prompt_constructors = {
 		end
 		local s, base = stack, top + 1
 		s[base], s[base + 1], s[base + 2], s[base + 3] = LITERAL, generation, id, text
+		s[base + 4] = failed
 		top = base + 6
 		return HANDLE + generation * FIELD + base
 	end,
 	-- The prompt character: `normal` for a user, `root` for uid 0.
-	char = function(normal, root, style)
+	char = function(normal, root, style, opts)
 		if normal ~= nil and (type(normal) ~= "string" or find(normal, " ", 1, true)) then
 			check_char_text(normal)
 		end
@@ -2855,6 +2874,7 @@ local prompt_constructors = {
 			check_char_text(root)
 		end
 		local id = style == nil and NONE or check_style(style, "lesh.prompt.char", 2)
+		local failed = opts ~= nil and read_failed(opts, "lesh.prompt.char")
 		if top == 0 then
 			open_stack()
 		elseif running() ~= owner then
@@ -2862,7 +2882,7 @@ local prompt_constructors = {
 		end
 		local s, base = stack, top + 1
 		s[base], s[base + 1], s[base + 2] = CHAR, generation, id
-		s[base + 3], s[base + 4] = normal or false, root or false
+		s[base + 3], s[base + 4], s[base + 5] = normal or false, root or false, failed
 		char_bytes = char_bytes + (normal and #normal or 0) + 1 + (root and #root or 0)
 		top = base + 6
 		return HANDLE + generation * FIELD + base
@@ -2872,12 +2892,12 @@ local prompt_constructors = {
 			error("lesh.prompt.env: a variable name, not " .. tostring(name), 2)
 		end
 		local id = style == nil and NONE or check_style(style, "lesh.prompt.env", 2)
-		local prefix, postfix
+		local prefix, postfix, failed
 		if opts ~= nil then
 			local _
-			_, prefix, postfix = read_options(opts, "lesh.prompt.env")
+			_, prefix, postfix, failed = read_options(opts, "lesh.prompt.env")
 		end
-		local h = push_record("lesh.prompt.env", MODULE, ENV, id, name, prefix, postfix)
+		local h = push_record("lesh.prompt.env", ENV, id, name, prefix, postfix, failed)
 		return h
 	end,
 	group = function(...)

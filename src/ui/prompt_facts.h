@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <ctime>
 #include <string_view>
+#include <unistd.h>
 
 namespace lesh::ui {
 
@@ -22,6 +23,8 @@ namespace lesh::ui {
 struct prompt_facts {
 	tl::small_string pwd;
 	tl::small_string home;
+	tl::small_string host;
+	ui::prompt::git_facts git;
 
 	int status = 0;
 	std::size_t jobs = 0;
@@ -40,6 +43,8 @@ struct prompt_facts {
 		ui::prompt::state facts;
 		facts.pwd = pwd;
 		facts.home = home;
+		facts.host = host;
+		facts.git = git;
 		// EMPTY, and deliberately: the vi-mode indicator's context tweak is v2's
 		// (§6.10, recorded on #156). A `mode` module placed today renders nothing
 		// rather than rendering a guess.
@@ -70,8 +75,8 @@ struct prompt_facts {
 // loads the time zone, ~0.23 ms of the first prompt, and `time` is the one
 // module that reads these three fields - so a prompt without it never asks, and
 // the zone loads the first time a prompt with a clock is drawn.
-inline void fill_wall_clock(prompt_facts& into, const ui::prompt::engine& engine) noexcept {
-	if (!engine.places(&ui::prompt::kModuleTime))
+inline void fill_wall_clock(prompt_facts& into, std::uint8_t needs) noexcept {
+	if ((needs & ui::prompt::need_clock) == 0)
 		return;
 	const std::time_t now = std::time(nullptr);
 	std::tm parts{};
@@ -80,6 +85,15 @@ inline void fill_wall_clock(prompt_facts& into, const ui::prompt::engine& engine
 	into.hours = static_cast<std::uint8_t>(parts.tm_hour);
 	into.minutes = static_cast<std::uint8_t>(parts.tm_min);
 	into.seconds = static_cast<std::uint8_t>(parts.tm_sec);
+}
+
+// `gethostname` up to the first dot, asked once and only for a prompt that shows it.
+inline void fill_host(prompt_facts& into, std::uint8_t needs) {
+	if ((needs & ui::prompt::need_host) == 0 || !into.host.empty())
+		return;
+	char name[256] = {};
+	if (::gethostname(name, sizeof name - 1) == 0)
+		into.host.assign(std::string_view{name}.substr(0, std::string_view{name}.find('.')));
 }
 
 } // namespace lesh::ui

@@ -826,6 +826,7 @@ function lesh.styles.bg(style) end
 ---@field type? string The module's type slot, as in `{path::short}`.
 ---@field prefix? string Drawn before it when it shows.
 ---@field postfix? string Drawn after it when it shows.
+---@field failed? lesh.StyleSpec Its style after a command that failed.
 
 ---@alias lesh.PromptModule fun(style?: lesh.StyleSpec, opts?: lesh.SegmentOpts): lesh.PromptSegment
 
@@ -875,15 +876,17 @@ function lesh.prompt.text(text) end
 ---Text with a style.
 ---@param text string
 ---@param style? lesh.StyleSpec
+---@param opts? { failed?: lesh.StyleSpec } `failed`: its style after a command that failed.
 ---@return lesh.PromptSegment
-function lesh.prompt.literal(text, style) end
+function lesh.prompt.literal(text, style, opts) end
 
 ---The prompt character.
 ---@param normal? string `»` by default.
 ---@param root? string For uid 0, `#` by default.
 ---@param style? lesh.StyleSpec
+---@param opts? { failed?: lesh.StyleSpec }
 ---@return lesh.PromptSegment
-function lesh.prompt.char(normal, root, style) end
+function lesh.prompt.char(normal, root, style, opts) end
 
 ---A variable's value.
 ---@param name string

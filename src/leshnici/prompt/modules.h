@@ -9,7 +9,7 @@
 // below leshnici can find out.
 //
 // WHY IT IS A CALL AND NOT A CONSTRUCTOR. The engine's constructor seeds the
-// seven built-ins and by design knows nothing above itself (A-11's no-side-door
+// built-ins and by design knows nothing above itself (A-11's no-side-door
 // rule: everything else arrives through `register_module`). An engine built by
 // a test is therefore a bare one - `{git}` on it is an unknown module, refused
 // at `set` with the same sentence any other unknown name gets - and an engine

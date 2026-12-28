@@ -391,6 +391,9 @@ typedef struct lesh_prompt_pen {
 	uint32_t attrs;
 } lesh_prompt_pen;
 
+/* The `module` of a FAILED segment, below. */
+#define LESH_PROMPT_FAILED "failed"
+
 /* ONE SEGMENT OF A TYPED PROMPT (#260) - `lesh_prompt_placement`'s shapes with
  * a typed pen and counted strings:
  *
@@ -399,6 +402,9 @@ typedef struct lesh_prompt_pen {
  *           placement's slots; a length of zero is an empty slot.
  *   GROUP   `module` NULL or "", `children` a non-empty array: shown only when
  *           one of its children is, as `(…)` in a template. Nests.
+ *   FAILED  `module` LESH_PROMPT_FAILED, `children` ONE module or literal: that
+ *           one, painted in this segment's `pen` after a command that failed and
+ *           in its own after any other (#515). A template says it as `green/red`.
  *
  * Built into the engine through the same builder a template's text reaches, so
  * the program is the one `lesh_prompt_set` would build for the same prompt.
@@ -435,7 +441,7 @@ typedef struct lesh_prompt_surface_spec {
  * `*failed_out` is the index of the first spec refused and `error_out` one
  * human sentence ("unknown module 'gti'", a template's byte-offset sentence),
  * under `lesh_prompt_set`'s convention. LESH_ERR_INVAL for a malformed call or
- * a structural error (a segment with neither module nor children, or both).
+ * a structural error (a segment with neither module nor children, or both and not FAILED).
  * `failed_out` and `error_length_out` may not be NULL; `count == 0` sets
  * nothing.
  *

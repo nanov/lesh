@@ -36,13 +36,7 @@ protected:
 			return true;
 		}
 		out.which = status_params::form::symbol;
-		if (!out.symbol.assign(type)) {
-			err.at = 0;
-			err.length = 0;
-			err.what = ": symbol is too long";
-			return false;
-		}
-		return true;
+		return take_mark(type, out.symbol, err);
 	}
 
 	// `$?`, and nothing at all when the last command succeeded - the module the

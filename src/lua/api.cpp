@@ -2475,6 +2475,25 @@ void module_of(lua_State* L, lua_Number code, lesh_prompt_segment& seg) {
 		malformed(L);
 }
 
+// The slot of a record that has its style after a failed command: `seg` moves one
+// down, into the FAILED segment around it (prompt/abi.h).
+void failed_at(lua_State* L, int i, lesh_prompt_segment& seg, layout_cursor& c) {
+	lua_rawgeti(L, kStack, i);
+	const bool given = lua_type(L, -1) == LUA_TNUMBER;
+	lua_pop(L, 1);
+	if (!given)
+		return;
+	if (c.next == c.slots)
+		malformed(L);
+	lesh_prompt_segment& inner = c.block[c.next++];
+	inner = seg;
+	seg = lesh_prompt_segment{};
+	seg.module = LESH_PROMPT_FAILED;
+	seg.pen = pen_at(L, i);
+	seg.children = &inner;
+	seg.child_count = 1;
+}
+
 // Pass two: list record `base`'s `n` children at `out` - `n` already claimed
 // from the block - each group's children a contiguous block from
 // `c.block + c.next`.
@@ -2516,6 +2535,7 @@ void lay_out(lua_State* L, int base, lesh_prompt_segment* out, size_t n, layout_
 				seg.module = "literal";
 				seg.pen = pen_at(L, at + 2);
 				seg.prefix = string_at(L, kStack, at + 3, seg.prefix_len);
+				failed_at(L, at + 4, seg, c);
 				break;
 			case kChar: {
 				seg.module = "char";
@@ -2527,6 +2547,7 @@ void lay_out(lua_State* L, int base, lesh_prompt_segment* out, size_t n, layout_
 				if (root == nullptr) {
 					seg.type = normal;
 					seg.type_len = normal_len;
+					failed_at(L, at + 5, seg, c);
 					break;
 				}
 				// `normal root`: both texts in the type slot (module_char.h).
@@ -2540,6 +2561,7 @@ void lay_out(lua_State* L, int base, lesh_prompt_segment* out, size_t n, layout_
 				seg.type = slot_text;
 				seg.type_len = normal_len + 1 + root_len;
 				c.used += seg.type_len;
+				failed_at(L, at + 5, seg, c);
 				break;
 			}
 			case kModule:
@@ -2548,6 +2570,7 @@ void lay_out(lua_State* L, int base, lesh_prompt_segment* out, size_t n, layout_
 				seg.type = string_at(L, kStack, at + 4, seg.type_len);
 				seg.prefix = string_at(L, kStack, at + 5, seg.prefix_len);
 				seg.postfix = string_at(L, kStack, at + 6, seg.postfix_len);
+				failed_at(L, at + 7, seg, c);
 				break;
 			default:
 				malformed(L);

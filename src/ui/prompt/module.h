@@ -71,6 +71,28 @@ enum class element_status : std::uint8_t {
 // The facts a render is a function of
 // ---------------------------------------------------------------------------
 
+// What git said of the repository (#515). Nothing, `known` false, until it has: the
+// prompt is drawn first and git is asked behind it (ui/prompt_git.h).
+struct git_facts {
+	bool known = false;
+	bool changed = false;    // a tracked file, in the index or not
+	bool untracked = false;
+	std::uint32_t ahead = 0;
+	std::uint32_t behind = 0;
+
+	[[nodiscard]] constexpr bool operator==(const git_facts&) const noexcept = default;
+};
+
+// The facts somebody has to work for, as bits: `module::needs` says which of them
+// a module reads, and no other is worked out (`engine::needs`).
+enum need : std::uint8_t {
+	need_clock = 1,
+	need_host = 2,
+	need_git = 4,             // git is asked, about tracked files
+	need_git_untracked = 8,   // and the files it does not know
+	need_git_upstream = 16,   // and how far the upstream is
+};
+
 // Everything the built-in modules may read, and nothing else.
 //
 // A PLAIN STRUCT, NOT AN INTERFACE, and that is load bearing twice over. It
@@ -85,6 +107,7 @@ enum class element_status : std::uint8_t {
 struct state {
 	std::string_view pwd;
 	std::string_view home;
+	std::string_view host;   // up to the first dot; filled when a module `needs` it
 	std::string_view mode;   // the vi-mode indicator's text, empty when there is none
 
 	int status = 0;                 // `$?`
@@ -99,6 +122,8 @@ struct state {
 	std::uint8_t hours = 0;
 	std::uint8_t minutes = 0;
 	std::uint8_t seconds = 0;
+
+	git_facts git;
 
 	// Whether a module may touch the filesystem at all. False is what the
 	// compile-time default renders under, and it is not only a constexpr trick: a
@@ -465,6 +490,9 @@ public:
 
 	[[nodiscard]] constexpr virtual std::string_view name() const noexcept = 0;
 
+	// The `need` bits of the facts it reads.
+	[[nodiscard]] constexpr virtual std::uint8_t needs() const noexcept { return 0; }
+
 	// The type slot, parsed ONCE at set time into `out`. False with `err` filled
 	// in refuses the placement, and refusing is the point: a mistyped variant is
 	// told to its author at the moment they wrote it, not rendered as the default
@@ -514,6 +542,17 @@ protected:
 	constexpr virtual bool parse(std::string_view type, Params& out, parse_error& err) const = 0;
 	constexpr virtual int render(const state& facts, const Params& params, sink& out) const = 0;
 };
+
+// A type slot that is a text to show: `{status:red:✗}`, `{git_dirty:red:✗}`.
+template <std::size_t N>
+constexpr bool take_mark(std::string_view type, fixed_text<N>& out, parse_error& err) noexcept {
+	if (out.assign(type))
+		return true;
+	err.at = 0;
+	err.length = 0;
+	err.what = ": symbol is too long";
+	return false;
+}
 
 // The refusal every parameterless module gives, in one place so that four
 // modules cannot come to word it four ways.

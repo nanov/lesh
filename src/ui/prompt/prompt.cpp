@@ -304,12 +304,12 @@ protected:
 // Construction
 // ---------------------------------------------------------------------------
 
-// The eight built-ins go in through `register_module` and by no other route -
+// The built-ins go in through `register_module` and by no other route -
 // A-11's no-side-door rule, one layer up from the ABI. A user module replacing
 // `path` replaces the one a template resolves, because there is only ever one
 // table and one lookup.
 //
-// EIGHT AND NOT NINE (#163; `char` joined in #260): `git` is leshnici's, not a built-in, and arrives
+// `git` IS NOT ONE OF THEM (#163): it is leshnici's, not a built-in, and arrives
 // through this same door when the wiring site calls `install_prompt_modules`.
 // An engine built by anybody else does not have it, and a template naming it is
 // refused as an unknown module rather than special-cased anywhere.
@@ -451,6 +451,7 @@ void engine::refit(surface& target) {
 
 	target.tops.clear();
 	const std::span<const step> steps{target.program};
+	target.needs = needs_of(steps);
 	for (std::size_t at = 0; at < steps.size(); at += step_extent(steps, at))
 		target.tops.push_back(at);
 
@@ -475,6 +476,7 @@ void engine::clear(surface_id which) {
 	target.program.clear();
 	target.arena.clear();
 	target.tops.clear();
+	target.needs = 0;
 	target.bytes.clear();
 	target.open = kNoGroup;
 	if (which == surface_id::left)
@@ -539,13 +541,9 @@ place_result engine::place(surface_id which, std::string_view name, std::string_
 		core = *found;
 	}
 
-	style pen{};
-	if (!style_spec.empty()) {
-		const style_parse parsed = parse_style(style_spec);
-		if (!parsed.ok)
-			return place_result::bad_style;
-		pen = parsed.value;
-	}
+	const pens_parse styles = parse_pens(style_spec);
+	if (!styles.ok)
+		return place_result::bad_style;
 
 	params_blob params;
 	if (core != nullptr) {
@@ -562,7 +560,8 @@ place_result engine::place(surface_id which, std::string_view name, std::string_
 	step& one = append_step(target);
 	one.place.core = core;
 	one.place.params = params;
-	one.place.pen = pen;
+	one.place.pen = styles.value.pen;
+	one.place.failed = styles.value.failed;
 	one.place.prefix = intern(target, prefix);
 	one.place.postfix = intern(target, postfix);
 
@@ -641,13 +640,14 @@ struct engine::builder {
 		return span;
 	}
 
-	void on_placement(const module* core, const params_blob& params, const style& pen,
+	void on_placement(const module* core, const params_blob& params, const pens& styles,
 	                  std::string_view prefix, std::string_view postfix) {
 		program.emplace_back();
 		step& one = program.back();
 		one.place.core = core;
 		one.place.params = params;
-		one.place.pen = pen;
+		one.place.pen = styles.pen;
+		one.place.failed = styles.failed;
 		one.place.prefix = intern(prefix);
 		one.place.postfix = intern(postfix);
 	}
@@ -719,6 +719,14 @@ color decode_color(std::uint32_t value) noexcept {
 	return color::of_default();
 }
 
+style pen_of(const lesh_prompt_pen& from) noexcept {
+	style pen{};
+	pen.fg = decode_color(from.fg);
+	pen.bg = decode_color(from.bg);
+	pen.attrs = static_cast<attribute>(from.attrs & 0x7F);
+	return pen;
+}
+
 std::string_view counted(const char* data, std::size_t length) noexcept {
 	return data == nullptr || length == 0 ? std::string_view{} : std::string_view{data, length};
 }
@@ -729,11 +737,23 @@ std::string_view counted(const char* data, std::size_t length) noexcept {
 // the strings counted. Nothing here parses a style; a module's type slot is
 // still the module's own grammar, as it is from a template.
 std::int32_t engine::build_segments(builder& build, const lesh_prompt_segment* items,
-                                    std::size_t count, tl::small_string& error_out) {
+                                    std::size_t count, tl::small_string& error_out,
+                                    const style* failed) {
 	for (std::size_t i = 0; i < count; ++i) {
 		const lesh_prompt_segment& item = items[i];
 		const bool has_children = item.children != nullptr && item.child_count != 0;
 		const bool has_module = item.module != nullptr && item.module[0] != '\0';
+		// AFTER A FAILURE, `pen` (#515): around one module, whose own is the other.
+		if (has_module && has_children && failed == nullptr
+		    && std::string_view{item.module} == LESH_PROMPT_FAILED) {
+			const style pen = pen_of(item.pen);
+			if (item.child_count != 1 || item.children[0].children != nullptr)
+				return LESH_ERR_INVAL;
+			if (const std::int32_t rc = build_segments(build, item.children, 1, error_out, &pen);
+			    rc != LESH_OK)
+				return rc;
+			continue;
+		}
 		if (!has_module) {
 			if (!has_children)
 				return LESH_ERR_INVAL;
@@ -757,10 +777,7 @@ std::int32_t engine::build_segments(builder& build, const lesh_prompt_segment* i
 				return 1;
 			}
 		}
-		style pen{};
-		pen.fg = decode_color(item.pen.fg);
-		pen.bg = decode_color(item.pen.bg);
-		pen.attrs = static_cast<attribute>(item.pen.attrs & 0x7F);
+		const style pen = pen_of(item.pen);
 
 		const std::string_view type = counted(item.type, item.type_len);
 		params_blob params;
@@ -781,7 +798,7 @@ std::int32_t engine::build_segments(builder& build, const lesh_prompt_segment* i
 			error_out = "literal needs text";
 			return 1;
 		}
-		build.on_placement(core, params, pen, prefix, postfix);
+		build.on_placement(core, params, pens{pen, failed != nullptr ? *failed : pen}, prefix, postfix);
 	}
 	return LESH_OK;
 }
@@ -910,14 +927,9 @@ engine::placements_error engine::build_placements(builder& build,
 				return placements_error::unknown_module;
 		}
 
-		style pen{};
-		const std::string_view style_spec = text_of(item.options.style);
-		if (!style_spec.empty()) {
-			const style_parse parsed = parse_style(style_spec);
-			if (!parsed.ok)
-				return placements_error::refused;
-			pen = parsed.value;
-		}
+		const pens_parse styles = parse_pens(text_of(item.options.style));
+		if (!styles.ok)
+			return placements_error::refused;
 
 		const std::string_view type = text_of(item.options.type);
 		params_blob params;
@@ -936,7 +948,7 @@ engine::placements_error engine::build_placements(builder& build,
 			// `literal` NEEDS BYTES TO PAINT, the same refusal `{literal}` gets.
 			return placements_error::refused;
 
-		build.on_placement(core, params, pen, prefix, postfix);
+		build.on_placement(core, params, styles.value, prefix, postfix);
 	}
 	return placements_error::none;
 }
@@ -1046,12 +1058,12 @@ struct rendering_mark : private unwind_canary::guard {
 };
 } // namespace
 
-bool engine::places(const module* which) const noexcept {
-	for (const surface& one : _surfaces)
-		for (const step& each : one.program)
-			if (!each.group && each.place.core == which)
-				return true;
-	return false;
+std::uint8_t engine::needs_of(std::span<const step> steps) noexcept {
+	std::uint8_t all = 0;
+	for (const step& each : steps)
+		if (each.place.core != nullptr)
+			all |= each.place.core->needs();
+	return all;
 }
 
 void engine::render_full(const state& given) {
@@ -1065,6 +1077,24 @@ void engine::render_full(const state& given) {
 }
 
 bool engine::render_tick(const state& given) {
+	// THE GATE, and it is the whole of recalculation-by-cause: an item with
+	// no deadline is not re-invoked on a tick, ever. Its bytes are spliced
+	// from the slot untouched - which is why `git` costs nothing while a
+	// clock ticks beside it.
+	return render_due(given, [&given](const surface&, std::size_t, const slot& one) {
+		return one.wake_at != 0 && one.wake_at <= given.tick;
+	});
+}
+
+bool engine::render_late(const state& given, std::uint8_t late) {
+	return render_due(given, [late](const surface& target, std::size_t top, const slot&) {
+		const std::span<const step> steps{target.program};
+		return (needs_of(steps.subspan(top, step_extent(steps, top))) & late) != 0;
+	});
+}
+
+template <class Due>
+bool engine::render_due(const state& given, Due due) {
 	const rendering_mark mark{_rendering};
 	state facts = given;
 	facts.privileged = _privileged;
@@ -1081,11 +1111,7 @@ bool engine::render_tick(const state& given) {
 		for (std::size_t i = 0; i < count; ++i) {
 			slot& one = target.slots[i];
 
-			// THE GATE, and it is the whole of recalculation-by-cause: an item with
-			// no deadline is not re-invoked on a tick, ever. Its bytes are spliced
-			// from the slot untouched - which is why `git` costs nothing while a
-			// clock ticks beside it.
-			if (one.wake_at == 0 || one.wake_at > facts.tick)
+			if (!due(target, target.tops[i], one))
 				continue;
 
 			_top.reset();

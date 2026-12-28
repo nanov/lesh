@@ -31,7 +31,8 @@ void draw(const runtime::shell_state& live, prompt::engine& engine, tl::small_st
 		facts.home.assign(home);
 	facts.status = live.last_status();
 	facts.tick = tick_now();
-	fill_wall_clock(facts, engine);
+	fill_wall_clock(facts, engine.needs());
+	fill_host(facts, engine.needs());
 	facts.getvar = [](const void* shell, std::string_view variable, std::string_view& value) {
 		return static_cast<const runtime::shell_state*>(shell)->lookup(variable, value);
 	};

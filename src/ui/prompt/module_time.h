@@ -31,6 +31,7 @@ constexpr void append_two_digits(sink& out, unsigned value) {
 class module_time final : public typed_module<time_params> {
 public:
 	[[nodiscard]] constexpr std::string_view name() const noexcept override { return "time"; }
+	[[nodiscard]] constexpr std::uint8_t needs() const noexcept override { return need_clock; }
 
 protected:
 	constexpr bool parse(std::string_view type, time_params& out,

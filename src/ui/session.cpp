@@ -1353,7 +1353,9 @@ void session::fill_prompt_facts() {
 	_prompt_facts.jobs = _executor.live_jobs();
 
 	_prompt_facts.tick = tick_now();
-	fill_wall_clock(_prompt_facts, _prompt_engine);
+	const std::uint8_t needs = _prompt_engine.needs();
+	fill_wall_clock(_prompt_facts, needs);
+	fill_host(_prompt_facts, needs);
 
 	// LEGAL HERE AND NOWHERE ELSE. `lookup` reads `shell_state`, so the door is
 	// open only on the shell's own path out of a command; the tick path shuts it
@@ -2506,7 +2508,7 @@ std::int32_t session::prompt_tick(lesh_editor*, const lesh_invocation*, void* se
 	// is derived from a CLOCK and from nothing the shell owns, which is what makes
 	// the write legal from this side: no `shell_state`, no executor, no variable.
 	me._prompt_facts.tick = tick_now();
-	fill_wall_clock(me._prompt_facts, me._prompt_engine);
+	fill_wall_clock(me._prompt_facts, me._prompt_engine.needs());
 
 	ui::prompt::state facts = me._prompt_facts.view();
 
