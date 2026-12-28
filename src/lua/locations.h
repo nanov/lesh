@@ -23,7 +23,10 @@ struct locations {
 	// empty string, or a directory that cannot be written, runs uncached.
 	tl::small_string cache;
 
-	[[nodiscard]] static locations from_environment();
+	// Not inlined: ThinLTO would take it into main.cpp, and to do so gives its
+	// strings names, which the linker then no longer folds into those of
+	// start_strings.cpp. They lay across two pages that every start read.
+	[[nodiscard]] [[gnu::noinline]] static locations from_environment();
 
 	[[nodiscard]] tl::small_string init_file() const {
 		return config.empty() ? tl::small_string{} : config + "/init.lua";

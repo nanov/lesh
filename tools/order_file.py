@@ -28,8 +28,12 @@ sections (#418): spread over the file, they cost a page fault each, and how many
 changed with every few KB of code added anywhere. The tables go into the order
 file by name. The linker orders no string literals, but it keeps equal ones once,
 where the first object has them: src/start_strings.cpp, first in the release
-link, says each of them. Only `--constants` looks for them again, which takes
-about a minute and needs lldb (`xcrun lldb`) and with it macOS's Developer Mode.
+link, says each of them. That fails for the strings of a function that ThinLTO
+takes into another file: they get names (`nm` shows `s _.str.4`), and a named
+string is not folded. Such a function on the way of a start wants `noinline`.
+
+Only `--constants` looks for the constants again, which takes about a minute and needs
+lldb (`xcrun lldb`) and with it macOS's Developer Mode.
 Without it the tables in the list and the strings stay as they are.
 
 A name that no longer exists is ignored by the linker, so a stale list costs page
