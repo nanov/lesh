@@ -78,3 +78,18 @@ printf 'ec\0ho a\0; read x\nli\0ne\necho "[$x]"\n' >s
 cat s | $TESTEE -f 2>/dev/null; echo $?
 $TESTEE -f <s 2>/dev/null; echo $?
 $TESTEE -f s 2>/dev/null; echo $?
+
+--- a parse error in the string of -c, and none of it runs
+for s in $'print one\nprint two; fi\nprint three' $'print one\nif true; then print x' $'trap "print bye" EXIT\nprint one\nprint \'open' $'print one\nexit 3\nfi'; do
+"$TESTEE" -c "$s" 2>/dev/null; print st $?; done
+
+--- the lines before it run in a file and on standard input
+print -r -- $'print one\nprint two; fi\nprint three' >s; "$TESTEE" ./s 2>/dev/null; print st $?; "$TESTEE" <s 2>/dev/null; print st $?
+
+--- an alias in the string of -c is for a later eval
+"$TESTEE" -c $'alias q="print aliased"\nq one\neval "q two"' 2>/dev/null; print st $?
+
+--- the last of the string's lines is still the shell's last command
+"$TESTEE" -c $'trap "print bye" EXIT\nprint one\n/bin/echo two'; print st $?
+"$TESTEE" -c $'false\n# only a comment\n'; print st $?; "$TESTEE" -c $'\n\n'; print st $?
+"$TESTEE" -c $'print *.none\nprint two' 2>/dev/null; print st $?; "$TESTEE" -c $'return 4\nprint two'; print st $?
