@@ -1364,6 +1364,27 @@ TEST(UiPtyGitMarks, ASlowGitDelaysNothingAndNothingOfItRemains) {
 	}
 }
 
+// An Enter alone ran nothing, so git goes on with the question it has (#518).
+TEST(UiPtyGitMarks, AnEmptyLineLetsTheQuestionGoOn) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in;
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/repo\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, 1)) << shell.seen();
+		for (int i = 0; i < 5; ++i)
+			shell.type("\r");
+		// Behind the Enters, which are lines of their own by the time this is drawn.
+		shell.type("echo typ''ed");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo typ''ed")) << shell.seen();
+		in.open_the_gate();
+		ASSERT_TRUE(shell.wait_for_uncoloured("CLEAN> echo typ''ed")) << shell.seen();
+		EXPECT_EQ(in.asked(), 1u);
+	}
+}
+
 TEST(UiPtyGitMarks, JobsWaitAndAChldTrapSeeNothingOfIt) {
 	const lesh::testing::working_directory_guard back;
 	for (const char* execution : kGitMarkModes) {
@@ -1420,7 +1441,7 @@ TEST(UiPtyGitMarks, ATrapSetByTheLineThatEndsTheQuestionDoesNotHearOfIt) {
 			shell.type("trap 'echo tra''pped' CHLD; for ((i = 0; i < 20000; ++i)); do :; done; trap - CHLD; echo set-$((" + std::to_string(i) + " + 10))\r");
 			ASSERT_TRUE(shell.wait_for("set-1" + std::to_string(i))) << shell.seen();
 			ASSERT_TRUE(in.wait_until_asked(shell, 2 * i)) << shell.seen();
-			shell.type("\r");
+			shell.type(":\r");
 		}
 		EXPECT_EQ(shell.count_of("trapped"), 0u) << shell.seen();
 	}

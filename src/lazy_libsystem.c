@@ -50,7 +50,7 @@
 	X(memset_pattern16) X(mkdir) X(mkstemp) X(mktime) X(mmap) X(modf) X(mprotect) X(munmap) X(newlocale) X(nl_langinfo_l) \
 	X(open) X(opendir) X(pipe) X(poll) X(posix_spawn) X(posix_spawn_file_actions_addchdir_np) \
 	X(posix_spawn_file_actions_adddup2) X(posix_spawn_file_actions_destroy) \
-	X(posix_spawn_file_actions_init) X(posix_spawnattr_destroy) X(posix_spawnattr_init) \
+	X(posix_spawn_file_actions_init) X(posix_spawnattr_destroy) X(posix_spawnattr_init) X(posix_spawnattr_set_qos_class_np) \
 	X(posix_spawnattr_setflags) X(posix_spawnattr_setpgroup) X(posix_spawnattr_setsigdefault) \
 	X(posix_spawnattr_setsigmask) X(posix_openpt) X(pow) X(pread) X(printf) X(malloc_size) X(malloc_zone_statistics) X(proc_pid_rusage) X(pthread_atfork) \
 	X(pthread_sigmask) X(pthread_threadid_np) X(ptsname) X(putchar) X(puts) X(raise) X(read) X(readdir) \

@@ -23,6 +23,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -194,6 +195,21 @@ TEST_F(UiPromptGit, NothingIsAskedOutsideARepository) {
 	EXPECT_FALSE(asker.asking());
 }
 
+// In the directory of the last prompt the repository is looked for behind the frame.
+TEST_F(UiPromptGit, ARepositoryThatComesAndGoesWhereTheShellStands) {
+	EXPECT_EQ(ask(repo), git_facts{});
+	one_commit();
+	put("new", "");
+	EXPECT_TRUE(ask(repo).untracked);
+	std::filesystem::create_directories(repo + "/deep");
+	EXPECT_TRUE(ask(repo + "/deep").untracked);
+	in(repo + "/deep", "init -q");
+	EXPECT_EQ(ask(repo + "/deep"), (git_facts{.known = true}));
+	std::filesystem::remove_all(repo + "/deep/.git");
+	std::filesystem::remove_all(repo + "/.git");
+	EXPECT_EQ(ask(repo + "/deep"), git_facts{});
+}
+
 TEST_F(UiPromptGit, TheLastAnswerStandsInItsRepositoryAndNoOther) {
 	one_commit();
 	put("file", "two\n");
@@ -344,6 +360,19 @@ TEST_F(UiPromptGitHostile, AConfigurationThatChangesBetweenTwoPrompts) {
 	become(evil);
 	EXPECT_EQ(ask(repo), kChanged);
 	EXPECT_EQ(asked.size(), 5u) << "of the same size and time, and noticed";
+	// A file that was left alone for a while is not read again, but looked at.
+	std::this_thread::sleep_for(lesh::ui::git_stand_ins::k_settled + 1100ms);
+	EXPECT_EQ(ask(repo), kChanged);
+	EXPECT_EQ(ask(repo), kChanged);
+	EXPECT_EQ(asked.size(), 7u);
+	std::string third = harmless;
+	std::ranges::replace(third, 'x', 'y');
+	become(third);
+	EXPECT_EQ(ask(repo), kChanged);
+	EXPECT_EQ(asked.size(), 9u) << "its times were set back, but not the inode's";
+	become(evil);
+	EXPECT_EQ(ask(repo), kChanged);
+	EXPECT_EQ(asked.size(), 10u) << "the copy made of these bytes is still there";
 	EXPECT_FALSE(std::filesystem::exists(ran)) << std::ifstream{ran}.rdbuf();
 	plain_status_runs_it();
 }
@@ -547,7 +576,7 @@ TEST_F(UiPromptGit, NoLockIsTakenAndNoVariableOfTheShellsMovesIt) {
 	EXPECT_EQ(value("GIT_INDEX_FILE"), "unset");
 	EXPECT_EQ(value("GIT_ALLOW_PROTOCOL"), "none");
 	EXPECT_TRUE(spec.own_group);
-	EXPECT_FALSE(spec.capture_stderr);
+	EXPECT_TRUE(spec.behind);
 }
 
 } // namespace

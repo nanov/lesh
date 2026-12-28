@@ -531,7 +531,7 @@ what git said and what it is asked next.
 - The prompt has a lane of its own beside the one for completions, so a slow
   repository holds up no Tab. Each lane runs one program at a time, and the prompt's
   is served only while a line is being edited.
-- An accepted line kills the question's process group and does not wait for it; the
+- An accepted line that is not empty kills the question's process group and does not wait for it; the
   child is collected later, also one that is stuck on a dead mount. Only with a CHLD
   trap does the line wait, 50 ms at most, and the child's signal is taken off again.
   So the trap sees only the user's children. The child is never in the job table.
@@ -545,11 +545,35 @@ what git said and what it is asked next.
 
 `git status` runs programs that the repository's configuration names: the monitor in
 `core.fsmonitor` and the filters of changed files. `safe.directory` does not help when
-the user unpacked the archive himself. So there are two runs. `git config --show-scope`
-lists the filters, and the status then gets `-c` with an empty command for each one
-that is not from the system or the user. This costs one more process (12 ms beside the
-35 ms of a small repository, on a loaded machine) and git 2.26. Turning off all filters
-in one run was declined, because every git-lfs file would count as changed.
+the user unpacked the archive himself. #515 ran git twice, first for the names of the
+filters and then for the status without them, and a configuration that changed between
+the two still ran something. Since #518 git does not read that configuration at all.
+`GIT_COMMON_DIR` names a folder of lesh's own in `$TMPDIR`, with links to the objects
+and refs and a `config` that lesh wrote: the settings a status needs, from a fixed list,
+none of which names a program (`ui/git_stand_in.h`). The user's own configuration is
+read as ever. Turning off all filters was declined, because every git-lfs file would
+count as changed.
+
+The settings come from `git config --list --show-scope`, a run of its own, needed when a
+shell first asks about a repository and when `config` or `config.worktree` has other
+bytes. With an `include` in them it is needed every time. The completion of `git add`
+uses the same folder (#517).
+
+What an Enter pays for this was measured with two shells taking turns, one with a mark
+and one without: 0.05 ms before #518, nearly all of it the look for the repository, for
+which the kernel's mount table is read anew after each command. In the directory of the
+last prompt that look is now behind the frame. An empty line lets a question go on, for
+it ran nothing.
+
+In a repository of 18,000 files one Enter in twenty took 8 ms (12 ms at most) while git
+ran. The shell was waiting for a processor: git reads the index with up to 20 threads.
+System calls made beside it were as fast as ever. The shell's own git now has the
+utility QoS class, and with it takes as long as before (36 ms against 38 ms).
+
+A spawn copies every descriptor the shell has open, and on macOS 27 each file or
+directory costs it about 42,000 instructions, close-on-exec or not. Descriptors that are
+only watched are therefore close-on-fork as well (`keep_from_children`), which every
+command started from the prompt gains by.
 
 The time since the last commit is not shown. The status does not have it, so it would
 take a third process, and the text would age while the prompt stands.

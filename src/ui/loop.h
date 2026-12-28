@@ -2066,7 +2066,7 @@ private:
 	std::array<struct pollfd, static_cast<std::size_t>(topic::count_) + (kMaxWatches - 1) +
 	                              kMaxAwaits * runtime::cooperation::kMaxWakeDescriptors
 	                              + lua::jobs::kMaxJobs * 3
-	                              + static_cast<std::size_t>(aside_lane::count_) + kMaxDescriptorWatches>
+	                              + static_cast<std::size_t>(aside_lane::count_) * 2 + kMaxDescriptorWatches>
 		_poll{};
 
 	// One armed timer, WHOLE (#168), and the host owns it: an `arm_timer` effect

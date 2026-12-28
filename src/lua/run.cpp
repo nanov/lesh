@@ -12,6 +12,9 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#ifdef __APPLE__
+#include <pthread/spawn.h>
+#endif
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -236,7 +239,7 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	argv.push_back(nullptr);
 
 	int out_pipe[2] = {-1, -1}, err_pipe[2] = {-1, -1}, in_pipe[2] = {-1, -1};
-	const int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+	int devnull = -1;
 	const auto fail = [&](const char* why) {
 		for (int* p : {out_pipe, err_pipe, in_pipe})
 			for (int i = 0; i < 2; ++i)
@@ -246,14 +249,19 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 		into.error = why;
 		return false;
 	};
-	if (devnull < 0)
-		return fail("cannot open /dev/null");
 	if (spec.capture_stdout && !make_pipe(out_pipe))
 		return fail("cannot make a pipe");
 	if (spec.capture_stderr && !spec.tty && !make_pipe(err_pipe))
 		return fail("cannot make a pipe");
-	if ((spec.stdin_data.has_value() || spec.stdin_open) && !make_pipe(in_pipe))
+	if ((spec.stdin_data.has_value() || spec.stdin_open || spec.behind) && !make_pipe(in_pipe))
 		return fail("cannot make a pipe");
+	if (spec.behind)
+		close_fd(in_pipe[1]);
+	if (!spec.tty && (in_pipe[0] < 0 || out_pipe[1] < 0 || err_pipe[1] < 0)) {
+		devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+		if (devnull < 0)
+			return fail("cannot open /dev/null");
+	}
 
 	if (spec.tty)
 		lesh::runtime::want_stdin();
@@ -309,6 +317,10 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 		flags |= POSIX_SPAWN_SETPGROUP;
 	}
 	::posix_spawnattr_setflags(&attr, flags);
+#ifdef __APPLE__
+	if (spec.behind)
+		(void)::posix_spawnattr_set_qos_class_np(&attr, QOS_CLASS_UTILITY);
+#endif
 
 	pid_t pid = -1;
 	const auto start = [&] {
@@ -326,7 +338,7 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	close_fd(out_pipe[1]);
 	close_fd(err_pipe[1]);
 	close_fd(in_pipe[0]);
-	::close(devnull);
+	close_fd(devnull);
 	if (rc != 0) {
 		close_fd(out_pipe[0]);
 		close_fd(err_pipe[0]);

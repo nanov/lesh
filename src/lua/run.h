@@ -61,6 +61,13 @@ struct run_spec {
 	// A process group of its own whatever the shell does with SIGINT, so that the
 	// timeout reaches everything the program started.
 	bool own_group = false;
+	// BEHIND THE PROMPT (#518), for a run of lesh's own that a key must not notice.
+	// Its priority on macOS is the one below the shell's: `git status` in a large
+	// repository takes every core with its threads, and the shell then waited up to
+	// 12 ms for one; git takes as long either way. And stdin is a pipe that has ended,
+	// for to open /dev/null costs a third of the spawn. Only for a program that does not
+	// ask what its stdin is (`rg` does).
+	bool behind = false;
 	// Seconds; zero or less is no timeout.
 	double timeout = 0;
 	std::size_t max_bytes = kDefaultMaxBytes;
@@ -81,6 +88,7 @@ struct run_spec {
 		stdin_open = false;
 		capture_stdout = capture_stderr = true;
 		own_group = false;
+		behind = false;
 		timeout = 0;
 		max_bytes = kDefaultMaxBytes;
 		tty = false;

@@ -2065,8 +2065,13 @@ bool session::record_line(std::string_view line) {
 }
 
 std::int32_t session::execute(std::string_view line) {
-	stop_git();
-	_git_anew = true;
+	// An Enter alone changes nothing git is being asked about. A CHLD trap would run
+	// at its command boundary, though, and hear of the child.
+	if (!line.empty() || _cancelled || _given_up != 0 || !_prompt_git.asking()
+	    || _state.traps_sigchld()) {
+		stop_git();
+		_git_anew = true;
+	}
 	// The next line's first Alt-. puts a word in and takes none away.
 	_last_word.text.clear();
 	// A CANCEL ARRIVES AS AN EMPTY LINE (see event_loop::finish_cancelled_line):

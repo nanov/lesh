@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <optional>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <utility>
 
@@ -159,21 +160,31 @@ git_stand_ins::~git_stand_ins() {
 bool git_stand_ins::locate(std::string_view top, git_place& place) {
 	tl::small_string path{top};
 	path.append(path.ends_with('/') ? ".git" : "/.git");
-	place.git = path;
 	struct ::stat info {};
 	if (!_paths->reaches(path, {}) || ::stat(path.c_str(), &info) != 0)
 		return false;
-	file_stamp stamp;
-	tl::small_string text;
-	if (!S_ISDIR(info.st_mode)) {
-		// A worktree or a submodule: `gitdir: <path>`.
-		if (!read_regular(path, text, kLongestLine, stamp) || !text.starts_with("gitdir: "))
-			return false;
-		place_in(top, without_line_end(std::string_view{text}.substr(8)), place.git);
-		if (!_paths->reaches(place.git, {}))
-			return false;
+	if (S_ISDIR(info.st_mode)) {
+		place.link.clear();
+		if (place.git != path || place.common != path) {
+			place = {};
+			place.git = place.common = path;
+		}
+		return true;
 	}
+	// A worktree or a submodule: `gitdir: <path>`.
+	file_stamp stamp = file_stamp::from(info);
+	if (place.link == path && place.link_stamp == stamp)
+		return _paths->reaches(place.git, {}) && _paths->reaches(place.common, {});
+	place = {};
+	tl::small_string text;
+	if (!read_regular(path, text, kLongestLine, stamp) || !text.starts_with("gitdir: "))
+		return false;
+	place_in(top, without_line_end(std::string_view{text}.substr(8)), place.git);
+	if (!_paths->reaches(place.git, {}))
+		return false;
 	place.common = place.git;
+	place.link = path;
+	place.link_stamp = stamp;
 	path.assign(place.git).append("/commondir");
 	if (read_regular(path, text, kLongestLine, stamp))
 		if (const std::string_view to = without_line_end(text); !to.empty())
@@ -181,28 +192,58 @@ bool git_stand_ins::locate(std::string_view top, git_place& place) {
 	return _paths->reaches(place.common, {});
 }
 
-std::string_view git_stand_ins::find(git_place& place) {
+// `config`, and `config.worktree`. False when it cannot be known what is in them.
+bool git_stand_ins::look(git_place& place) {
+	tl::small_string paths[2];
+	git_place::seen now[2];
+	const ::time_t clock = ::time(nullptr);
+	for (int i = 0; i < 2; ++i) {
+		paths[i].assign(i == 0 ? place.common : place.git)
+			.append(i == 0 ? "/config" : "/config.worktree");
+		struct ::stat info {};
+		if (!_paths->reaches(paths[i], {}))
+			return false;
+		if (::stat(paths[i].c_str(), &info) != 0) {
+			if (errno != ENOENT)
+				return false;
+			now[i].settled = true;  // none is an answer too
+			continue;
+		}
+		now[i].stamp = file_stamp::from(info);
+#ifdef __APPLE__
+		const struct ::timespec& changed = info.st_ctimespec;
+#else
+		const struct ::timespec& changed = info.st_ctim;
+#endif
+		now[i].changed = static_cast<std::int64_t>(changed.tv_sec) * 1'000'000'000 + changed.tv_nsec;
+		now[i].settled = clock - changed.tv_sec > k_settled.count();
+	}
+	if (place.compared && now[0].settled && now[1].settled && now[0] == place.files[0]
+	    && now[1] == place.files[1])
+		return true;
 	place.settings.clear();
 	place.compared = false;
-	tl::small_string path;
-	tl::small_string text;
-	for (const auto& [in, name] : {std::pair<const tl::small_string&, std::string_view>{place.common, "/config"},
-	                               {place.git, "/config.worktree"}}) {
-		path.assign(in).append(name);
-		if (!_paths->reaches(path, {}))
-			return {};
+	for (int i = 0; i < 2; ++i) {
+		tl::small_string text;
 		file_stamp stamp;
-		// None is an answer too; one that cannot be read is not.
-		errno = 0;
-		if (!read_regular(path, text, kMostSettings, stamp) && (stamp.exists() || errno != ENOENT))
-			return {};
+		if (now[i].stamp.exists()
+		    && (!read_regular(paths[i], text, kMostSettings, stamp) || stamp != now[i].stamp))
+			return false;
+		place.files[i] = now[i];
 		place.settings.append(text);
 		place.settings.push_back('\0');  // which of the two it was in
 	}
-	place.compared = true;
+	return place.compared = true;
+}
+
+std::string_view git_stand_ins::find(git_place& place) {
+	if (!look(place)) {
+		place.compared = false;
+		return {};
+	}
 	for (entry& one : _entries)
-		if (!one.directory.empty() && one.of.compared && one.of.git == place.git
-		    && one.of.common == place.common && one.of.settings == place.settings)
+		if (!one.directory.empty() && one.compared && one.git == place.git
+		    && one.common == place.common && one.settings == place.settings)
 			return one.directory;
 	return {};
 }
@@ -244,8 +285,10 @@ std::string_view git_stand_ins::make(const git_place& place, std::string_view an
 		else if (errno != EEXIST || tries == 100)
 			return {};
 	}
-	into->of = place;
-	into->of.compared = place.compared && whole;
+	into->git = place.git;
+	into->common = place.common;
+	into->settings = place.settings;
+	into->compared = place.compared && whole;
 	tl::small_string path{into->directory};
 	path.append("/config");
 	bool good = write_file(path, settings);

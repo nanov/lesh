@@ -95,7 +95,7 @@ void quiet_git(std::string_view program, std::string_view directory, double seco
 	                                    "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF"})
 		run.env.emplace_back(tl::small_string{name}, std::nullopt);
 	run.cwd = tl::small_string{"/"};
-	run.capture_stderr = false;
+	run.behind = true;
 	run.own_group = true;
 	run.timeout = seconds;
 }

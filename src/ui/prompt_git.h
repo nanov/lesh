@@ -12,10 +12,12 @@
 // UNTIL GIT HAS ANSWERED the last answer of the same repository stands, for most
 // commands change nothing and a mark that went and came back at every Enter would
 // flicker. In another repository there is nothing until the first answer. "The same"
-// is the nearest folder upwards that has a `.git`, as the branch module walks.
+// is the nearest folder upwards that has a `.git`, as the branch module walks. That is
+// looked for before the frame in another directory only; in the same one it is behind
+// the frame too, for a look after a command asks the kernel for its mounts first.
 //
 // ONE QUESTION AT A TIME. An accepted line ends it, whatever it said is void, and
-// the prompt after the line asks anew. A question that takes longer than
+// the prompt after the line asks anew. An empty line runs nothing and lets it go on. A question that takes longer than
 // `k_seconds` is stopped, and the repository is left alone for `k_rest`.
 //
 // A REPOSITORY CANNOT RUN ANYTHING HERE, for git reads a copy of its configuration
@@ -79,6 +81,7 @@ public:
 private:
 	enum class stage : std::uint8_t { none, owed, settings, copied, status };
 
+	bool moved_to_another(local_paths& paths);
 	void find_top(std::string_view directory, local_paths& paths);
 	bool find_program(std::string_view path, local_paths& paths);
 	void read_status(std::string_view output);
@@ -86,6 +89,8 @@ private:
 	stage _stage = stage::none;
 	std::uint8_t _needs = 0;
 	prompt::git_facts _facts;
+	tl::small_string _directory;  // of the last prompt
+	bool _looked = false;         // for its `.git`, since that prompt
 	tl::small_string _top;       // the repository; empty outside one
 	tl::small_string _scratch;
 	git_place _place;            // its directories

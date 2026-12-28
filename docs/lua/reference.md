@@ -2223,14 +2223,16 @@ new one.
 
 - git is asked again after each command, and after a key's function that ran a
   program. A change made elsewhere shows after your next Enter.
-- Enter stops a question that is still running. After five seconds without an answer it
+- The next command stops a question that is still running; an Enter on an empty line
+  lets it go on. After five seconds without an answer it
   is stopped too, the marks go, and that repository is left alone for a minute.
 - Only what is on the prompt is asked: without `git_dirty` and `git_clean` git does not
   look for new files, and without `git_ahead` and `git_behind` it does not count
   commits. `status.showUntrackedFiles=no` in git's configuration holds here too.
-- A repository's own configuration can name programs that `git status` runs. lesh turns
-  off `core.fsmonitor` and the filters the repository itself brings; a file whose filter
-  is turned off can count as changed. Filters from your own git configuration, such as
+- A repository's own configuration can name programs that `git status` runs. lesh starts
+  none of them: git reads a copy of that configuration, in a private folder in
+  `$TMPDIR`, with only the settings a status needs. A file whose filter the repository
+  itself brings can therefore count as changed. Filters from your own git configuration, such as
   git-lfs, run.
 - This needs git 2.26 or later. `leshper prompt NAME` does not ask git, so it shows
   none of these marks.

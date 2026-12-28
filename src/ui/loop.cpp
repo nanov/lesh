@@ -1465,8 +1465,10 @@ turn_result event_loop::turn(int timeout_ms) {
 				_poll[static_cast<std::size_t>(poll_on(each.child.in_fd()))].events = POLLOUT;
 		}
 	for (const aside_run& one : _asides)
-		if (serves(one) && one.child.out_fd() >= 0)
-			(void)poll_on(one.child.out_fd());
+		if (serves(one))
+			for (const int fd : {one.child.out_fd(), one.child.err_fd()})
+				if (fd >= 0)
+					(void)poll_on(fd);
 	// `zle -F`'s (#486), at the prompt only, and not in the middle of a key
 	// sequence, which the handler's run would drop.
 	const int descriptors_at = at;

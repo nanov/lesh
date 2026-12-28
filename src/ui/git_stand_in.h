@@ -20,15 +20,18 @@
 //
 // WHAT THE COPY IS MADE FROM is `git config --list`, a run of its own. It is good
 // while both of the repository's files (`config`, `config.worktree`) have the bytes
-// they had: those are compared, not their times. A configuration that includes
-// other files, or lies where a look could wait, is asked for every time. An old
+// they had. A file whose size, inode and times are the same, and that had been left
+// alone for `k_settled` when it was read, is not read again. A configuration that
+// includes other files, or lies where a look could wait, is asked for every time. An old
 // copy could show an old setting; it can start nothing.
 //
 // Needs git 2.26.
 
 #include "leshtl/small_string.h"
+#include "ui/foreign_files.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -48,11 +51,22 @@ struct git_place {
 	tl::small_string git;
 	tl::small_string common;
 	tl::small_string settings;
+	struct seen {
+		file_stamp stamp;
+		std::int64_t changed = 0;  // the inode's own time, which nobody can set back
+		bool settled = false;
+		friend bool operator==(const seen&, const seen&) noexcept = default;
+	};
+	seen files[2];
+	tl::small_string link;  // the `.git` that is a file, and what it was
+	file_stamp link_stamp;
 	bool compared = false;  // `settings` is all there is to compare
 };
 
 class git_stand_ins {
 public:
+	// Longer than the clock of any filesystem takes to move on.
+	static constexpr std::chrono::seconds k_settled{2};
 	// `paths` says what may be looked at. The folders are made in what `temporary`
 	// answers, when the first is.
 	using temporary_fn = tl::small_string (*)(const void* userdata);
@@ -78,9 +92,13 @@ public:
 
 private:
 	struct entry {
-		git_place of;
+		tl::small_string git;
+		tl::small_string common;
+		tl::small_string settings;
+		bool compared = false;
 		tl::small_string directory;  // empty: free
 	};
+	bool look(git_place& place);
 	void remove(entry& one) noexcept;
 
 	local_paths* _paths;

@@ -51,13 +51,22 @@ void prompt_git::find_top(std::string_view directory, local_paths& paths) {
 	}
 }
 
+// Another repository, or none: nothing is known of it.
+bool prompt_git::moved_to_another(local_paths& paths) {
+	find_top(_directory, paths);
+	if (_scratch == _top)
+		return false;
+	std::swap(_top, _scratch);
+	_facts = {};
+	return true;
+}
+
 bool prompt_git::at_prompt(std::string_view directory, std::uint8_t needs, bool anew,
                            local_paths& paths) {
-	find_top(directory, paths);
-	if (_scratch != _top) {
-		std::swap(_top, _scratch);
-		_facts = {};
-		anew = true;
+	_looked = _directory != directory;
+	if (_looked) {
+		_directory.assign(directory);
+		anew = moved_to_another(paths) || anew;
 	}
 	// A module that was not on the prompt before wants what was not asked.
 	if ((needs & ~_needs) != 0)
@@ -67,7 +76,7 @@ bool prompt_git::at_prompt(std::string_view directory, std::uint8_t needs, bool 
 		return false;
 	const bool runs = _stage == stage::settings || _stage == stage::status;
 	const bool rests = !_slow.empty() && _slow == _top && _now() < _rests_until;
-	_stage = _top.empty() || rests ? stage::none : stage::owed;
+	_stage = (_looked && _top.empty()) || rests ? stage::none : stage::owed;
 	return runs;
 }
 
@@ -98,7 +107,9 @@ bool prompt_git::find_program(std::string_view path, local_paths& paths) {
 bool prompt_git::put(std::string_view path, local_paths& paths, git_stand_ins& stand_ins,
                      lua::run_spec& run) {
 	const bool first = std::exchange(_stage, stage::none) == stage::owed;
-	if (!find_program(path, paths) || (first && !stand_ins.locate(_top, _place)))
+	if (first && !std::exchange(_looked, true))
+		(void)moved_to_another(paths);
+	if (_top.empty() || !find_program(path, paths) || (first && !stand_ins.locate(_top, _place)))
 		return false;
 	if (first)
 		_stand_in = stand_ins.find(_place);
@@ -149,7 +160,7 @@ void prompt_git::answered(const lua::run_outcome* outcome, git_stand_ins& stand_
 	if (outcome != nullptr && !ran && outcome->signal == 0)
 		stand_ins.forget(_stand_in);
 	_facts = {};
-	if (outcome == nullptr)
+	if (outcome == nullptr && was != stage::none)
 		_program.clear();  // it may be gone
 	else if (outcome->timed_out) {
 		_slow = _top;
