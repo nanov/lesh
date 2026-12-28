@@ -48,3 +48,6 @@ setopt extendedglob; s=; for i in {1..30}; do s+="xyzab$i "; done; f() { local t
 
 --- and in bytes that are no character
 setopt extendedglob; s=; for i in {1..30}; do s+=$'\xc3a\xffb'$i; done; print -r -- ${s//(a|$'\xff')/<>} | od -An -tx1 | cksum; print ${#${s//(#m)[^0-9]##/$MATCH$MATCH}}
+
+--- where an alternative reads to the end for nothing after each match
+s=; for i in {1..30}; do s+="xyzab$i "; done; print -r -- ${s//x(*q|)/<>} ${s//(y|z)(*q|[a-z]*Q|a|)/<>}; setopt extendedglob; print -r -- ${s//(#b)(x)([a-z]#q|[a-z](#c2)|)/$match[2]$match[1]} ${s//b(*q|*<30->|<->)/<>}

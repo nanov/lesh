@@ -211,6 +211,16 @@ private:
 	mutable tl::vector<uint64_t> _reached;
 	mutable tl::vector<uint32_t> _choices;
 	mutable uint64_t _step = 0;
+	// Where a state is known to lead to no match, a run of positions for each node:
+	// `known` from the searches before in the same text, `now` from this one, which
+	// counts while no match came after it.
+	struct dead_run {
+		size_t from = 0, to = 0;            // known
+		size_t now_from = 0, now_to = 0;
+		uint64_t since = 0;                 // the match before `now`, by its step
+	};
+	mutable tl::vector<dead_run> _dead;
+	mutable const char* _dead_in = nullptr;  // the text, while a run is known
 	mutable size_t _slots[2 * pattern_captures::kMax] = {};
 };
 

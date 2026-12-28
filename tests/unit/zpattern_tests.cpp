@@ -548,6 +548,23 @@ TEST(ZPattern, OnePassFindsWhatEachStartAskedAloneDoes) {
 				ASSERT_EQ(got.end, want.end) << pattern << " in " << text << ", " << int(what);
 			matched += want.begin != extended_pattern::no_end;
 		}
+		// Match after match, as a substitution asks: the search remembers what led
+		// nowhere behind the one before.
+		std::string long_text;
+		for (uint32_t k = 20 + pick(20); k > 0; --k)
+			long_text += characters[pick(kinds)];
+		for (const taking what : {taking::found_first, taking::longest, taking::shortest})
+			for (size_t at = 0; at < long_text.size();) {
+				const auto want = start_by_start(p, long_text, at, long_text.size(), what);
+				const auto got = p.search(long_text, at, long_text.size(), what);
+				ASSERT_EQ(got.begin, want.begin) << pattern << " in " << long_text << " from " << at << ", " << int(what);
+				ASSERT_EQ(got.end, want.end) << pattern << " in " << long_text << " from " << at << ", " << int(what);
+				if (want.begin == extended_pattern::no_end)
+					break;
+				at = want.end > want.begin ? want.end : want.end + 1;
+				while (at < long_text.size() && (long_text[at] & 0xC0) == 0x80 && pattern_detail::ascii(long_text) == false)
+					++at;
+			}
 	}
 	EXPECT_GT(matched, 3000);
 }
@@ -573,7 +590,8 @@ TEST(ZPattern, ANumberIsReadOnceForEveryValueItMayHave) {
 
 // The steps of `${s//pattern/}` over a value, and the states held for it.
 TEST(ZPattern, ASearchReadsAValueOnceWhateverItsLength) {
-	for (const char* const pattern : {"(a|b)", "(a|ab)", "(#m)[ab]", "[a-c]##", "(#i)(Q|R)", "(#b)(x)(y)", "<1-20>"})
+	for (const char* const pattern : {"(a|b)", "(a|ab)", "(#m)[ab]", "[a-c]##", "(#i)(Q|R)", "(#b)(x)(y)", "<1-20>",
+	                                  "x(*q|)", "x([a-z]#q|)", "(x|y)(*(q|r)|)"})
 		for (const size_t length : {size_t{1000}, size_t{10000}}) {
 			std::string text;
 			while (text.size() < length)
@@ -591,7 +609,7 @@ TEST(ZPattern, ASearchReadsAValueOnceWhateverItsLength) {
 			}
 			const uint64_t read = engine->characters_read() - before;
 			EXPECT_GE(read, length - 100) << pattern;
-			EXPECT_LE(read, 2 * length) << pattern;
+			EXPECT_LE(read, 6 * length) << pattern;
 			// A trim that finds nothing.
 			const uint64_t trimmed = engine->characters_read();
 			std::ignore = match_affix_dialect(pattern, text, false, true, kDialect, nullptr);

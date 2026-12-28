@@ -622,6 +622,7 @@ bool extended_pattern::compile(std::string_view pattern, uint8_t dialect) noexce
 	_nodes.clear();
 	_exclusions.clear();
 	_numbers = 0;
+	_dead_in = nullptr;
 	_too_big = false;
 	tl::vector<ast> tree;
 	parser ps{pattern, dialect, tree};
@@ -1098,6 +1099,13 @@ size_t extended_pattern::match_end(std::string_view text, size_t from, size_t to
 // behind it. A `<N-M>` is one for each value it may have at a position. The value is
 // that of the last `digits` characters, so the number of digits names it, and what
 // has 20 of them is past every bound that can be written.
+//
+// The states that go on past a match may read to the end of the text and find
+// nothing better, and again after each match: `x(*y|)` where there is no y. What was
+// alive after the last match and led nowhere is therefore remembered for the next
+// search of the same text, and a state that is reached there again is dropped.
+
+constexpr size_t kWorthNoting = 8;
 
 struct extended_pattern::sweep {
 	static constexpr uint32_t kDigits = 20;
@@ -1106,6 +1114,8 @@ struct extended_pattern::sweep {
 	const std::string_view text;
 	const taking what;
 	span best{};
+	bool any_dead = false;   // whether x._dead says something of this text
+	uint64_t taken = 0;      // the step of the last match
 	thread* next = nullptr;  // the states behind the character being read
 	size_t count = 0;
 
@@ -1118,7 +1128,39 @@ struct extended_pattern::sweep {
 		if ((what == taking::to_end || what == taking::to_end_last) && pos != text.size())
 			return true;
 		best = {start, pos};
+		taken = x._step;
 		return what == taking::longest;
+	}
+
+	[[nodiscard]] bool dead(uint32_t n, size_t pos) const noexcept {
+		return any_dead && pos >= x._dead[n].from && pos < x._dead[n].to;
+	}
+
+	// The state of `n` at `pos`, past a match, reads the character that ends at `behind`.
+	void note(uint32_t n, size_t pos, size_t behind) noexcept {
+		dead_run& run = x._dead[n];
+		if (run.since != taken || run.now_to != pos)
+			run.now_from = pos;
+		run.since = taken;
+		run.now_to = behind;
+	}
+
+	// The search is over, and nothing came of what was noted since the last match.
+	void remember() noexcept {
+		for (dead_run& run : x._dead) {
+			if (!any_dead)
+				run.from = run.to = 0;  // of another text
+			if (run.since != taken)
+				continue;
+			if (run.from == run.to || run.now_from > run.to || run.now_to < run.from) {
+				run.from = run.now_from;
+				run.to = run.now_to;
+			} else {
+				run.from = std::min(run.from, run.now_from);
+				run.to = std::max(run.to, run.now_to);
+			}
+		}
+		x._dead_in = text.data();
 	}
 
 	// Whether a state of this start, and so of all behind it, is worse than the match.
@@ -1162,7 +1204,9 @@ struct extended_pattern::sweep {
 						goes_on = true;
 						[[fallthrough]];
 					default:
-						next[count++] = {start, 0, n, 0};
+						// Of a number the value matters too.
+						if (at.what == node::kind::num || !dead(n, pos))
+							next[count++] = {start, 0, n, 0};
 						break;
 				}
 				n = at.next;
@@ -1219,9 +1263,14 @@ extended_pattern::span extended_pattern::search(std::string_view text, size_t fr
 		_alive[0].resize(states);
 		_alive[1].resize(states);
 	}
+	// A search from the start is the first in its text.
+	if (from == 0 || _dead_in != text.data())
+		_dead_in = nullptr;
+	s.any_dead = _dead_in != nullptr;
 	const bool later_first = what == taking::to_end_last || what == taking::last_start;
 	// Whether a start is still to be tried behind a match.
 	const bool all_starts = later_first || what == taking::to_end;
+	size_t past = 0;  // characters read since there is a match
 	unsigned now = 0;
 	size_t alive = 0;
 	++_step;
@@ -1229,20 +1278,30 @@ extended_pattern::span extended_pattern::search(std::string_view text, size_t fr
 	std::ignore = s.enter(_start, from, from);
 	for (size_t pos = from;;) {
 		alive = std::exchange(s.count, 0);
-		if (pos == text.size() || (alive == 0 && (pos >= last || (!all_starts && s.best.begin != no_end))))
+		if (pos == text.size() || (alive == 0 && (pos >= last || (!all_starts && s.best.begin != no_end)))) {
+			if (past > kWorthNoting)
+				s.remember();
 			return s.best;
+		}
 		size_t length = 1;
 		char32_t c = static_cast<unsigned char>(text[pos]);
 		if (c >= 0x80)
 			c = pattern_detail::read_char(text, pos, length);
+		// Not for a few characters: after most matches nothing goes on for long.
+		const bool noting = !all_starts && s.best.begin != no_end && ++past > kWorthNoting;
+		if (noting && _dead.size() < _nodes.size()) [[unlikely]]
+			_dead.resize(_nodes.size());
 		pos += length;
 		const thread* const threads = _alive[now].data();
 		now ^= 1;
 		s.next = _alive[now].data();
 		++_step;
 		bool open = !later_first || pos > last || s.enter(_start, pos, pos);
-		for (size_t t = 0; open && t < alive && !s.beaten(threads[t].start); ++t)
+		for (size_t t = 0; open && t < alive && !s.beaten(threads[t].start); ++t) {
+			if (noting)
+				s.note(threads[t].node, pos - length, pos);
 			open = s.read(threads[t], c, pos);
+		}
 		if (open && !later_first && pos <= last && (all_starts || s.best.begin == no_end))
 			std::ignore = s.enter(_start, pos, pos);
 	}
