@@ -34,6 +34,7 @@
 // string a C ABI verb needs is `tl::nul_terminated`, on the stack. Nothing in
 // src/lua keeps a view of a Lua string past the call that read it.
 
+#include "lua/cache.h"
 #include "lua/locations.h"
 #include "leshtl/small_string.h"
 
@@ -224,6 +225,7 @@ private:
 	tl::small_string _reload_error;
 	tl::small_string _source_error;
 	tl::small_string _module_search;
+	cache::module_buffers _module;  // `find_module`'s, after startup
 	bool _report = true;
 };
 

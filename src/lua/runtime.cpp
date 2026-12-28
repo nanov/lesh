@@ -600,17 +600,16 @@ int runtime::reload(tl::small_string& error, bool report) {
 
 int runtime::find_module(lua_State* L, std::string_view name) noexcept {
 	const no_raise phase_two;
-	tl::small_string resolved;
-	const tl::small_string root = _where.module_root();
-	const int status = cache::load_module(L, root, name, _where.cache, resolved);
-	if (status == -1) {
-		tl::small_string relative{name};
-		for (char& c : relative)
-			if (c == '.')
-				c = '/';
-		_module_search = "\n\tno file '" + root + "/" + relative + ".lua'"
-			+ "\n\tno file '" + root + "/" + relative + "/init.lua'";
-	}
+	// Startup's go with the load, and so do those of a `require` inside the
+	// load of another, which only a `__gc` function can make.
+	cache::module_buffers once;
+	const bool keep = _bindings->config_load() == 0 && !_module.in_use;
+	cache::module_buffers& in = keep ? _module : once;
+	in.in_use = true;
+	const int status = cache::load_module(L, _where.config, name, _where.cache, in);
+	in.in_use = false;
+	if (status == -1)
+		_module_search = "\n\tno file '" + in.first + "'\n\tno file '" + in.second + "'";
 	return status;
 }
 
