@@ -1247,6 +1247,10 @@ private:
 			return _loop->_terminal.keyboard() != terminal::keyboard_protocol::unknown
 			       || !_loop->_options.manage_terminal || !_loop->_terminal.is_terminal();
 		}
+		[[nodiscard]] bool interrupt_is_a_key() const noexcept override {
+			return _loop->_terminal.keyboard_pushed();
+		}
+		void send_interrupts() noexcept override { _loop->_terminal.pause_keyboard(); }
 		void binding_suspended() noexcept override { _loop->_lua_requested = true; }
 		// `lesh.term` (#410): the probe's answer, live, and the loop's writer.
 		[[nodiscard]] const ui::terminal_caps* terminal_caps() const noexcept override {

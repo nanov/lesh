@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <thread>
@@ -24,8 +25,8 @@
 #include <utmp.h>
 #endif
 
-// #388: a Lua builtin that reads the terminal, in the real binary on a pty and
-// in both execution modes. A small harness of its own: ui_pty_tests.cpp has the
+// #388: a Lua builtin that reads the terminal, and #423: Ctrl-C in Lua that never
+// ends, in the real binary on a pty and in both execution modes. A small harness of its own: ui_pty_tests.cpp has the
 // large one.
 
 namespace {
@@ -49,6 +50,9 @@ public:
 				(void)::unsetenv(name);
 			if (execution != nullptr)
 				(void)::setenv("LESH_EXECUTION", execution, 1);
+			// A loop that nothing stops ends here.
+			const struct rlimit five_seconds {5, 5};
+			(void)::setrlimit(RLIMIT_CPU, &five_seconds);
 			for (const int signo : {SIGINT, SIGPIPE, SIGTSTP})
 				(void)::signal(signo, SIG_DFL);
 			::execl(LESH_BINARY, "lesh", static_cast<char*>(nullptr));
@@ -226,6 +230,160 @@ TEST(LuaInputPty, CtrlCInAPipelineLeavesTheShell) {
 			const std::string tag = "after" + std::to_string(++n);
 			EXPECT_TRUE(shell.run("echo aft''er" + std::to_string(n), tag)) << shell.seen();
 		}
+	}
+}
+
+// --- Lua that never ends (#423) -------------------------------------------------
+//
+// Each loop says that it runs and then spins without allocating. Where it is
+// compiled, `TRACES` says so.
+
+struct loop_home {
+	loop_home() {
+		std::ofstream{dir.file(".leshrc")} << "PS1='lesh-test>'\n";
+		std::filesystem::create_directories(dir.file(".config/lesh/lua"));
+		std::ofstream{dir.file(".config/lesh/lua/spin.lua")} << R"lua(
+			return function() while true do end end
+		)lua";
+		std::ofstream{dir.file(".config/lesh/init.lua")} << R"lua(
+			TRACES = 0
+			jit.attach(function(what) if what == 'stop' then TRACES = TRACES + 1 end end, 'trace')
+			local spin = require('spin')
+			local function say(what) io.write(what, 'ning ') io.flush() end
+			lesh.builtin('spin', function() say('spin') spin() end)
+			lesh.builtin('traces', function() print('tra' .. 'ces', TRACES > 0) end)
+			local off = function() say('spin') while true do end end
+			jit.off(off)
+			lesh.builtin('off', off)
+			lesh.builtin('stubborn', function()
+			  say('spin')
+			  while true do pcall(function() while true do end end) end
+			end)
+			lesh.builtin('co', function()
+			  say('spin')
+			  while true do coroutine.wrap(function() pcall(spin) end)() end
+			end)
+			lesh.builtin('runs', function()
+			  say('spin')
+			  while true do pcall(lesh.run, { 'sleep', '30' }) end
+			end)
+			lesh.builtin('hooked', function()
+			  lesh.on(lesh.var.where, function()
+			    if lesh.var.once == '1' then lesh.var.once = '' say('spin') spin() end
+			  end)
+			end)
+			lesh.keymap.set('emacs', 'ctrl+g', function() say('spin') spin() end)
+			lesh.reactor{ name = 'busy', events = { 'buffer_changed' },
+			  run = function() local s = 0 for i = 1, 1000 do s = s + i end end }
+		)lua";
+	}
+	lesh::testing::temp_path dir;
+};
+
+TEST(LuaLoopPty, CtrlCEndsABuiltin) {
+	const loop_home home;
+	for (const char* mode : kModes) {
+		SCOPED_TRACE(mode == nullptr ? "fiber" : mode);
+		shell_on_a_pty shell{home.dir.dir(), mode};
+		int n = 0;
+		for (const std::string line : {"spin", "off", "stubborn", "co", "runs", "x=$(spin >&2)", "(spin)"}) {
+			SCOPED_TRACE(line);
+			ASSERT_TRUE(shell.run(line + "; echo not''-reached", "spinning ")) << shell.seen();
+			ASSERT_TRUE(shell.editing(false)) << shell.seen();
+			std::this_thread::sleep_for(std::chrono::milliseconds{50});
+			shell.type("\x03");
+			const std::string tag = std::to_string(++n) + "=";
+			ASSERT_TRUE(shell.run("echo aft''er" + tag + "$?", "after" + tag + "130")) << shell.seen();
+		}
+		EXPECT_EQ(shell.seen().find("not-reached"), std::string::npos) << shell.seen();
+		EXPECT_EQ(shell.seen().find("interrupted"), std::string::npos) << shell.seen();
+		ASSERT_TRUE(shell.run("traces", "traces\ttrue")) << "no loop was compiled: " << shell.seen();
+	}
+}
+
+TEST(LuaLoopPty, AnIntTrapRunsWhenCtrlCEndedTheBuiltin) {
+	const loop_home home;
+	for (const char* mode : kModes) {
+		SCOPED_TRACE(mode == nullptr ? "fiber" : mode);
+		shell_on_a_pty shell{home.dir.dir(), mode};
+		ASSERT_TRUE(shell.run("trap 'echo tr''apped' INT; spin", "spinning ")) << shell.seen();
+		ASSERT_TRUE(shell.editing(false)) << shell.seen();
+		shell.type("\x03");
+		ASSERT_TRUE(shell.sees("trapped")) << shell.seen();
+		ASSERT_TRUE(shell.run("echo aft''er", "after")) << shell.seen();
+	}
+}
+
+TEST(LuaLoopPty, CtrlCEndsAKeyBindingAndTheLineStays) {
+	const loop_home home;
+	for (const char* mode : kModes) {
+		SCOPED_TRACE(mode == nullptr ? "fiber" : mode);
+		shell_on_a_pty shell{home.dir.dir(), mode};
+		ASSERT_TRUE(shell.run("echo re''ady", "ready")) << shell.seen();
+		ASSERT_TRUE(shell.editing()) << shell.seen();
+		shell.type("echo ki''\x07");
+		ASSERT_TRUE(shell.sees("spinning ")) << shell.seen();
+		shell.type("\x03");
+		std::this_thread::sleep_for(std::chrono::milliseconds{200});
+		shell.type("ng\r");
+		ASSERT_TRUE(shell.sees("king")) << shell.seen();
+		ASSERT_TRUE(shell.run("traces", "traces\ttrue")) << shell.seen();
+	}
+}
+
+// Under the kitty protocol Ctrl-C is a key, and nobody reads keys while a binding
+// runs: the shell asks for the signal back.
+TEST(LuaLoopPty, UnderTheKittyProtocolTheTerminalIsAskedForTheSignal) {
+	const loop_home home;
+	for (const char* mode : kModes) {
+		SCOPED_TRACE(mode == nullptr ? "fiber" : mode);
+		shell_on_a_pty shell{home.dir.dir(), mode};
+		ASSERT_TRUE(shell.sees("\x1b[?u")) << shell.seen();
+		shell.type("\x1b[?0u\x1b[?62c");
+		ASSERT_TRUE(shell.run("echo re''ady", "ready")) << shell.seen();
+		ASSERT_TRUE(shell.editing()) << shell.seen();
+		ASSERT_TRUE(shell.sees("\x1b[>5u")) << shell.seen();
+		shell.type("echo ki''\x1b[103;5u");
+		ASSERT_TRUE(shell.sees("spinning ")) << shell.seen();
+		ASSERT_TRUE(shell.sees("\x1b[<")) << shell.seen();
+		shell.type("\x03");
+		ASSERT_TRUE(shell.sees("\x1b[>5u")) << "the protocol was not turned on again: " << shell.seen();
+		shell.type("ng\r");
+		ASSERT_TRUE(shell.sees("king")) << shell.seen();
+	}
+}
+
+TEST(LuaLoopPty, CtrlCEndsAHook) {
+	const loop_home home;
+	for (const char* mode : kModes) {
+		SCOPED_TRACE(mode == nullptr ? "fiber" : mode);
+		for (const std::string where : {"preexec", "precmd", "chpwd"}) {
+			SCOPED_TRACE(where);
+			shell_on_a_pty shell{home.dir.dir(), mode};
+			ASSERT_TRUE(shell.run("once=; where=" + where + "; hooked; echo re''ady", "ready")) << shell.seen();
+			ASSERT_TRUE(shell.run("once=1", where == "precmd" ? "spinning " : "\x1b[?2004l")) << shell.seen();
+			if (where != "precmd")
+				ASSERT_TRUE(shell.run("cd /; echo not''-reached", "spinning ")) << shell.seen();
+			shell.type("\x03");
+			ASSERT_TRUE(shell.run("echo aft''er", "after")) << shell.seen();
+			// The others run when the line is over.
+			if (where == "preexec")
+				EXPECT_EQ(shell.seen().find("not-reached"), std::string::npos) << shell.seen();
+		}
+	}
+}
+
+// The CPU tick of a reactor's slice survives an exec, and would kill what the
+// shell becomes: it is stopped first.
+TEST(LuaLoopPty, AnExecedProgramGetsNoCpuTick) {
+	const loop_home home;
+	for (const char* mode : kModes) {
+		SCOPED_TRACE(mode == nullptr ? "fiber" : mode);
+		shell_on_a_pty shell{home.dir.dir(), mode};
+		ASSERT_TRUE(shell.run("exec /bin/sh -c 'i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; "
+		                      "echo li\"\"ves'",
+		                      "lives"))
+			<< shell.seen();
 	}
 }
 

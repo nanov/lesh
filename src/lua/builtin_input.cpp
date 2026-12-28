@@ -100,6 +100,7 @@ builtin_input::got builtin_input::fill(std::size_t want, bool ahead) noexcept {
 	// C's stdio has it.
 	if (_kind == kind::terminal)
 		(void)std::fflush(stdout);
+	const lua_waiting wait;
 	for (;;) {
 		ssize_t n = 0;
 		lesh::runtime::byte_read ended =
@@ -141,6 +142,7 @@ builtin_input::got builtin_input::probe() noexcept {
 	if (_kind != kind::regular) {
 		// Its writer's next byte or its end, whichever comes; and then the count,
 		// which takes nothing.
+		const lua_waiting wait;
 		lesh::runtime::byte_read ready;
 		while ((ready = lesh::runtime::readable_within(_state, STDIN_FILENO, 1e6)) ==
 		       lesh::runtime::byte_read::end) {

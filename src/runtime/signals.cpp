@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <cstdlib>
 #include <iterator>
@@ -53,8 +54,12 @@ volatile sig_atomic_t g_wakes_prompt_of = 0;
 volatile sig_atomic_t g_pipe_owned = 0;
 volatile sig_atomic_t g_pipe_caught = 0;
 volatile sig_atomic_t g_key_stop = 0;
+void (*volatile g_on_interrupt)() noexcept = nullptr;
 
 namespace {
+void (*volatile g_cpu_tick)() noexcept = nullptr;
+volatile sig_atomic_t g_cpu_tick_armed = 0;
+bool g_catches_cpu_tick = false;
 // #458. Which of the keyboard's signals arrived and are nobody's yet, by
 // signal; whether they are being held for a job about to start; and where to
 // send them once it has: its group, negative, as kill(2) names one.
@@ -233,6 +238,9 @@ void forget_pending_signals() noexcept {
 	g_pipe_caught = 0;
 	g_caught = 0;
 	g_wait = nullptr;
+	g_on_interrupt = nullptr;
+	g_cpu_tick_armed = 0;
+	g_catches_cpu_tick = false;
 }
 
 void die_of_sigpipe() noexcept {
@@ -265,6 +273,8 @@ extern "C" void record_signal(int signo) {
 		// reads them, so nothing else can reorder it.
 		g_pending[signo] = 1;
 		g_any_pending = 1;
+		if (signo == SIGINT && g_on_interrupt != nullptr)
+			g_on_interrupt();
 		if (g_prompt_wake >= 0 && ::getpid() == g_wakes_prompt_of) {
 			const int saved = errno;
 			(void)!::write(g_prompt_wake, "", 1);
@@ -287,6 +297,21 @@ extern "C" void record_hangup(int signo) {
 }
 
 extern "C" void already_leaving(int) {}
+
+extern "C" void take_cpu_tick(int) {
+	const int saved = errno;
+	g_cpu_tick_armed = 0;
+	g_cpu_tick();
+	errno = saved;
+}
+
+void stop_cpu_tick() noexcept {
+	if (g_cpu_tick_armed == 0)
+		return;
+	const struct itimerval none {};
+	(void)::setitimer(ITIMER_PROF, &none, nullptr);
+	g_cpu_tick_armed = 0;
+}
 
 // Whether the siginfo names a sender. Darwin's may not: the slot an earlier
 // delivery of the same batch took (#442), or one that a child's exit, stop or
@@ -831,6 +856,39 @@ std::string_view signal_state::trap_condition_name(int signo) const {
 	return signal_name(signo);
 }
 
+bool arm_cpu_tick(void (*tick)() noexcept, long microseconds) noexcept {
+	if (!g_catches_cpu_tick) {
+		struct sigaction action {};
+		if (::sigaction(SIGPROF, nullptr, &action) != 0 || (action.sa_flags & SA_SIGINFO) != 0 ||
+		    action.sa_handler != SIG_DFL)
+			return false;
+		action.sa_handler = take_cpu_tick;
+		sigemptyset(&action.sa_mask);
+		action.sa_flags = SA_RESTART;
+		g_cpu_tick = tick;
+		if (::sigaction(SIGPROF, &action, nullptr) != 0)
+			return false;
+		g_catches_cpu_tick = true;
+	}
+	g_cpu_tick = tick;
+	struct itimerval in {};
+	in.it_value.tv_usec = static_cast<suseconds_t>(microseconds);
+	g_cpu_tick_armed = 1;
+	if (::setitimer(ITIMER_PROF, &in, nullptr) == 0)
+		return true;
+	g_cpu_tick_armed = 0;
+	return false;
+}
+
+bool cpu_tick_armed() noexcept { return g_cpu_tick_armed != 0; }
+
+void release_cpu_tick() noexcept {
+	stop_cpu_tick();
+	if (g_catches_cpu_tick)
+		(void)::signal(SIGPROF, SIG_DFL);
+	g_catches_cpu_tick = false;
+}
+
 void signal_state::install(int signo) {
 	if (signo == kExitTrap || signo <= 0 || signo >= kMaxSignal)
 		return;  // EXIT is not a real signal; there is nothing to install
@@ -858,6 +916,10 @@ void signal_state::install(int signo) {
 	if (signo == SIGTSTP) {
 		g_stop_is_ours = effective == disposition::default_action;
 		g_relay_stops = 0;  // the handler, if it stood, is gone
+	}
+	if (signo == SIGPROF) {
+		stop_cpu_tick();
+		g_catches_cpu_tick = false;  // the next arm_cpu_tick looks again
 	}
 	const bool hangup = signo == SIGHUP && effective == disposition::handler &&
 	                    _entries[signo].how == disposition::default_action;
@@ -963,7 +1025,10 @@ void signal_state::set_interactive(bool v) {
 		set_interactive_defaults(v);
 }
 
-void signal_state::drop_interactive_defaults() { set_interactive_defaults(false); }
+void signal_state::drop_interactive_defaults() {
+	stop_cpu_tick();
+	set_interactive_defaults(false);
+}
 
 void signal_state::restore_interactive_defaults() { set_interactive_defaults(_interactive); }
 
@@ -1716,8 +1781,10 @@ constinit void (*g_drop_own_handlers)() noexcept = nullptr;
 pid_t fork_shell() noexcept {
 	if (g_drop_own_handlers == nullptr) [[likely]] {
 		const pid_t pid = ::fork();
-		if (pid == 0)
+		if (pid == 0) {
+			g_cpu_tick_armed = 0;
 			process_room::in_child();
+		}
 		return pid;
 	}
 	// Held over the fork, or one that came at once would run the handler here.
@@ -1729,6 +1796,7 @@ pid_t fork_shell() noexcept {
 	const int saved = errno;
 	if (pid == 0) {
 		g_drop_own_handlers();
+		g_cpu_tick_armed = 0;
 		process_room::in_child();
 	}
 	(void)::sigprocmask(SIG_SETMASK, &was, nullptr);

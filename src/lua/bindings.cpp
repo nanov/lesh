@@ -167,7 +167,7 @@ void push_prelude(lua_State* L, runtime& self) {
 	lua_pop(L, 1);
 	if (luaL_loadbuffer(L, kPrelude.data(), kPrelude.size(), "=lesh") != 0)
 		lua_error(L);
-	interpret_only(L);
+	self.loaded(L);
 	push_api(L, lesh::runtime::abi_handle(self.shell()), *self.bindings(), *self.shell_callbacks(),
 	         *self.shell_timers(), *self.shell_jobs(), *self.lazy_modules());
 	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.getinfo");

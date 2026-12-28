@@ -55,7 +55,7 @@
 	X(posix_spawnattr_setsigmask) X(posix_openpt) X(pow) X(pread) X(printf) X(malloc_size) X(malloc_zone_statistics) X(proc_pid_rusage) X(pthread_atfork) \
 	X(pthread_sigmask) X(pthread_threadid_np) X(ptsname) X(putchar) X(puts) X(raise) X(read) X(readdir) \
 	X(readlink) X(realloc) X(realpath$DARWIN_EXTSN) X(regcomp) X(regwcomp) X(regerror) X(regexec) X(regfree) \
-	X(rename) X(select) X(setenv) X(setgrent) X(setpgid) X(setpwent) X(setrlimit) X(setservent) X(setsid) X(setvbuf) X(sigaction) X(signal) X(sigprocmask) X(sin) X(sinh) \
+	X(rename) X(select) X(setenv) X(setgrent) X(setitimer) X(setpgid) X(setpwent) X(setrlimit) X(setservent) X(setsid) X(setvbuf) X(sigaction) X(signal) X(sigprocmask) X(sin) X(sinh) \
 	X(snprintf) X(socket) X(sscanf) X(stat) X(statfs) X(strchr) X(strcmp) X(strcoll_l) X(strcpy) \
 	X(strcspn) X(strerror) X(strftime) X(strlen) X(strncmp) X(strncpy) X(strpbrk) X(strptime) X(strrchr) X(strsignal) X(strspn) \
 	X(strtod) X(strtoull) X(sysconf) X(sysctlbyname) X(tan) X(tanh) X(tcgetattr) X(tcgetpgrp) X(tcsetattr) X(unlockpt) \
@@ -127,6 +127,7 @@ __asm__(".text\n"
 SLOT(__error);
 SLOT(_exit);
 SLOT(chdir);
+SLOT(clock_gettime);
 SLOT(close);
 SLOT(dup2);
 SLOT(execve);
@@ -140,6 +141,7 @@ SLOT(open);
 SLOT(pipe);
 SLOT(pthread_sigmask);
 SLOT(raise);
+SLOT(setitimer);
 SLOT(setpgid);
 SLOT(sigaction);
 SLOT(sigprocmask);
@@ -162,6 +164,9 @@ static const struct row for_sigpipe[] = {ROW(__error), ROW(_exit), ROW(getpid),
  * and `fatal_restore_handler` (ui/tty.cpp), installed after both. */
 static const struct row for_handlers[] = {ROW(getpgrp), ROW(getpid),    ROW(raise), ROW(sigaction),
                                           ROW(tcgetpgrp), ROW(tcsetattr), ROW(write), {0}};
+/* setitimer: the CPU tick's handler, `take_cpu_tick`. sigaction comes before it
+ * and binds __error. */
+static const struct row for_tick[] = {ROW(clock_gettime), {0}};
 /* fork: the child's way to its exec. In the parent once, or every child would
  * fill them again in its own copy. */
 static const struct row for_child[] = {
@@ -177,6 +182,7 @@ static const struct {
 	{&slot_tcgetattr, for_handlers},
 	{&slot_pipe, for_handlers},
 	{&slot_fork, for_child},
+	{&slot_setitimer, for_tick},
 };
 
 static void* fill(const char* name, void** slot) {

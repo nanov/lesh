@@ -672,13 +672,17 @@ set_source_files_properties(src/fiber/minicoro.cpp PROPERTIES COMPILE_OPTIONS "-
 # `xpcall`, and `coroutine.running()` answering the main coroutine and `true`
 # on the main thread instead of nil. Measured at no runtime cost (hook, key and
 # reactor rows within noise), 224 bytes of binary and no new import.
+#
+# CHECKHOOK ON (#423, ADR-0013): every compiled loop looks at the hook mask once
+# an iteration, so Ctrl-C and the reactors' deadline end it. Three instructions;
+# without it a compiled `while true do end` never stops.
 find_program(LESH_MAKE NAMES gmake make REQUIRED)
 set(LUAJIT_BUILD_DIR "${CMAKE_BINARY_DIR}/luajit")
 set(LUAJIT_LIBRARY "${LUAJIT_BUILD_DIR}/src/libluajit.a")
 file(GLOB_RECURSE LUAJIT_VENDORED CONFIGURE_DEPENDS
 	"${PROJECT_SOURCE_DIR}/third_party/luajit/src/*"
 	"${PROJECT_SOURCE_DIR}/third_party/luajit/dynasm/*")
-set(LUAJIT_XCFLAGS "-DLUAJIT_DISABLE_PROFILE -DLUAJIT_DISABLE_FFI -DLUAJIT_ENABLE_LUA52COMPAT")
+set(LUAJIT_XCFLAGS "-DLUAJIT_DISABLE_PROFILE -DLUAJIT_DISABLE_FFI -DLUAJIT_ENABLE_LUA52COMPAT -DLUAJIT_ENABLE_CHECKHOOK")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 	string(APPEND LUAJIT_XCFLAGS " -DLUA_USE_APICHECK -DLUA_USE_ASSERT")
 endif()

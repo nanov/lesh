@@ -258,12 +258,12 @@ plugin that starts a timer per prompt and never stops it.
 
 ### The JIT
 
-Everything you load is interpreted. LuaJIT's interpreter is fast enough for
-config and short callbacks, and compiling code that runs once costs more than it
-saves. A function doing real work in a loop, such as scoring thousands of
-completion candidates, can opt in with `lesh.jit(fn)`; the fuzzy scorer in
-ADR-0013 runs 17 times faster that way. A compiled loop cannot be interrupted
-with Ctrl-C.
+Loading your config is interpreted, because compiling code that runs once costs
+more than it saves. After that LuaJIT compiles what is hot in your callbacks and
+in the functions they call; the fuzzy scorer in ADR-0013 runs 15 times faster
+that way. You do not have to mark anything. `jit.off(fn)` keeps a function
+interpreted, and `lesh.jit(fn)` compiles one while the config still loads. Ctrl-C
+stops a loop either way.
 
 ## Two layers
 

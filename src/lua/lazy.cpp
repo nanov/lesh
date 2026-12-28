@@ -410,6 +410,7 @@ void lazy::load(spec& s) {
 		const entered in{_tasks, entry::config};
 		ok = protected_call(L, 1, 0) == 0;
 	}
+	_owner.load_over();
 	_tasks.set_config_load(outer_load);
 	if (!ok) {
 		const char* const message = lua_tostring(L, -1);

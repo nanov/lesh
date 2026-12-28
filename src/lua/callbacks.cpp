@@ -385,11 +385,13 @@ void callbacks::on_event(lesh_shell*, const lesh_hook_event* event, void* record
 	const std::uint64_t scope = self._tasks->new_scope();
 	++self._dispatching;
 	int rc = 0;
+	bool cut = false; // by Ctrl-C: nothing is said
 	{
 		const entered in{*self._tasks, entry::hook, scope};
 		rc = protected_call(L, 1, 0);
+		cut = lua_running::interrupted();
 	}
-	if (rc != 0)
+	if (rc != 0 && !cut)
 		self.report_once(record.reported, record.errors, L);
 	--self._dispatching;
 	if (self._jobs != nullptr)
@@ -722,7 +724,7 @@ std::int32_t callbacks::on_builtin(const lesh_builtin_context* ctx, char** argv,
 		args = 2;
 	++self._builtin_depth;
 	const std::uint64_t scope = self._tasks->new_scope();
-	// Its standard input (#388), and what ended it when a signal did in a read.
+	// Its standard input (#388), and its status when a signal ended it.
 	lesh::runtime::shell_state& shell = self._tasks->shell();
 	int cut_status = -1;
 	int rc = 0;
@@ -732,6 +734,8 @@ std::int32_t callbacks::on_builtin(const lesh_builtin_context* ctx, char** argv,
 		rc = protected_call(L, args, 1);
 		if (input.was_cut())
 			cut_status = input.cut_status();
+		else if (lua_running::interrupted())
+			cut_status = 128 + SIGINT;
 	}
 	if (self._jobs != nullptr)
 		self._jobs->end_scope(scope);
@@ -866,12 +870,14 @@ std::int32_t callbacks::on_render(lesh_prompt_context* context, void* record_) {
 	raw_set_field(L, -2, "arg");
 
 	int rc = 0;
+	bool cut = false;
 	{
 		const entered in{*self._tasks, entry::prompt_module};
 		rc = protected_call(L, 1, 1);
+		cut = lua_running::interrupted();
 	}
 	std::int32_t answer = LESH_PROMPT_OMITTED;
-	if (rc != 0) {
+	if (rc != 0 && !cut) {
 		self.report_once(record.reported, record.errors, L);
 	} else if (lua_type(L, -1) == LUA_TSTRING) {
 		size_t n = 0;

@@ -494,6 +494,7 @@ bool completion_providers::call_function(record& one, int fn_ref, void* call,
 	}
 
 	int rc = 0;
+	bool cut = false;
 	guarded_slice slice{kPauseBudget, "ran %d ms on a pause"};
 	const auto started = tl::steady_clock::now();
 	{
@@ -501,6 +502,7 @@ bool completion_providers::call_function(record& one, int fn_ref, void* call,
 		if (pause)
 			(void)guard_arm(L, slice);
 		rc = protected_call(L, 1, 1);
+		cut = lua_running::interrupted();
 	}
 	const bool stopped = pause && guard_disarm(L, slice);
 	one.slow = stopped || tl::steady_clock::now() - started > kPauseWall;
@@ -510,7 +512,8 @@ bool completion_providers::call_function(record& one, int fn_ref, void* call,
 		abi.leave_to_key(call);
 		answered = true;
 	} else if (rc != 0) {
-		self.report(one, lua_tostring(L, -1));
+		if (!cut)
+			self.report(one, lua_tostring(L, -1));
 	} else if (lua_type(L, -1) == LUA_TTABLE) {
 		answered = true;
 		const int list = lua_gettop(L);

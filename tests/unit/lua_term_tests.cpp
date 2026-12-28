@@ -356,7 +356,9 @@ TEST_F(LuaTerm, AColorSchemeHandlerIsHandedDarkOrLightWithoutAllocating) {
 		h:close()
 		lesh.on('color_scheme', function(ev) last = ev.scheme end)
 	)")) << lua.last_error();
-	fire(LESH_HOOK_COLOR_SCHEME, 1);  // the first call's one-time costs
+	// The one-time costs: the first call's, and compiling the handler (#423).
+	for (int i = 0; i < 1000; ++i)
+		fire(LESH_HOOK_COLOR_SCHEME, 1 + i % 2);
 	lua_State* const L = lua.lua();
 	lua_gc(L, LUA_GCCOLLECT, 0);
 	lua_gc(L, LUA_GCSTOP, 0);
@@ -463,7 +465,8 @@ TEST_F(LuaTerm, AFocusHandlerIsHandedABooleanWithoutAllocating) {
 		h:close()
 		lesh.on('focus', function(ev) last = ev.focused end)
 	)")) << lua.last_error();
-	fire(LESH_HOOK_FOCUS, 1);
+	for (int i = 0; i < 1000; ++i)
+		fire(LESH_HOOK_FOCUS, 1 + i % 2);
 	lua_State* const L = lua.lua();
 	lua_gc(L, LUA_GCCOLLECT, 0);
 	lua_gc(L, LUA_GCSTOP, 0);

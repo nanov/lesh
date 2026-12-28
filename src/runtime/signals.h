@@ -620,6 +620,21 @@ private:
 	bool _window = false;
 };
 
+// LUA RUNS, AND CTRL-C STOPS IT (#423): called by SIGINT's handler once it has
+// recorded one, null whenever no Lua is running. See lua/runaway_guard.h.
+extern void (*volatile g_on_interrupt)() noexcept;
+
+// ONE CALL OF `tick`, in SIGPROF's handler, after `microseconds` more of this
+// process's CPU time (`setitimer(ITIMER_PROF)`), so an idle shell has none and
+// nothing that waits is interrupted. A child made by fork or posix_spawn does
+// not get the timer; an exec in place would, and drop_interactive_defaults
+// stops it. May be called in `tick`. False when SIGPROF is not the shell's to
+// take: a trap, or an ignore.
+[[nodiscard]] bool arm_cpu_tick(void (*tick)() noexcept, long microseconds) noexcept;
+[[nodiscard]] bool cpu_tick_armed() noexcept;
+// Whoever asked for ticks goes: none comes, and SIGPROF is at its default again.
+void release_cpu_tick() noexcept;
+
 #ifndef NDEBUG
 // Tests only: called between the look and the call, where a signal used to be
 // lost.

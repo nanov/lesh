@@ -65,15 +65,12 @@ struct terminal_settings;
 class completion_providers;
 
 // THE JIT ENGINE (#261, ADR-0013). Off: ADR-0006's global off, every function
-// interpreted. On: the engine runs, but every chunk lesh loads - the prelude,
-// init.lua, a `require`d module, `run_string` - is marked `jit.off(chunk,
-// true)` as it is loaded, so nothing compiles unless `lesh.jit(fn)` opts it in.
-// Read when a state is made; a switch for the benchmark and the tests.
+// interpreted. On: a config load is interpreted (`loaded`), and what it leaves
+// behind - hooks, builtins, reactors, providers, prompt modules, keys, timers
+// and all they call - is compiled where it is hot (`load_over`). Read when a
+// state is made; a switch for the benchmark and the tests.
 void set_jit_engine(bool on) noexcept;
 [[nodiscard]] bool jit_engine() noexcept;
-// Marks the function on top of `L`, and every function nested in it,
-// interpreted - when the engine is on; nothing otherwise.
-void interpret_only(lua_State* L) noexcept;
 
 class runtime {
 public:
@@ -106,6 +103,16 @@ public:
 	// `module_search`; else its status, with the chunk or the message pushed.
 	int find_module(lua_State* L, std::string_view name) noexcept;
 	[[nodiscard]] const tl::small_string& module_search() const noexcept { return _module_search; }
+
+	// A CONFIG LOAD IS INTERPRETED (#261, #423): it runs once, and a trace of it
+	// would be thrown away. `loaded` marks the chunk on top of `L`, and every
+	// function in it, when a load is on; a chunk loaded by a callback is left to
+	// the compiler, as the callback is. `load_over`, called when a load returns,
+	// lifts the marks at the end of the outermost: from there on all of the
+	// config's Lua runs in callbacks, and marking only the functions handed to
+	// lesh would miss the helpers they call, where every trace would end.
+	void loaded(lua_State* L);
+	void load_over() noexcept;
 
 	// `lesh.reload`'s phase 2 (#361): `reload` with the error kept here, so the
 	// binding pushes it with nothing alive in its own frame.

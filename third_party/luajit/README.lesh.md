@@ -47,8 +47,10 @@ our side, in `CMakeLists.txt`'s LuaJIT block:
   libraries it keeps and provides its own `os`, `io` and `package`, so
   `lib_os.o`, `lib_io.o`, `lib_package.o` and `lib_init.o` are never linked
   into `lesh`;
-- the JIT is compiled in; lesh turns it off at run time (`jit.off()` by
-  default, ADR-0006, ADR-0012).
+- every build defines `LUAJIT_ENABLE_CHECKHOOK` (#423): a compiled loop looks at
+  the hook mask once an iteration, so Ctrl-C and a reactor's deadline end it;
+- the JIT is compiled in and on; lesh marks the chunks of a config load
+  interpreted until the load is over (ADR-0013).
 
 The repository `.gitignore` ignores `Makefile` and `*.a`; it carries a
 `!third_party/luajit/**` exception so the two upstream Makefiles are tracked.

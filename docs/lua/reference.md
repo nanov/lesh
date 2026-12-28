@@ -2260,10 +2260,10 @@ A reactor whose Lua spends 25 ms of CPU time without calling
 which is reported like any other error, and the editor goes on. Each
 `req:superseded()` call starts the 25 ms again, so a long walk that polls is
 never stopped. Time the thread spends off the core, on a loaded machine, does
-not count. A `pcall` inside `run` cannot keep it running. The check is a
-count hook, so it covers interpreted code only: a loop compiled by `lesh.jit`
-is not stopped until it calls a function that is not compiled. While a hook set
-with `debug.sethook` is in place, the check is off.
+not count. A `pcall` inside `run` cannot keep it running. The clock is looked at
+every 5 ms, so the stop can come a few milliseconds late. It stops compiled code
+too, but not one long call into C, such as `string.find` with a pattern that
+backtracks.
 
 | `req` method | Answers or does |
 |---|---|
@@ -2313,23 +2313,34 @@ lesh.reactor{
 }
 ```
 
-## `lesh.jit` — compile one function
+## `lesh.jit` — compile during the load
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `jit` | `lesh.jit(fn) -> fn` | config | raises for a non-function or a C function | available |
 
-LuaJIT's compiler runs, but every chunk lesh loads is marked interpreted: the
-prelude, init.lua, required modules, and chunks made by `load`, `loadstring`,
-`loadfile` and `dofile`. `lesh.jit(fn)` opts `fn` and the functions defined
-inside it into the compiler, and returns `fn`. A helper it calls that was
-defined outside stays interpreted, and a loop calling it does not compile: put
-the helpers inside, or pass each one to `lesh.jit`.
+You rarely need it. Everything a config load runs is interpreted: init.lua,
+required modules, and chunks made by `load`, `loadstring`, `loadfile` and
+`dofile`. When the load is over, LuaJIT compiles whatever is hot in your
+builtins, hooks, reactors, completion providers, prompt modules, key bindings,
+timers and job callbacks, with the helpers and module functions they call.
+`lesh.jit(fn)` lets it compile `fn`, and the functions defined inside it, during
+the load as well, and returns `fn`.
 
-A compiled function may still wait or yield: every wait is a call into C, which
-always runs in the interpreter. **Ctrl-C does not interrupt a compiled loop**,
-because compiled code skips the hook that checks for it. Compile only bounded
-loops.
+To keep a function interpreted, call `jit.off(fn)`, or `jit.off(fn, true)` for the
+functions inside it too. `jit.off()` turns the compiler off.
+
+A compiled function may wait or yield: every wait is a call into C, which always
+runs in the interpreter.
+
+**Ctrl-C stops Lua that runs on**, compiled or not. A callback that returns within
+100,000 instructions of the key finishes as usual. After that every instruction
+raises "interrupted", so a `pcall` cannot keep the loop alive, and nothing is
+printed. A builtin's status is 130 and the rest of the line does not run. A key
+binding is abandoned and the line you were typing stays. A `preexec` hook takes
+the command with it. Programs and reads inside Lua answer Ctrl-C themselves:
+`lesh.run` returns, and `io.read` raises. It does not stop one long call into C or
+a `__gc` function.
 
 ## `lesh.api` — the C ABI, one function per verb
 

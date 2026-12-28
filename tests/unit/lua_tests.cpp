@@ -149,9 +149,9 @@ TEST_F(LuaRuntime, ANonStringErrorStillReportsSomething) {
 	EXPECT_EQ(lua.last_error(), "t: (error object is a table value)");
 }
 
-TEST_F(LuaRuntime, TheEngineIsOnAndEveryChunkLeshLoadsIsInterpreted) {
-	// #261: the engine runs, nothing compiles unless `lesh.jit` opts it in. A
-	// trace that STOPS is a compiled one; a hot loop in a marked chunk - the
+TEST_F(LuaRuntime, AConfigLoadIsInterpreted) {
+	// #261: the engine runs, and nothing a load runs compiles unless `lesh.jit`
+	// opts it in. A trace that STOPS is a compiled one; a hot loop in a marked chunk - the
 	// one `run_string` loaded, a `load`ed one, a `require`d module - starts
 	// none, while the same loop behind `lesh.jit` does.
 	write(module("hot.lua"), "return function() local s = 0 for i = 1, 100000 do s = s + i end return s end\n");
@@ -170,6 +170,49 @@ TEST_F(LuaRuntime, TheEngineIsOnAndEveryChunkLeshLoadsIsInterpreted) {
 		"assert(TRACES > 0, 'lesh.jit compiled nothing')",
 		"t"))
 		<< lua.last_error();
+}
+
+// #423: once the load is over, a callback compiles, and so does what it calls: a
+// local helper, a module's function, a chunk it loads itself. What the config
+// turned off with `jit.off` stays off.
+TEST_F(LuaRuntime, WhatACallbackRunsIsCompiled) {
+	write(module("hot.lua"), "return function() local s = 0 for i = 1, 1000 do s = s + i end return s end\n");
+	lesh::lua::runtime lua{state, executor, where()};
+	lua.set_reporting(false);
+	ASSERT_TRUE(lua.run_string(
+		"TRACES = 0\n"
+		"H = function(what) if what == 'stop' then TRACES = TRACES + 1 end end\n"
+		"jit.attach(H, 'trace')\n"
+		"local module = require('hot')\n"
+		"local function helper() local s = 0 for i = 1, 1000 do s = s + i end return s end\n"
+		"local function off() local s = 0 for i = 1, 1000 do s = s + i end return s end\n"
+		"jit.off(off)\n"
+		"local function parent() return function() for i = 1, 1000 do end end end\n"
+		"jit.off(parent, true)\n"
+		"local itself = function() jit.off(true, true) return function() for i = 1, 1000 do end end end\n"
+		"local inner = itself()\n"
+		"local what = { helper = helper, module = module, off = off, child = parent(), inner = inner,\n"
+		"  loaded = function() load('for i = 1, 1000 do end')() end }\n"
+		"lesh.on('chpwd', function(ev)\n"
+		"  local before = TRACES what[lesh.var.which]() lesh.var.made = TRACES - before\n"
+		"end)\n"
+		"module() helper()\n"
+		"assert(TRACES == 0, TRACES)",
+		"t"))
+		<< lua.last_error();
+	const auto traces = [&](const std::string& which) {
+		EXPECT_TRUE(lua.run_string("lesh.var.which = '" + which + "'", "t"));
+		lesh_hook_event ev{};
+		ev.event = LESH_HOOK_CHPWD;
+		state.run_hooks(ev);
+		return std::stoi(var("made"));
+	};
+	EXPECT_GT(traces("helper"), 0);
+	EXPECT_GT(traces("module"), 0);
+	EXPECT_GT(traces("loaded"), 0);
+	EXPECT_EQ(traces("off"), 0);
+	EXPECT_EQ(traces("child"), 0);
+	EXPECT_EQ(traces("inner"), 0);
 }
 
 TEST_F(LuaRuntime, LeshJitIsTheIdentityAndRefusesACFunction) {

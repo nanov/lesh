@@ -342,9 +342,61 @@ TEST_F(LuaReactor, ARunawayReactorIsStoppedReportedOnceAndTheLoopCarriesOn) {
 	EXPECT_NE(err.find("reactor spin: "), std::string::npos) << err;
 	EXPECT_NE(err.find("without calling req:superseded()"), std::string::npos) << err;
 	EXPECT_EQ(err.find("reactor spin: "), err.rfind("reactor spin: ")) << "reported twice: " << err;
-	// The hook stays installed, and outside a reactor's slice it stops nothing:
+	// Outside a reactor's slice nothing is stopped:
 	// the host's own Lua may run past the budget.
 	EXPECT_TRUE(run("local t = os.clock() while os.clock() - t < 0.05 do end")) << lua.last_error();
+}
+
+// #423: the same in compiled code, with no hook set while it runs; and a slice
+// that ends in time is let be.
+TEST_F(LuaReactor, ACompiledSliceHasTheSameDeadline) {
+	ASSERT_TRUE(run("TRACES, calls = 0, 0\n"
+	                "H = function(what) if what == 'stop' then TRACES = TRACES + 1 end end\n"
+	                "jit.attach(H, 'trace')\n"
+	                "lesh.reactor{ name = 'spin', events = { 'buffer_changed' },\n"
+	                "  run = function(req)\n"
+	                "    calls = calls + 1\n"
+	                "    assert(debug.gethook() == nil)\n"
+	                "    local s = 0\n"
+	                "    for i = 1, 100000 do s = s + i end\n"
+	                "    compiled = TRACES > 0\n"
+	                "    if req:sub(-1) == 'x' then while true do end end\n"
+	                "    done = req:text()\n"
+	                "  end }"))
+		<< lua.last_error();
+	start();
+	::testing::internal::CaptureStderr();
+	tty.type("a");
+	EXPECT_TRUE(turn_until([&] { return run("assert(done == 'a')"); })) << lua.last_error();
+	tty.type("x");
+	EXPECT_TRUE(turn_until([&] { return run("assert(calls >= 2)"); })) << lua.last_error();
+	tty.type("b");
+	EXPECT_TRUE(turn_until([&] { return run("assert(done == 'axb')"); })) << lua.last_error();
+	const std::string err = ::testing::internal::GetCapturedStderr();
+	EXPECT_NE(err.find("without calling req:superseded()"), std::string::npos) << err;
+	EXPECT_TRUE(run("jit.attach(H) assert(compiled) assert(debug.gethook() == nil)")) << lua.last_error();
+}
+
+// The CPU tick is SIGPROF's, and a trap on it is the user's: the hook watches.
+TEST_F(LuaReactor, TheDeadlineHoldsWhereSigprofIsTrapped) {
+	ASSERT_TRUE(run("calls = 0\n"
+	                "lesh.cmd('trap : PROF')\n"
+	                "lesh.reactor{ name = 'spin', events = { 'buffer_changed' },\n"
+	                "  run = function(req)\n"
+	                "    calls = calls + 1\n"
+	                "    if req:sub(-1) == 'x' then while true do end end\n"
+	                "    done = req:text()\n"
+	                "  end }"))
+		<< lua.last_error();
+	start();
+	::testing::internal::CaptureStderr();
+	tty.type("x");
+	EXPECT_TRUE(turn_until([&] { return run("assert(calls >= 1)"); })) << lua.last_error();
+	tty.type("b");
+	EXPECT_TRUE(turn_until([&] { return run("assert(done == 'xb')"); })) << lua.last_error();
+	const std::string err = ::testing::internal::GetCapturedStderr();
+	EXPECT_NE(err.find("without calling req:superseded()"), std::string::npos) << err;
+	EXPECT_TRUE(run("lesh.cmd('trap - PROF') assert(debug.gethook() == nil)")) << lua.last_error();
 }
 
 // `req:superseded()` is the yield, and it starts the budget again: a reactor
