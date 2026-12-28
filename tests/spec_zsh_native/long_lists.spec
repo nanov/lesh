@@ -30,3 +30,6 @@ f() { for i in "$@"; do last=$i; done; echo $# $last $1; }; f $(seq 1 3000)
 
 --- ${a:|b} and ${a:*b} of short and long lists, repeats and empty words kept
 a=(x '' y x z y); b=(y '' q); print -rl -- "${(@)a:|b}" -- "${(@)a:*b}"; b=(); print ${#${a:|b}} ${#${(@)a:*b}}; a=({1..300} 7 7 ''); b=({5..290} '' {5..9}); print -r -- ${a:|b}; print ${#${(@)a:*b}} "${(@)${(@)a:*b}[-3,-1]}|"
+
+--- a call with many locals: made again, unset, under a prefix, and hidden by a call inside
+i() { local v{30..80}=i v7=i; v8=w; echo $v7 $v40 $v90; }; f() { local v{1..100}=f; local v5 v6=g; unset v9; local v9=n; v10=p eval 'local v10; v10=q'; i; v11=p i; echo $v5 $v6 $v8 $v9 $v10 $v11 $v40 $#; }; v40=g v9=o v101=z; f; (f; echo $v40); x=$(f; local v3=s; echo $v3 $v9); echo $x; f 1; echo $v40 $v9 $v101 ${+v5}

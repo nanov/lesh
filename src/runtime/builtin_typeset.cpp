@@ -1609,7 +1609,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			return ends_script(state);
 		}
 		// bash makes no local over a readonly of the global scope.
-		if (make_local && in_bash && !state.is_local(name) && state.is_readonly(name)) [[unlikely]] {
+		if (make_local && in_bash && state.is_readonly(name) && !state.is_local(name)) [[unlikely]] {
 			shell_state::report_readonly(who, name);
 			status = 1;
 			continue;
