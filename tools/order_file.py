@@ -24,7 +24,7 @@ front, and a thunk is known again when its class's layout has changed its name. 
 stub or thunk is not found.
 
 The constants that `lesh -c true` reads go side by side too, first in their
-sections (#418): spread over the file, they cost a page fault each, and how many
+sections (#418), and behind them those of a first prompt without a configuration (#515): spread over the file, they cost a page fault each, and how many
 changed with every few KB of code added anywhere. The tables go into the order
 file by name. The linker orders no string literals, but it keeps equal ones once,
 where the first object has them: src/start_strings.cpp, first in the release
@@ -32,7 +32,7 @@ link, says each of them. That fails for the strings of a function that ThinLTO
 takes into another file: they get names (`nm` shows `s _.str.4`), and a named
 string is not folded. Such a function on the way of a start wants `noinline`.
 
-Only `--constants` looks for the constants again, which takes about a minute and needs
+Only `--constants` looks for the constants again, which takes a few minutes and needs
 lldb (`xcrun lldb`) and with it macOS's Developer Mode.
 Without it the tables in the list and the strings stay as they are.
 
@@ -45,6 +45,7 @@ import fcntl
 import os
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -156,14 +157,21 @@ import re
 PAGE = 16384
 WANTED = {("__TEXT", "__const"), ("__TEXT", "__cstring"), ("__DATA_CONST", "__const")}
 
+# `argument`: the file for the addresses, which has the environment beside it, then
+# the arguments, or a terminal for a prompt. That one is killed from outside.
 def constants(debugger, argument, result, internal):
+	argument, *rest = argument.split()
+	terminal = rest[0] if rest[0].startswith("/dev/") else None
 	debugger.SetAsync(False)
 	target = debugger.GetSelectedTarget()
 	target.BreakpointCreateByName("main", target.GetExecutable().GetFilename())
 	error = lldb.SBError()
-	info = lldb.SBLaunchInfo(["-c", "true"])
+	info = lldb.SBLaunchInfo(["-i"] if terminal else rest)
+	for fd in range(3 if terminal else 0):
+		info.AddOpenFileAction(fd, terminal, fd == 0, fd != 0)
 	info.SetEnvironmentEntries(open(argument + ".env").read().split("\0"), False)
 	process = target.Launch(info, error)
+	print("pid", process.GetProcessID(), flush=True)
 	options = lldb.SBExpressionOptions()
 	options.SetIgnoreBreakpoints(True)
 	options.SetTryAllThreads(False)
@@ -187,7 +195,7 @@ def constants(debugger, argument, result, internal):
 				pages.update(range(start // PAGE, (end - 1) // PAGE + 1))
 	for page in pages:
 		protect(page, 0)
-	seen = {}
+	out = open(argument, "w", buffering=1)
 	while True:
 		process.Continue()
 		if process.GetState() != lldb.eStateStopped:
@@ -197,14 +205,12 @@ def constants(debugger, argument, result, internal):
 		if not at or int(at.group(1), 16) // PAGE not in pages:
 			raise RuntimeError(thread.GetStopDescription(200))
 		address = int(at.group(1), 16)
-		seen[target.ResolveLoadAddress(address).GetFileAddress()] = None
+		out.write(f"{target.ResolveLoadAddress(address).GetFileAddress()}\n")
 		protect(address // PAGE, 1)
 		thread.StepInstruction(False)
 		protect(address // PAGE, 0)
-	if process.GetExitStatus() != 0:
-		raise RuntimeError(f"lesh -c true exited with {process.GetExitStatus()}")
-	with open(argument, "w") as out:
-		out.write("\n".join(map(str, seen)))
+	if not terminal and process.GetExitStatus() != 0:
+		raise RuntimeError(f"lesh exited with {process.GetExitStatus()}")
 '''
 
 
@@ -237,22 +243,28 @@ def sections(file):
 
 
 def constants(tmp):
-	"""The tables, by symbol, and the strings that `lesh -c true` reads."""
+	"""The tables, by symbol, and the strings that `lesh -c true` and then a prompt read."""
 	module, reads = tmp / "constants.py", tmp / "reads"
 	module.write_text(LLDB_CONSTANTS)
 	(tmp / "reads.env").write_text(f"PATH=/usr/bin:/bin\0HOME={tmp}")
+	def command(arguments):
+		return ["xcrun", "lldb", "-b",
+			"-o", f"command script import {module}",
+			"-o", "command script add -f constants.constants constants",
+			"-o", f"constants {reads} {arguments}", str(BINARY)]
 	reads.unlink(missing_ok=True)
-	subprocess.run(["xcrun", "lldb", "-b",
-		"-o", f"command script import {module}",
-		"-o", "command script add -f constants.constants constants",
-		"-o", f"constants {reads}", str(BINARY)],
-		check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+	subprocess.run(command("-c true"), check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+	found = dict.fromkeys(map(int, reads.read_text().split()))
+	reads.unlink()
+	(tmp / "reads.env").write_text(f"PATH=/usr/bin:/bin\0HOME={tmp}\0TERM=xterm-256color\0LANG=en_US.UTF-8")
+	watch_prompt(command, reads)
+	found.update(dict.fromkeys(map(int, reads.read_text().split())))
 	symbols = nm(BINARY)
 	addresses = [address for address, _, _ in symbols]
 	base, size, offset = sections(BINARY)["__TEXT", "__cstring"]
 	text = BINARY.read_bytes()[offset:offset + size]
 	tables, strings = {}, {}
-	for address in map(int, reads.read_text().split()):
+	for address in found:
 		if not base <= address < base + size:
 			tables[symbols[bisect.bisect_right(addresses, address) - 1][2]] = None
 			continue
@@ -265,6 +277,42 @@ def constants(tmp):
 				strings[text[start:end]] = None
 			start = end + 1
 	return tables, strings
+
+
+def watch_prompt(command, reads):
+	"""A prompt under lldb, until it has read nothing new for some seconds."""
+	ours, theirs = os.openpty()
+	fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack("4H", 24, 80, 0, 0))
+	with tempfile.TemporaryFile("w+") as log:
+		lldb = subprocess.Popen(command(os.ttyname(theirs)), stdin=subprocess.DEVNULL, stdout=log,
+			stderr=log, start_new_session=True)
+		try:
+			seen, size, last, end = b"", 0, time.monotonic(), time.monotonic() + 600
+			while lldb.poll() is None and time.monotonic() - last < 8:
+				if time.monotonic() > end:
+					raise RuntimeError("the prompt does not come to rest")
+				if select.select([ours], [], [], 0.2)[0]:
+					said = os.read(ours, 65536)
+					if b"\x1b[c" in said:
+						os.write(ours, b"\x1b[?62;22c")
+					seen, last = seen + said, time.monotonic()
+				now = reads.stat().st_size if reads.exists() else 0
+				if now != size:
+					size, last = now, time.monotonic()
+			if b">" not in re.sub(rb"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[^\[\]])", b"", seen):
+				raise RuntimeError("no prompt under lldb")
+		finally:
+			log.seek(0)
+			shell = re.search(r"^pid (\d+)$", log.read(), re.M)
+			for stop, pid in ((os.kill, int(shell[1]) if shell else 0), (os.killpg, lldb.pid)):
+				if pid > 1:
+					try:
+						stop(pid, signal.SIGKILL)
+					except ProcessLookupError:
+						pass
+			lldb.wait()
+			os.close(ours)
+			os.close(theirs)
 
 
 def literal(text):
@@ -298,9 +346,10 @@ def run_script(script, tmp, trace):
 
 
 def run_prompt(init, tmp, trace):
-	(tmp / "lesh" / "lua").mkdir(parents=True, exist_ok=True)
-	(tmp / "lesh" / "init.lua").write_text(init)
-	(tmp / "lesh" / "lua" / "extra.lua").write_text(EXTRA_LUA)
+	if init is not None:
+		(tmp / "lesh" / "lua").mkdir(parents=True, exist_ok=True)
+		(tmp / "lesh" / "init.lua").write_text(init)
+		(tmp / "lesh" / "lua" / "extra.lua").write_text(EXTRA_LUA)
 	ours, theirs = os.openpty()
 	fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack("4H", 24, 80, 0, 0))
 	shell = subprocess.Popen([TRACED, "-i"], env=environment(tmp, trace), stdin=theirs,
@@ -340,7 +389,8 @@ def reached():
 	with tempfile.TemporaryDirectory() as name:
 		tmp, trace = Path(name), Path(name) / "trace"
 		runs = [lambda script=script: run_script(script, tmp, trace) for script in SCRIPTS]
-		for run in [*runs, lambda: run_prompt(INIT_LUA, tmp, trace),
+		for run in [*runs, lambda: run_prompt(None, tmp, trace),
+				lambda: run_prompt(INIT_LUA, tmp, trace),
 				lambda: run_prompt(VITALS_LUA.read_text(), tmp, trace)]:
 			run()
 			for offset, in struct.iter_unpack("=I", trace.read_bytes()):
