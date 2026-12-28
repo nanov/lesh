@@ -2141,6 +2141,7 @@ range raises where it is passed.
 | `literal` | `P.literal(text[, style][, { failed = style }])` | config | raises for empty text | available |
 | `text` | `P.text(text)`, or a bare string inside `P(...)` | config | raises for empty text | available |
 | `group` | `P.group(seg, ...)`: shown only when a module inside it renders | config | as compose; raises with no segments | available |
+| `right` | `P.right([{ type = "transient" }])`: what follows it stands at the right edge | config | raises for another option; a second one, one in a group, or another type raises at `set` | available |
 | `space` | `P.space`, one blank (the string `" "`) | none | none | available |
 | `MAIN`, `CONTINUATION` | `P.MAIN` is 0 and `P.CONTINUATION` is 1: the prompts' numbers in the C ABI, and what `lesh.api.prompt_set` answers for the one it refused | none | none | available |
 
@@ -2239,6 +2240,25 @@ name up to the first dot. With the type `ssh` they show only in a session over s
 `{user:cyan:ssh::@}{host:cyan:ssh}`, or `P.host(S.cyan, { type = "ssh" })`. A session is
 over ssh when `$SSH_CONNECTION`, `$SSH_CLIENT` or `$SSH_TTY` is set.
 
+**The right side.** What follows `{right}`, or `P.right()`, stands at the right edge
+of the line you type on. All modules, styles and groups work there. It goes while the
+text or a suggestion needs the room, and comes back. It is never a part of the text.
+
+```lua
+P.set("{path:cyan}> {right}{status:red::: ↵ }{time}")
+P.set(P(P.path(S.cyan), "> ", P.right(), P.status(S.red, { postfix = " ↵ " }), P.time()))
+```
+
+- `{right}` stands once and outside groups, and takes no style and no text. The
+  spelling is the same for `prompt`, for `set` and for a theme's file. A prompt set
+  without it has no right side, whatever stood there before.
+- In the second prompt it is the right side of the continuation lines.
+- It stays on the line after Enter. `{right::transient}`, or
+  `P.right({ type = "transient" })`, takes it off then, which makes a line easier to
+  copy. `setopt transientrprompt` does that for every right prompt.
+- It ends one column short of the edge. `ZLE_RPROMPT_INDENT=0` moves it to the edge.
+- It is one line: with a line break or a tab in it, it is not drawn.
+
 A Lua module's `ctx` is `{ status, arg }`: `$?`, and the module's type slot. It
 is the same table on every call. The module runs at most once per render (the
 render's memo) and must not wait: `lesh.run` and `lesh.cmd` raise inside it.
@@ -2248,8 +2268,9 @@ Use a job and a variable for slow data.
 A prompt set here outranks zsh's `PROMPT`/`PS1` and `PROMPT2`/`PS2` from an rc
 file. With no `lesh.prompt.set` and no `prompt` template, a `PROMPT` or a
 changed `PS1` is rendered with zsh's `%` escapes instead of this engine's
-default. `RPROMPT` is drawn on the right in both cases, because this engine has
-no right prompt yet. ADR-0021 has the rule.
+default. `RPROMPT` and `RPROMPT2` are drawn beside a zsh prompt and beside this
+engine's default, but not beside a prompt set here, which has `{right}` for that.
+ADR-0021 has the rule.
 
 ### Prompt themes
 
@@ -2263,14 +2284,13 @@ These are in the binary:
 | `lesh` | the default: the folder and `>`, or `#` for root |
 | `robbyrussell` | `➜`, red after a failure; the last part of the folder, `git:(branch)` and `✗` |
 | `ys` | `#`, user, host, folder, branch with `x` or `o`, time and a failed command's status; `$` on a line of its own |
-| `bira` | user, host, folder and branch with `●`, in a two-line frame that ends in `$` |
+| `bira` | user, host, folder and branch with `●`, in a two-line frame that ends in `$`; a failed command's status on the right |
 | `avit` | folder and branch with `✗` or `✔`, over ssh also user and host; `▶` on a line of its own, red after a failure |
 | `candy` | user, host, time, folder and branch with `*`; `-> %` on a line of its own |
 
 All but `lesh` are written after the oh-my-zsh themes of the same names. They
 show what lesh's prompt modules can, and leave out the rest:
 
-- the exit status on the right (`bira`)
 - the seconds of the clock (`ys`, `candy`)
 - the time since the last commit (`avit`)
 - the Python, Ruby and Mercurial parts
@@ -2300,7 +2320,7 @@ through the bytecode cache, like any module. A render costs the same as after
 **From the shell.** `leshper prompt` lists the themes, first those in the binary,
 then your files, and says where a file of yours wins. A `*` marks the one that is
 on. `leshper prompt NAME` prints that theme for the current folder and leaves your
-prompt alone. A file of yours runs there under the rules of `leshper lua check`.
+prompt alone, with its right side at the width of the terminal. A file of yours runs there under the rules of `leshper lua check`.
 Tab completes the names.
 
 ## Async: `lesh.timer`, `lesh.job`, `lesh.sleep`, `lesh.async`

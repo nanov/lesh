@@ -37,10 +37,15 @@ that a script reaches without a session, and `lesh_runtime` cannot link
 
 The left prompt and the continuation always come from the same side.
 
-**`RPROMPT` (else `RPS1`) is its own surface.** The engine has no right
-prompt (#156 will add one), so a set `RPROMPT` is drawn beside whichever left
-prompt won, under rule 1 too. When the engine gets a right surface, a
-configured engine right prompt should outrank `RPROMPT` by rule 1's reasoning.
+**The right side goes with the prompt** (amended by #516, which gave the engine
+one). Under rule 1 the right side is the engine's: what follows `{right}` in the
+template, or nothing. `RPROMPT` is not drawn beside a prompt that was set in lesh's
+language, for rule 1's reason, and because a prompt without `{right}` would
+otherwise have no way to say that its right side is empty. Under rules 2 and 3
+zsh's variables have it: `RPROMPT` (else `RPS1`) on the line the input starts on
+and `RPROMPT2` (else `RPS2`) on each continuation line. Rule 3 is there because
+nobody chose the built-in default, so an `RPROMPT` that was set is the only wish
+there is.
 
 **The choice is made before rendering.** `prompt_source::chosen()` answers
 from the variables alone, so the side that loses is never rendered: a
@@ -77,11 +82,20 @@ theme had written raw as `%{$fg[red]%}`). Those are written again after `%B`,
 `%u` and `%s` too. Width is lesh's grapheme width, escape sequences
 counting zero, so `%{...%}` is accepted and changes nothing.
 
-**The right prompt's placement** follows zsh's defaults: it ends one column
-short of the right edge (`ZLE_RPROMPT_INDENT=1`), on the row the input starts
-on, and is hidden when the input, a wrap or an autosuggestion leaves no blank
-column before it. It stays in the scrollback after Enter unless
-`transientrprompt` is set, as in zsh.
+**The right prompt's placement** is zsh's, for both kinds (#516;
+`tools/right_prompt_diff.py` compares the screens). It ends `ZLE_RPROMPT_INDENT`
+columns short of the right edge, 1 when that is unset and 0 when it is no number
+above 0, on the row the input starts on. It is hidden when the input, a wrap, an
+autosuggestion or a box leaves no blank column before it, and never drawn when it
+holds a line break or a tab. It stays in the scrollback after Enter and Ctrl-C
+unless it is transient: `transientrprompt` for either kind, or `{right::transient}`
+in the template. Two differences from zsh are meant:
+
+- A command of several lines is one line of the editor's until it is accepted, so
+  a transient right prompt goes from all its lines then. zsh takes it off each line
+  as Enter leaves it. What stays in the scrollback is the same.
+- lesh writes `^C` behind a line that Ctrl-C gave up, and zsh writes nothing. A
+  right prompt that the `^C` would reach goes.
 
 ## Consequences
 

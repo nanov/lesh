@@ -144,7 +144,7 @@ None of these is built.
 3. **Git's state in the prompt.** More types for the module that exists:
    `{git:branch}` as now, `{git:dirty}` for a mark, `{git:ahead}`. And modules
    `user` and `host`.
-4. **A right prompt.** `lesh.prompt.set{ main, right = ... }` or a third argument.
+4. **A right prompt.** (Built in #516, as `{right}` in the template.) `lesh.prompt.set{ main, right = ... }` or a third argument.
 5. **A style that follows the last status**, for the coloured arrow:
    `{char:green|red:➜}`.
 6. **Defaults to switch on, one yes or no each:** `...` and `-` and `1` to `9`;

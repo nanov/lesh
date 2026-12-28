@@ -515,6 +515,17 @@ to push and to pull. git is asked behind the prompt, so Enter never waits for it
 `green/red` is green after a success and red after a failure. `user` and `host` with the
 type `ssh` show only over ssh. The [reference](reference.md#leshprompt) has the details.
 
+### Something on the right
+
+```lua
+lesh.prompt.set("{path:cyan}> {right}{status:red::: ↵ }{time}")
+```
+
+What follows `{right}` stands at the right edge and makes room when your text comes
+near it. With `{right::transient}` it goes from the line when you press Enter. In a
+`.zshrc`, `RPROMPT` does the same for a prompt of zsh's. The
+[reference](reference.md#leshprompt) has the rules.
+
 Check a config without applying it. Nothing reaches the running shell, and
 `lesh.cmd`, `lesh.run`, jobs and timers are counted, not run:
 
