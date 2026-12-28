@@ -14182,6 +14182,30 @@ bool file_test_reaches_stdout(char* const* argv) noexcept {
 	return false;
 }
 
+// The same for the words of `path` (#502), any of which may be a path, and there
+// may be a thousand: one stat each. A regular file or a folder that is not fd 1's
+// is told by its inode, which a stat through /dev/fd keeps.
+bool path_reaches_stdout(char* const* argv) noexcept {
+	struct stat out {};
+	if (::fstat(STDOUT_FILENO, &out) != 0)
+		return false;
+	for (size_t i = 2; argv[i] != nullptr; ++i) {
+		struct stat st {};
+		if (::stat(argv[i], &st) != 0)
+			continue;
+		if ((S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) && st.st_ino != out.st_ino)
+			continue;
+		if (st.st_dev == out.st_dev && st.st_ino == out.st_ino)
+			return true;
+		char resolved[PATH_MAX];
+		if (::realpath(argv[i], resolved) != nullptr &&
+		    (std::string_view{resolved}.starts_with("/dev/fd/") ||
+		     std::string_view{resolved}.starts_with("/proc/")))
+			return true;
+	}
+	return false;
+}
+
 } // namespace
 
 // THE FILE, READ BY THE SHELL (#296). ksh reads `$(<file)` in the parent
@@ -14461,6 +14485,11 @@ bool tree_walking_executor::builtin_fits_capture(char* const* argv) const {
 		return true;
 	if (name == "printf")
 		return argv[1] == nullptr || (argv[1][0] != '-' && printf_evaluates_nothing(_state, argv));
+	if (name == "path") {  // #502: not what assigns or reads standard input
+		const path_effect effect = path_effect_of(argv);
+		return effect == path_effect::none ||
+		       (effect == path_effect::asks_files && !path_reaches_stdout(argv));
+	}
 	if (name != "test" && name != "[")
 		return false;
 	std::string_view pwd;
@@ -15291,6 +15320,11 @@ bool tree_walking_executor::builtin_fits_layer(const builtin_lookup& builtin,
 				return false;
 		return !file_test_reaches_stdout(argv);
 	}
+	// `path` (#502): the layer puts back what it assigns, and it reads where `read`
+	// would.
+	if (name == "path")
+		return real_stdout || path_effect_of(argv) != path_effect::asks_files ||
+		       !path_reaches_stdout(argv);
 	if (name == "read") {
 		// From whatever its stdin is, the caller's included: a forked body
 		// shared that descriptor and read from it the same way. -e and -E

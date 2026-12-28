@@ -448,6 +448,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/builtin_limit.cpp
 	src/runtime/bash_tables.h
 	src/runtime/nameref.cpp
+	src/runtime/builtin_path.cpp
 	src/runtime/builtin_sound.cpp
 	src/runtime/builtin_functions.cpp
 	src/runtime/math_functions.cpp
@@ -1233,6 +1234,7 @@ add_executable(lesh_tests
 	tests/unit/pipeline_lane_tests.cpp
 	tests/unit/pipeline_status_tests.cpp
 	tests/unit/env_file_tests.cpp
+	tests/unit/path_builtin_tests.cpp
 	tests/unit/last_in_place_tests.cpp
 	tests/unit/stack_room_tests.cpp
 	tests/unit/script_host_tests.cpp

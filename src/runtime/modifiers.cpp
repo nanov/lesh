@@ -240,26 +240,20 @@ void absolute(std::string_view path, std::string_view pwd, tl::arena_array<char>
 	take(path);
 }
 
-void resolve_links(std::string_view path, tl::arena_array<char>& out) noexcept {
+resolved_path resolve_prefix(std::string_view path, char* resolved) noexcept {
 	char copy[PATH_MAX];
-	char resolved[PATH_MAX];
-	if (path.size() >= sizeof copy) {
-		put(out, path);
-		return;
-	}
+	if (path.size() >= sizeof copy)
+		return {{}, path};
 	std::memcpy(copy, path.data(), path.size());
-	// The longest prefix that exists, then what is left as written.
 	for (size_t end = path.size(); end > 0;) {
 		copy[end] = '\0';
 		if (::realpath(copy, resolved) != nullptr) {
 			const std::string_view done{resolved, std::strlen(resolved)};
-			put(out, done);
 			std::string_view rest = path.substr(end);
 			if (done.ends_with('/'))
 				while (!rest.empty() && rest[0] == '/')
 					rest.remove_prefix(1);
-			put(out, rest);
-			return;
+			return {done, rest};
 		}
 		if (end == 1)
 			break;
@@ -268,7 +262,14 @@ void resolve_links(std::string_view path, tl::arena_array<char>& out) noexcept {
 		while (end > 1 && path[end - 1] == '/')
 			--end;
 	}
-	put(out, path);
+	return {{}, path};
+}
+
+void resolve_links(std::string_view path, tl::arena_array<char>& out) noexcept {
+	char resolved[PATH_MAX];
+	const resolved_path parts = resolve_prefix(path, resolved);
+	put(out, parts.done);
+	put(out, parts.rest);
 }
 
 bool substitute(std::string_view value, std::string_view left, std::string_view right,

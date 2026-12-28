@@ -260,7 +260,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 115> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 116> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -459,6 +459,11 @@ inline constexpr std::array<builtin_descriptor, 115> kBuiltinTable = {{
 	 "source file [arg...]"},
 	// ONLY IN SOME PRESETS, and last for it: find_core tells such a row by its
 	// place, so every other name is found at the cost of one compare.
+	// Only in the lesh preset: PATH's entries, and paths as text (#502).
+	{"path", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "path prepend|append|remove|has [-v name] dir... | "
+	 "path basename|dirname|extension|normalize|resolve|mtime|sort [option...] [path...] | "
+	 "path change-extension [option...] extension [path...] | path filter|is [option...] [path...]"},
 	// zsh's `unfunction name...`: `unset -f`, but a name with no function is
 	// an error, as zsh reports it.
 	{"unfunction", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -567,8 +572,9 @@ inline constexpr std::array<builtin_descriptor, 115> kBuiltinTable = {{
 	{"compopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "compopt [-o|+o option] [-DEI] [name ...]"},
 }};
-// The rows only some presets have: zsh's alone, then `enable` and `history`,
-// zsh's and bash's, then bash's alone.
+// The rows only some presets have: the lesh preset's own, zsh's alone, then
+// `enable` and `history`, zsh's and bash's, then bash's alone.
+inline constexpr size_t kLeshBuiltins = 1;
 inline constexpr size_t kZshBuiltins = 38;
 inline constexpr size_t kModuleBuiltins = 23;  // the last of them
 inline constexpr size_t kSharedBuiltins = 2;
@@ -1157,6 +1163,30 @@ void put_strftime(const shell_state& state, std::string_view format, std::time_t
 
 // `sound` (#416), defined in builtin_sound.cpp.
 builtin_result builtin_sound(shell_state& state, char** argv);
+
+// `path` (#502), defined in builtin_path.cpp.
+builtin_result builtin_path(shell_state& state, char** argv);
+// What a call of it does besides writing standard output, from its words alone:
+// what decides whether a `$( )` may run it in the shell.
+enum class path_effect : std::uint8_t {
+	none,         // text, or a look at the list
+	asks_files,   // stat, access or realpath of its operands
+	reads_input,  // no operand: the paths come from standard input
+	assigns,      // PATH, or the variable `-v` names
+};
+[[nodiscard]] path_effect path_effect_of(char* const* argv);
+// One subcommand: what runs it, and what its completion says about it.
+struct path_command {
+	std::string_view name;
+	std::string_view description;
+	std::string_view operand;  // by name
+	std::span<const args::option> options;
+	builtin_result (*run)(shell_state& state, const path_command& self, char** argv);
+	path_effect effect;        // with an operand given
+};
+[[nodiscard]] std::span<const path_command> path_commands() noexcept;
+// The words `-t`, `-p` and `--key` take, for the completion.
+[[nodiscard]] std::span<const std::string_view> path_option_words(std::string_view option) noexcept;
 
 // zsh's `bindkey` and `zle` (#369), defined in builtin_bindkey.cpp.
 builtin_result builtin_bindkey(shell_state& state, char** argv);
