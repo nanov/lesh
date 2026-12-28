@@ -571,9 +571,9 @@ System calls made beside it were as fast as ever. The shell's own git now has th
 utility QoS class, and with it takes as long as before (36 ms against 38 ms).
 
 A spawn copies every descriptor the shell has open, and on macOS 27 each file or
-directory costs it about 42,000 instructions, close-on-exec or not. Descriptors that are
-only watched are therefore close-on-fork as well (`keep_from_children`), which every
-command started from the prompt gains by.
+directory costs it about 42,000 instructions, close-on-exec or not. The directories that
+are only watched are therefore made close-on-fork before the first question
+(`file_watch::keep_from_children`); a shell that asks git nothing saves the calls.
 
 The time since the last commit is not shown. The status does not have it, so it would
 take a third process, and the text would age while the prompt stands.

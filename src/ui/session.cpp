@@ -1566,6 +1566,7 @@ void session::settle_right_prompt() {
 }
 
 void session::ask_git() {
+	_directories.keep_from_children();
 	lua::run_spec run;
 	if (_prompt_git.put(_state.search_path(), _slow.table(), _stand_ins, run)
 	    && _loop.run_aside(

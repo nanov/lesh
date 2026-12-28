@@ -76,10 +76,16 @@ enum class entry_kind : std::uintptr_t { file = 0, directory = 1 };
 
 file_watch::~file_watch() { close(); }
 
+void file_watch::keep_from_children() noexcept {
+	for (; _alone < _held.size(); ++_alone)
+		lesh::keep_from_children(_held[_alone]);
+}
+
 file_watch::file_watch(file_watch&& other) noexcept
 	: _fd(std::exchange(other._fd, -1)),
 	  _error(std::exchange(other._error, 0)),
-	  _held(std::move(other._held)) {
+	  _held(std::move(other._held)),
+	  _alone(std::exchange(other._alone, 0)) {
 	other._held.clear();
 }
 
@@ -89,6 +95,7 @@ file_watch& file_watch::operator=(file_watch&& other) noexcept {
 		_fd = std::exchange(other._fd, -1);
 		_error = std::exchange(other._error, 0);
 		_held = std::move(other._held);
+		_alone = std::exchange(other._alone, 0);
 		other._held.clear();
 	}
 	return *this;
@@ -102,6 +109,7 @@ void file_watch::close() noexcept {
 	for (const int held : _held)
 		::close(held);
 	_held.clear();
+	_alone = 0;
 }
 
 #if defined(__linux__)
@@ -225,7 +233,6 @@ bool file_watch::add_directory(const char* path) noexcept {
 	const int held = move_high(::open(path, O_RDONLY | O_CLOEXEC | O_EVTONLY | O_DIRECTORY));
 	if (held < 0)
 		return refuse(errno);
-	keep_from_children(held);
 	if (remote(held)) {
 		::close(held);
 		return refuse(ENOTSUP);

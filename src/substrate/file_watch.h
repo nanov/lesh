@@ -109,6 +109,10 @@ public:
 	// is not there.
 	[[nodiscard]] bool add_directory(const char* path) noexcept;
 
+	// No fork or spawn copies the directories watched so far (high_fd.h). A system call
+	// for each, so it is for whoever is about to spawn, and the first prompt is not.
+	void keep_from_children() noexcept;
+
 	// The descriptor to poll for readability, or -1 when there is no instance.
 	// BORROWED: the poller must not close it.
 	[[nodiscard]] int fd() const noexcept { return _fd; }
@@ -137,6 +141,7 @@ private:
 	// one deletes its registration. Always empty on Linux, where a watch is a
 	// small integer inside the inotify instance and owns no descriptor.
 	lesh::tl::vector<int> _held;
+	std::size_t _alone = 0;  // how many of them no child gets
 };
 
 } // namespace lesh

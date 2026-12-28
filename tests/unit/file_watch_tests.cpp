@@ -264,6 +264,7 @@ TEST_F(FileWatch, AChildGetsNoneOfTheWatchedDirectories) {
 		}
 		return count;
 	};
+	watch.keep_from_children();
 	EXPECT_EQ(held(), 1);
 	const pid_t child = ::fork();
 	if (child == 0)

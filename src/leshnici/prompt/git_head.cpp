@@ -889,6 +889,7 @@ bool git_head_cache::watch(const git_watch_targets& targets) {
 			return false;
 		}
 	}
+	_watch.keep_from_children();
 	++_watches_opened;
 	return true;
 }

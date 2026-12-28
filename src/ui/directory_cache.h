@@ -199,6 +199,11 @@ public:
 	// A command ran: every kept kind is stale, and an absent `$PATH` directory is
 	// worth looking for again.
 	void command_boundary() noexcept { ++_epoch; }
+	// The watched directories are copied into no child from here on: `file_watch`.
+	void keep_from_children() noexcept {
+		_path_watch.keep_from_children();
+		_listing_watch.keep_from_children();
+	}
 
 	// Test seam (#247's): false is a cache that never establishes a watch, so
 	// every call reads the way it did before #249 - what a network filesystem
