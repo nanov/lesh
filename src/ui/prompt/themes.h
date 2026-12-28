@@ -2,7 +2,7 @@
 
 // THE SHIPPED PROMPT THEMES (#514): what `lesh.prompt.preset(NAME)` sets when the
 // user has no file of that name. Each is the template text `lesh.prompt.set`
-// takes, for the left prompt; the continuation is the default's in all of them.
+// takes, both sides of the prompt; the continuation is the default's in all of them.
 //
 // FIXED ARRAYS AND NO POINTERS, so the table is plain read-only data: nothing in
 // it is relocated, and its page is read when a theme is asked for and not before.
@@ -45,8 +45,8 @@ inline constexpr shipped_theme kShippedThemes[] = {
 	 R"({literal:green.bold/red.bold::➜}  {path:cyan.bold:short}( {literal:blue.bold::git\:\(}{git:red.bold}{literal:blue.bold::\)}{git_dirty:yellow.bold:✗: }) )"},
 	{"ys", "who, where, branch, time and exit status, then $ on a line of its own",
 	 R"(\n{literal:blue.bold::#} {user:cyan} @ {host:green} in {path:yellow.bold}( on git:{git:cyan}{git_dirty:red:x: }{git_clean:green:o: }) [{time}]( C:{status:red})\n{char:red.bold:$ #} )"},
-	{"bira", "two lines in a frame: who, where and the branch, then $",
-	 R"(╭─{user:green.bold:::@}{host:green.bold} {path:blue.bold}( {literal:yellow::‹}{git:yellow}{git_dirty:red:●}{literal:yellow::›})\n╰─{char:bold:$ #} )"},
+	{"bira", "two lines in a frame: who, where, branch; a failure on the right",
+	 R"(╭─{user:green.bold:::@}{host:green.bold} {path:blue.bold}( {literal:yellow::‹}{git:yellow}{git_dirty:red:●}{literal:yellow::›})\n╰─{char:bold:$ #} {right}{status:red::: ↵})"},
 	{"avit", "the folder and the branch, then an arrow on a line of its own",
 	 R"(\n{user:cyan:ssh::@}{host:cyan:ssh::\:}{path:blue.bold}{git:green:: }{git_dirty:red:✗: }{git_clean:green:✔: }\n{literal:/red::▶} )"},
 	{"candy", "who, the time, where and the branch, then -> %",

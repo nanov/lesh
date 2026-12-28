@@ -124,7 +124,7 @@ bool context_ok(const lesh_prompt_context* context) noexcept {
 // even here. The module's name and the module's own words are both carried on the
 // check; there is no table of which module says what, because a module registered
 // by a binding could never be in it.
-tl::small_string describe_template_error(const lesh::ui::prompt::template_check& why) {
+tl::small_string template_error_text(const lesh::ui::prompt::template_check& why) {
 	using lesh::ui::prompt::template_error;
 
 	const tl::small_string what{why.what};
@@ -169,7 +169,21 @@ tl::small_string describe_template_error(const lesh::ui::prompt::template_check&
 		case template_error::literal_takes_no_type:
 			said = "literal takes no type";
 			break;
+		case template_error::right_in_group:
+			said = "right stands outside a group";
+			break;
+		case template_error::right_twice:
+			said = "right stands once";
+			break;
+		case template_error::right_is_bare:
+			said = "right takes no style and no text";
+			break;
 	}
+	return said;
+}
+
+tl::small_string describe_template_error(const lesh::ui::prompt::template_check& why) {
+	tl::small_string said = template_error_text(why);
 	said += " at byte ";
 	said += lesh::tl::decimal{why.error_at};
 	return said;
@@ -478,6 +492,8 @@ void engine::clear(surface_id which) {
 	target.tops.clear();
 	target.needs = 0;
 	target.bytes.clear();
+	target.right = {};
+	target.right_at = 0;
 	target.open = kNoGroup;
 	if (which == surface_id::left)
 		_theme.clear();
@@ -623,6 +639,7 @@ struct engine::builder {
 	tl::vector<step> program;
 	tl::small_string arena;
 	tl::vector<std::size_t> open;   // the group stack; the scanner guarantees it balances
+	right_side right;
 
 	// KEYED ON WHAT THE NAME RESOLVES TO, and then the module decides. A user who
 	// registered their own `path` owns its type grammar as surely as they own its
@@ -663,11 +680,27 @@ struct engine::builder {
 		open.pop_back();
 		program[at].span = static_cast<std::uint32_t>(program.size() - at - 1);
 	}
+
+	void on_right(bool transient) {
+		right = {static_cast<std::uint32_t>(program.size()), transient};
+	}
+
+	// `check_right` for the two doors that are not a template.
+	[[nodiscard]] template_error place_right(bool bare, std::string_view type) {
+		const template_error why =
+			check_right(!open.empty(), right.begin != right_side::none, bare, type);
+		if (why == template_error::none)
+			on_right(!type.empty());
+		return why;
+	}
 };
 
-void engine::adopt(surface& target, tl::vector<step>&& program, tl::small_string&& arena) {
+void engine::adopt(surface& target, tl::vector<step>&& program, tl::small_string&& arena,
+                   right_side right) {
 	target.program = std::move(program);
 	target.arena = std::move(arena);
+	target.right = right;
+	target.right_at = 0;
 	target.open = kNoGroup;
 	target.bytes.clear();
 	if (&target == &at(surface_id::left))
@@ -702,7 +735,7 @@ bool engine::set_template(surface_id which, std::string_view text, tl::small_str
 	}
 
 	surface& target = at(which);
-	adopt(target, std::move(build.program), std::move(build.arena));
+	adopt(target, std::move(build.program), std::move(build.arena), build.right);
 	target.text.assign(text);
 	_configured = true;
 	return true;
@@ -768,6 +801,20 @@ std::int32_t engine::build_segments(builder& build, const lesh_prompt_segment* i
 			return LESH_ERR_INVAL;
 
 		const std::string_view name{item.module};
+		if (name == kRightMarker) {
+			const std::string_view wanted = counted(item.type, item.type_len);
+			template_check said;
+			said.error = build.place_right(failed == nullptr && pen_of(item.pen) == style{}
+			                                   && item.prefix_len == 0 && item.postfix_len == 0,
+			                               wanted);
+			if (said.error == template_error::none)
+				continue;
+			said.what = wanted;
+			said.subject = name;
+			said.detail = " has no type";
+			error_out = template_error_text(said);
+			return 1;
+		}
 		const bool literal_keyword = name == kLiteralPlacement;
 		const module* core = nullptr;
 		if (!literal_keyword) {
@@ -834,7 +881,7 @@ std::int32_t engine::set_surfaces(std::span<const lesh_prompt_surface_spec> spec
 	}
 	for (std::size_t i = 0; i < specs.size(); ++i) {
 		surface& target = at(targets[i]);
-		adopt(target, std::move(built[i].program), std::move(built[i].arena));
+		adopt(target, std::move(built[i].program), std::move(built[i].arena), built[i].right);
 		// A typed surface has no template string - `template_text`'s rule.
 		if (specs[i].text != nullptr)
 			target.text.assign(specs[i].text, specs[i].text_len);
@@ -853,7 +900,7 @@ std::string_view engine::template_text(surface_id which) const {
 // RELOAD'S UNDO (#277). Config time only, so the copies are fine.
 engine::saved_surface engine::save(surface_id which) const {
 	const surface& from = at(which);
-	return saved_surface{which, from.program, from.arena, from.text, _configured,
+	return saved_surface{which, from.program, from.arena, from.text, from.right, _configured,
 	                     which == surface_id::left ? _theme : tl::small_string{}, _own_theme};
 }
 
@@ -864,7 +911,7 @@ engine::saved_module engine::save_module(std::string_view name) const {
 
 void engine::restore(saved_surface&& saved) {
 	surface& target = at(saved.which);
-	adopt(target, std::move(saved.program), std::move(saved.arena));
+	adopt(target, std::move(saved.program), std::move(saved.arena), saved.right);
 	target.text = std::move(saved.text);
 	_configured = saved.configured;
 	if (saved.which == surface_id::left)
@@ -919,6 +966,15 @@ engine::placements_error engine::build_placements(builder& build,
 			return placements_error::invalid;
 
 		const std::string_view name{item.module};
+		if (name == kRightMarker) {
+			const lesh_prompt_options& given = item.options;
+			if (build.place_right(text_of(given.style).empty() && text_of(given.prefix).empty()
+			                          && text_of(given.postfix).empty(),
+			                      text_of(given.type))
+			    != template_error::none)
+				return placements_error::refused;
+			continue;
+		}
 		const bool literal_keyword = name == kLiteralPlacement;
 		const module* core = nullptr;
 		if (!literal_keyword) {
@@ -968,7 +1024,7 @@ std::int32_t engine::set_placements(surface_id which, const lesh_prompt_placemen
 	}
 
 	surface& target = at(which);
-	adopt(target, std::move(build.program), std::move(build.arena));
+	adopt(target, std::move(build.program), std::move(build.arena), build.right);
 	// AN ARRAY-BUILT SURFACE HAS NO TEMPLATE STRING, the same rule `place` and
 	// `add_literal`/`add_module` always followed - see `template_text`.
 	target.text.clear();
@@ -1017,8 +1073,13 @@ element_status engine::memoizing_core::operator()(const placement& one, const st
 
 void engine::rebuild(surface& target) {
 	target.bytes.clear();
-	for (std::size_t i = 0; i < target.tops.size(); ++i)
+	target.right_at = static_cast<std::size_t>(-1);
+	for (std::size_t i = 0; i < target.tops.size(); ++i) {
+		if (target.tops[i] == target.right.begin)
+			target.right_at = target.bytes.size();
 		target.bytes.append(target.slots[i].bytes);
+	}
+	target.right_at = std::min(target.right_at, target.bytes.size());
 }
 
 void engine::render_surface(surface& target, const state& facts) {
@@ -1141,7 +1202,13 @@ bool engine::render_due(const state& given, Due due) {
 }
 
 std::string_view engine::output(surface_id which) const {
-	return at(which).bytes;
+	const surface& from = at(which);
+	return std::string_view{from.bytes}.substr(0, from.right_at);
+}
+
+std::string_view engine::right(surface_id which) const {
+	const surface& from = at(which);
+	return std::string_view{from.bytes}.substr(from.right_at);
 }
 
 std::uint64_t engine::next_wake() const {

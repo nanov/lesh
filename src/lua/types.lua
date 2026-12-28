@@ -895,6 +895,11 @@ function lesh.prompt.char(normal, root, style, opts) end
 ---@return lesh.PromptSegment
 function lesh.prompt.env(name, style, opts) end
 
+---What follows it stands at the right edge of the line you type on. Once, outside groups.
+---@param opts? { type?: "transient" } `transient`: gone from the line once it is accepted.
+---@return lesh.PromptSegment
+function lesh.prompt.right(opts) end
+
 ---Segments shown only when a module among them renders.
 ---@param ... lesh.PromptSegment|string
 ---@return lesh.PromptSegment

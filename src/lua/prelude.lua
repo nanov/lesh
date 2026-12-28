@@ -2839,7 +2839,7 @@ local function check_text(text, who)
 	end
 end
 
-local ENV = module_code("env")
+local ENV, RIGHT = module_code("env"), module_code("right")
 
 local prompt_constructors = {
 	text = function(text)
@@ -2900,6 +2900,15 @@ local prompt_constructors = {
 		local h = push_record("lesh.prompt.env", ENV, id, name, prefix, postfix, failed)
 		return h
 	end,
+	-- What follows it stands at the right edge (#516). The engine's marker, so a
+	-- segment like a module's, without a style.
+	right = function(opts)
+		if opts == nil then
+			return LEAF + RIGHT * CODE + NONE
+		end
+		local h = push_record("lesh.prompt.right", RIGHT, NONE, read_options(opts, "lesh.prompt.right"))
+		return h
+	end,
 	group = function(...)
 		if select("#", ...) == 0 then
 			error("lesh.prompt.group: needs at least one segment", 2)
@@ -2918,7 +2927,7 @@ local function meant(why, template)
 	end
 	local names = names_from(api.prompt_module_name)
 	if not template then
-		for _, own in ipairs({ "text", "group", "space" }) do
+		for _, own in ipairs({ "text", "group", "space", "right" }) do
 			names[#names + 1] = own
 		end
 	end
@@ -2937,7 +2946,7 @@ unregistered_modules = checking and function()
 	for _, name in ipairs(names) do
 		known[name] = true
 	end
-	for _, own in ipairs({ "text", "group", "space", "set", "preset", "module" }) do
+	for _, own in ipairs({ "text", "group", "space", "right", "set", "preset", "module" }) do
 		names[#names + 1] = own
 	end
 	for _, use in ipairs(uses) do
@@ -3013,6 +3022,9 @@ prompt_methods = {
 	module = function(name, fn)
 		if type(name) ~= "string" or find(name, "^[a-z][a-z0-9_]*$") == nil then
 			error("lesh.prompt.module: name must be snake_case, not " .. tostring(name), 2)
+		end
+		if name == "right" then
+			error("lesh.prompt.module: right is the name of the prompt's right side", 2)
 		end
 		if type(fn) ~= "function" then
 			error("lesh.prompt.module: " .. name .. ": must be a function, not " .. type(fn), 2)

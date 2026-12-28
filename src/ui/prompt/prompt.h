@@ -467,6 +467,11 @@ constexpr void render_program(const program_view& program, std::span<step_scratc
 // affix: colons in bytes are escaped, colons between slots are not, and there is
 // no counting rule to remember.
 //
+// `{right}` IS NOT A MODULE EITHER (#516): what follows it stands at the right edge
+// of the line that is typed on. Once, outside groups, and with one type of its own,
+// `{right::transient}` - gone from the line once it is accepted. A template is so
+// the whole prompt, and one without it has no right side.
+//
 // THE TYPE SLOT IS THE MODULE'S, AND THE SCANNER DOES NOT READ IT. It unescapes
 // the bytes and hands them to `module::parse`, which answers yes or no with the
 // byte to look at. That is why `{path:cyan:s}` and `{path:cyan:medum}` are told
@@ -513,7 +518,34 @@ enum class template_error : std::uint8_t {
 	bad_type,
 	literal_needs_text,
 	literal_takes_no_type,
+	right_in_group,
+	right_twice,
+	right_is_bare,
 };
+
+inline constexpr std::string_view kRightMarker = "right";
+inline constexpr std::string_view kTransientType = "transient";
+
+// Where a prompt's right side begins, as a step of its program, and whether an
+// accepted line loses it. `none` is a prompt without one.
+struct right_side {
+	static constexpr std::uint32_t none = static_cast<std::uint32_t>(-1);
+	std::uint32_t begin = none;
+	bool transient = false;
+};
+
+// The marker's rules, for a template and for typed segments. `bare`: no style, prefix
+// or postfix.
+[[nodiscard]] constexpr template_error check_right(bool in_group, bool seen, bool bare,
+                                                   std::string_view type) noexcept {
+	if (in_group)
+		return template_error::right_in_group;
+	if (seen)
+		return template_error::right_twice;
+	if (!bare)
+		return template_error::right_is_bare;
+	return type.empty() || type == kTransientType ? template_error::none : template_error::bad_type;
+}
 
 // The scan's answer. `error_at` is a byte offset INTO THE TEMPLATE and points at
 // the byte a user has to look at - the offending brace, colon, backslash, name,
@@ -594,6 +626,7 @@ constexpr void unescape_into(const template_slice& piece, Out& out) {
 //                     std::string_view prefix, std::string_view postfix);
 //   void on_open_group();
 //   void on_close_group();
+//   void on_right(bool transient);
 //
 // ONE HOOK FOR EVERY ELEMENT, because there is one element. A literal run, a
 // `{literal:…}` and a `{git:magenta:: on :}` all arrive through `on_placement`;
@@ -625,6 +658,7 @@ template <class Builder>
 	// seen at depth zero. No allocation, and the same code in both worlds.
 	std::size_t depth = 0;
 	std::size_t outermost_open_at = 0;
+	bool right_seen = false;
 	std::size_t i = 0;
 
 	// Reused across placements. Declared out here so a template with twenty
@@ -785,6 +819,23 @@ template <class Builder>
 			continue;
 		}
 
+		if (name == kRightMarker) {
+			const template_error why =
+				check_right(depth != 0, right_seen,
+			                style_slot.empty() && prefix.empty() && postfix.empty(), type_slot.raw);
+			if (why == template_error::bad_type) {
+				answer.subject = name;
+				answer.detail = " has no type";
+				return fail(why, type_slot.at, type_slot.raw);
+			}
+			if (why != template_error::none)
+				return fail(why, field[0].at, name);
+			right_seen = true;
+			build.on_right(!type_slot.empty());
+			i = k;
+			continue;
+		}
+
 		const module* core = build.resolve(name);
 		if (core == nullptr)
 			return fail(template_error::unknown_module, field[0].at, name);
@@ -832,6 +883,7 @@ struct template_validator {
 	                            std::string_view) const noexcept {}
 	constexpr void on_open_group() const noexcept {}
 	constexpr void on_close_group() const noexcept {}
+	constexpr void on_right(bool) const noexcept {}
 };
 
 // A template's structure, its styles and its built-in modules' type grammars,
@@ -893,6 +945,7 @@ struct measuring_policy {
 
 	constexpr void on_open_group() noexcept { ++counted.steps; }
 	constexpr void on_close_group() const noexcept {}
+	constexpr void on_right(bool) const noexcept {}
 };
 
 // Pass two: the steps themselves, into storage pass one sized.
@@ -956,6 +1009,9 @@ struct building_policy {
 		const std::size_t at = open[--depth];
 		made.steps[at].span = static_cast<std::uint32_t>(used_steps - at - 1);
 	}
+
+	// `compiled_template` has no place for one: a compiled default is a left prompt.
+	constexpr void on_right(bool) noexcept { overflowed = true; }
 };
 
 template <fixed_string Template>
@@ -1025,8 +1081,8 @@ inline constexpr auto kDefaultContinuation = compile<"> ">();
 // The engine
 // ---------------------------------------------------------------------------
 
-// §6.10's two v1 surfaces. The right prompt and the transient prompt are #156's
-// and arrive as new enumerators, which is why this is an enum and not a bool.
+// §6.10's two v1 surfaces. Each may have a right side (#516), which is part of its
+// program and no surface of its own.
 enum class surface_id : std::uint8_t {
 	left = 0,
 	continuation = 1,
@@ -1245,6 +1301,7 @@ public:
 		tl::vector<step> program;
 		tl::small_string arena;
 		tl::small_string text;
+		right_side right;
 		bool configured = false;
 		tl::small_string theme;
 		bool own_theme = false;
@@ -1286,6 +1343,10 @@ public:
 	bool render_late(const state& facts, std::uint8_t late);
 
 	[[nodiscard]] std::string_view output(surface_id which) const;
+	// What stands at the right edge, empty for a surface without a right side; and
+	// whether it goes from an accepted line.
+	[[nodiscard]] std::string_view right(surface_id which) const;
+	[[nodiscard]] bool right_transient(surface_id which) const { return at(which).right.transient; }
 
 	// The earliest armed deadline over both surfaces, as an absolute tick. Zero is
 	// NO TIMER AT ALL, not "now": an empty deadline list means a static prompt
@@ -1328,7 +1389,10 @@ private:
 		tl::vector<std::size_t> tops;   // step index of each top-level item
 		std::uint8_t needs = 0;         // `engine::needs`, this surface's part
 
+		// Both sides, the right one from `right_at`.
 		tl::small_string bytes;
+		right_side right;
+		std::size_t right_at = 0;
 
 		// The group the verb stream has open, as a step index.
 		std::size_t open = kNoGroup;
@@ -1398,7 +1462,8 @@ private:
 		element_status operator()(const placement& one, const state& facts, sink& into);
 	};
 
-	void adopt(surface& target, tl::vector<step>&& program, tl::small_string&& arena);
+	void adopt(surface& target, tl::vector<step>&& program, tl::small_string&& arena,
+	           right_side right);
 	void refit(surface& target);
 	[[nodiscard]] bytes intern(surface& target, std::string_view text);
 	[[nodiscard]] step& append_step(surface& target);

@@ -2186,4 +2186,116 @@ TEST(UiPromptWho, UserAndHostAndOnlyOverSsh) {
 	EXPECT_EQ(prompt::kModuleUser.needs(), 0);
 }
 
+
+// --- the right side (#516) --------------------------------------------------
+
+struct both_sides {
+	std::string left;
+	std::string right;
+	friend bool operator==(const both_sides&, const both_sides&) = default;
+	friend std::ostream& operator<<(std::ostream& out, const both_sides& one) {
+		return out << one.left << " | " << one.right;
+	}
+};
+
+both_sides sides_of(const engine& which, surface_id one = surface_id::left) {
+	return {std::string{which.output(one)}, std::string{which.right(one)}};
+}
+
+TEST(UiPromptRight, WhatFollowsTheMarkerIsTheRightSide) {
+	engine which;
+	lesh::tl::small_string error;
+	ASSERT_TRUE(which.set_template(surface_id::left, "{path}> {right}{status:red::x}( {path:cyan:short})", error)) << error;
+	prompt::state facts = quiet();
+	which.render_full(facts);
+	EXPECT_EQ(sides_of(which), (both_sides{"~/src> ", " \x1b[36msrc\x1b[0m"}));
+	EXPECT_FALSE(which.right_transient(surface_id::left));
+	facts.status = 2;
+	which.render_full(facts);
+	EXPECT_EQ(sides_of(which).right, "\x1b[31mx2\x1b[0m \x1b[36msrc\x1b[0m");
+	EXPECT_EQ(sides_of(which, surface_id::continuation), (both_sides{"> ", ""}));
+
+	// First, last and alone, and each surface its own.
+	const auto shows = [&](std::string_view text, const both_sides& expected) {
+		ASSERT_TRUE(which.set_template(surface_id::continuation, text, error)) << text << ": " << error;
+		which.render_full(facts);
+		EXPECT_EQ(sides_of(which, surface_id::continuation), expected) << text;
+	};
+	shows("{right}r", {"", "r"});
+	shows("l{right}", {"l", ""});
+	shows("{right}", {"", ""});
+	shows("l{right::transient}r", {"l", "r"});
+	EXPECT_TRUE(which.right_transient(surface_id::continuation));
+	EXPECT_FALSE(which.right_transient(surface_id::left));
+	// A prompt without one has none, whatever stood there.
+	shows("l", {"l", ""});
+	EXPECT_FALSE(which.right_transient(surface_id::continuation));
+	which.use_default(surface_id::left);
+	which.render_full(facts);
+	EXPECT_EQ(sides_of(which), (both_sides{"~/src> ", ""}));
+}
+
+TEST(UiPromptRight, TheMarkerStandsOnceAndBare) {
+	engine which;
+	lesh::tl::small_string error;
+	ASSERT_TRUE(which.set_template(surface_id::left, "a{right}b", error));
+	for (const auto& [text, said] : std::initializer_list<std::pair<const char*, const char*>>{
+			{"a( {right}b)", "right stands outside a group at byte 4"},
+			{"{right}b{right}", "right stands once at byte 9"},
+			{"{right:red}", "right takes no style and no text at byte 1"},
+			{"{right:::x}", "right takes no style and no text at byte 1"},
+			{"{right::::x}", "right takes no style and no text at byte 1"},
+			{"{right::once}", "right has no type 'once' at byte 8"}}) {
+		EXPECT_FALSE(which.set_template(surface_id::left, text, error)) << text;
+		EXPECT_EQ(error, said) << text;
+	}
+	which.render_full(quiet());
+	EXPECT_EQ(sides_of(which), (both_sides{"a", "b"}));
+	static_assert(prompt::validate_template("{path}{right::transient}{time}").ok);
+	static_assert(!prompt::validate_template("({right})").ok);
+}
+
+TEST(UiPromptRight, PlacementsAndASavedSurfaceHaveIt) {
+	engine which;
+	lesh_registry registry;
+	registry.host_prompt = &which;
+	const lesh_prompt_placement items[] = {
+		{ .module = "path" },
+		{ .module = "right", .options = { .type = "transient" } },
+		{ .module = "literal", .options = { .prefix = "r" } },
+	};
+	EXPECT_EQ(prompt::set_placements(&registry, LESH_PROMPT_LEFT, items), LESH_OK);
+	which.render_full(quiet());
+	EXPECT_EQ(sides_of(which), (both_sides{"~/src", "r"}));
+	EXPECT_TRUE(which.right_transient(surface_id::left));
+
+	engine::saved_surface saved = which.save(surface_id::left);
+	const lesh_prompt_placement styled[] = {{ .module = "right", .options = { .style = "red" } }};
+	EXPECT_EQ(prompt::set_placements(&registry, LESH_PROMPT_LEFT, styled), 1);
+	which.clear(surface_id::left);
+	which.render_full(quiet());
+	EXPECT_EQ(sides_of(which), (both_sides{"", ""}));
+	which.restore(std::move(saved));
+	which.render_full(quiet());
+	EXPECT_EQ(sides_of(which), (both_sides{"~/src", "r"}));
+	EXPECT_TRUE(which.right_transient(surface_id::left));
+}
+
+TEST(UiPromptRight, AClockOnTheRightTicksAlone) {
+	engine which;
+	lesh::tl::small_string error;
+	ASSERT_TRUE(which.set_template(surface_id::left, "{path}> {right}{time::24hs}", error)) << error;
+	EXPECT_NE(which.needs() & prompt::need_clock, 0);
+	prompt::state facts = quiet();
+	facts.tick = 1000;
+	facts.hours = 9;
+	which.render_full(facts);
+	EXPECT_EQ(sides_of(which), (both_sides{"~/src> ", "09:00:00"}));
+	facts.tick = which.next_wake();
+	ASSERT_NE(facts.tick, 0u);
+	facts.seconds = 1;
+	EXPECT_TRUE(which.render_tick(facts));
+	EXPECT_EQ(sides_of(which), (both_sides{"~/src> ", "09:00:01"}));
+}
+
 } // namespace

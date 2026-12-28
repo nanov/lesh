@@ -13,9 +13,11 @@
 #include "ui/lua_prompt_verbs.h"
 #include "ui/prompt/themes.h"
 #include "ui/prompt_facts.h"
+#include "substrate/measure.h"
 #include "ui/virtual_clock.h"
 
 #include <algorithm>
+#include <charconv>
 #include <sys/stat.h>
 
 namespace lesh::ui {
@@ -38,7 +40,25 @@ void draw(const runtime::shell_state& live, prompt::engine& engine, tl::small_st
 	};
 	facts.getvar_ctx = &live;
 	engine.render_full(facts.view());
-	out += engine.output(prompt::surface_id::left);
+	const std::string_view left = engine.output(prompt::surface_id::left);
+	const std::string_view right = engine.right(prompt::surface_id::left);
+	out += left;
+	// The right side where a prompt has it, one column short of the edge.
+	if (!right.empty()) {
+		std::string_view columns;
+		std::size_t edge = 80;
+		if (live.lookup("COLUMNS", columns)) {
+			std::size_t said = 0;
+			if (std::from_chars(columns.data(), columns.data() + columns.size(), said).ec == std::errc{} && said != 0)
+				edge = said;
+		}
+		const std::string_view last = left.substr(left.rfind('\n') + 1);
+		const std::size_t taken = static_cast<std::size_t>(grapheme::display_width(last) + grapheme::display_width(right)) + 1;
+		if (taken < edge) {
+			out.append(edge - taken, ' ');
+			out += right;
+		}
+	}
 	out += '\n';
 }
 

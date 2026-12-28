@@ -106,8 +106,8 @@ extern "C" {
 #define LESH_PROMPT_PENDING 2
 #define LESH_PROMPT_NEUTRAL 3
 
-/* The surfaces v1 has. The right prompt and the transient prompt are #156's and
- * arrive as new constants. */
+/* The surfaces v1 has. A right side is part of its surface (#516): the items
+ * behind one whose module is "right". */
 #define LESH_PROMPT_LEFT 0u
 #define LESH_PROMPT_CONTINUATION 1u
 

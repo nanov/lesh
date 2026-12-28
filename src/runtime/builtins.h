@@ -792,8 +792,8 @@ public:
 	prompt_console(const prompt_console&) = delete;
 	prompt_console& operator=(const prompt_console&) = delete;
 
-	// Which prompt is being configured. §6.10's two v1 surfaces; the right and
-	// transient prompts are #156's and arrive as new enumerators. It mirrors
+	// Which prompt is being configured. §6.10's two v1 surfaces, each with its right
+	// side in its own template (#516). It mirrors
 	// leshper's own `surface_id` and is deliberately a SECOND enum rather than a
 	// shared one - a shared one would be a header of leshper's included here,
 	// which is the link the whole arrangement exists to avoid.

@@ -450,6 +450,43 @@ TEST_F(LuaPrompt, ATypedPromptRendersAsItsTemplateDoes) {
 	EXPECT_NE(typed.find(">"), std::string::npos) << typed;
 }
 
+// #516: `P.right()` is `{right}`.
+TEST_F(LuaPrompt, WhatFollowsRightStandsAtTheRightEdge) {
+	ASSERT_TRUE(run("local P, S = lesh.prompt, lesh.styles\n"
+	                "P.set(P(P.path(), '> ', P.right(), P.char('r', 'R', S.red), P.group(' (', P.path(), ')')),\n"
+	                "      P('> ', P.right({ type = 'transient' }), 'more'))")) << lua.last_error();
+	const std::string left = render();
+	const std::string right{engine.right(prompt::surface_id::left)};
+	EXPECT_EQ(left, "~/src> ");
+	EXPECT_EQ(right, engine.right(prompt::surface_id::left));
+	EXPECT_NE(right.find(" (~/src)"), std::string::npos) << right;
+	EXPECT_FALSE(engine.right_transient(prompt::surface_id::left));
+	EXPECT_TRUE(engine.right_transient(prompt::surface_id::continuation));
+	EXPECT_EQ(engine.right(prompt::surface_id::continuation), "more");
+	ASSERT_TRUE(run("lesh.prompt.set('{path}> {right}{char:red:r R}( \\\\({path}\\\\))', '> {right::transient}more')"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), left);
+	EXPECT_EQ(engine.right(prompt::surface_id::left), right);
+
+	const struct {
+		const char* code;
+		const char* message;
+	} wrong[] = {
+		{"P.set(P('a', P.group(P.right())))", "right stands outside a group"},
+		{"P.set(P(P.right(), P.right()))", "right stands once"},
+		{"P.set(P(P.right({ prefix = 'x' })))", "right takes no style and no text"},
+		{"P.set(P(P.right({ failed = 'red' })))", "right takes no style and no text"},
+		{"P.set(P(P.right({ type = 'once' })))", "right has no type 'once'"},
+		{"P.right('red')", "lesh.prompt.right: options must be a table, not string"},
+		{"P.module('right', function() end)", "right is the name of the prompt's right side"},
+	};
+	for (const auto& one : wrong) {
+		EXPECT_FALSE(run(std::string{"local P = lesh.prompt\n"} + one.code)) << one.code;
+		EXPECT_NE(lua.last_error().find(one.message), std::string::npos) << one.code << ": " << lua.last_error();
+	}
+	EXPECT_EQ(render(), left) << "nothing applied";
+}
+
 TEST_F(LuaPrompt, AGroupHidesWhenItsChildrenDo) {
 	ASSERT_TRUE(run("local P = lesh.prompt\n"
 	                "P.set(P('a', P.group(' (', P.env('NOPE_UNSET'), ')'), 'b'))"))

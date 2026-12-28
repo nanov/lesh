@@ -51,7 +51,7 @@ std::string drawn(engine& which, int status = 0) {
 	facts.minutes = 5;
 	facts.getvar = &known_variable;
 	which.render_full(facts);
-	return std::string{which.output(surface_id::left)} + "|"
+	return std::string{which.output(surface_id::left)} + std::string{which.right(surface_id::left)} + "|"
 	     + std::string{which.output(surface_id::continuation)};
 }
 
@@ -111,7 +111,7 @@ TEST_F(LuaPromptPreset, TheThemesShowTheMarkAndTheFailure) {
 	                        look{"ys", "\n<1;34># <36>ann @ <32>box in <1;33>~/src/lesh on git:<36>topic<32> o [09:05]\n<1;31>$ ",
 	                             "\n<1;34># <36>ann @ <32>box in <1;33>~/src/lesh on git:<36>topic<31> x [09:05] C:<31>3\n<1;31>$ "},
 	                        look{"bira", "╭─<1;32>ann@<1;32>box <1;34>~/src/lesh <33>‹<33>topic<33>›\n╰─<1>$ ",
-	                             "╭─<1;32>ann@<1;32>box <1;34>~/src/lesh <33>‹<33>topic<31>●<33>›\n╰─<1>$ "},
+	                             "╭─<1;32>ann@<1;32>box <1;34>~/src/lesh <33>‹<33>topic<31>●<33>›\n╰─<1>$ | <31>3 ↵"},
 	                        look{"avit", "\n<1;34>~/src/lesh<32> topic<32> ✔\n▶ ",
 	                             "\n<1;34>~/src/lesh<32> topic<31> ✗\n<31>▶ "},
 	                        look{"candy", "<1;32>ann@<1;32>box <34>[09:05] [~/src/lesh] <32>[<32>topic<32>]\n<34>-> <1;34>% ",
@@ -129,6 +129,8 @@ TEST_F(LuaPromptPreset, TheThemesShowTheMarkAndTheFailure) {
 		const auto look_of = [&] {
 			prompts.render_full(facts);
 			std::string text{std::string_view{prompts.output(surface_id::left)}};
+			if (const std::string_view right{prompts.right(surface_id::left)}; !right.empty())
+				text.append("| ").append(right);
 			for (std::size_t at; (at = text.find("\x1b[0m")) != std::string::npos;)
 				text.erase(at, 4);
 			for (std::size_t at; (at = text.find("\x1b[")) != std::string::npos;) {
@@ -304,6 +306,29 @@ TEST_F(LuaPromptPreset, WithoutALineEditorItSaysSo) {
 		<< lua.last_error();
 }
 
+// A right side is a part of the prompt (#516): a theme brings its own or takes it off.
+TEST_F(LuaPromptPreset, AThemeWithoutARightSideTakesItOff) {
+	const auto right = [&] {
+		(void)drawn(prompts);
+		return std::string{prompts.right(surface_id::left)};
+	};
+	ASSERT_TRUE(run("lesh.prompt.set('> {right}old')")) << lua.last_error();
+	EXPECT_EQ(right(), "old");
+	ASSERT_TRUE(run("lesh.prompt.preset('candy')")) << lua.last_error();
+	EXPECT_EQ(right(), "");
+	theme("text", "return '> {right::transient}new'");
+	theme("typed", "local P = lesh.prompt\nreturn P('> ', P.right({ type = 'transient' }), P.text('built'))");
+	ASSERT_TRUE(run("lesh.prompt.preset('text')")) << lua.last_error();
+	EXPECT_EQ(right(), "new");
+	EXPECT_TRUE(prompts.right_transient(surface_id::left));
+	ASSERT_TRUE(run("lesh.prompt.preset('typed')")) << lua.last_error();
+	EXPECT_EQ(right(), "built");
+	EXPECT_TRUE(prompts.right_transient(surface_id::left));
+	ASSERT_TRUE(run("lesh.prompt.set('> ')")) << lua.last_error();
+	EXPECT_EQ(right(), "");
+	EXPECT_FALSE(prompts.right_transient(surface_id::left));
+}
+
 TEST_F(LuaPromptPreset, AReloadThatFailsPutsTheThemeBack) {
 	const auto init = [&](std::string_view code) {
 		std::filesystem::create_directories(dir.file("config/lesh"));
@@ -367,13 +392,13 @@ TEST_F(UiPromptThemes, TheListHasTheShippedOnesAndTheUsers) {
 	          "  lesh          the default: the folder and >\n"
 	          "  robbyrussell  an arrow, red after a failure, the folder's name and the git branch\n"
 	          "  ys            who, where, branch, time and exit status, then $ on a line of its own\n"
-	          "  bira          two lines in a frame: who, where and the branch, then $\n"
+	          "  bira          two lines in a frame: who, where, branch; a failure on the right\n"
 	          "  avit          the folder and the branch, then an arrow on a line of its own\n"
 	          "  candy         who, the time, where and the branch, then -> %\n");
 	config("prompts/zed.lua", "return '> '");
 	config("prompts/bira.lua", "return '> '");
 	const std::string list = command("leshper prompt");
-	EXPECT_NE(list.find("  bira          two lines in a frame: who, where and the branch, then $"
+	EXPECT_NE(list.find("  bira          two lines in a frame: who, where, branch; a failure on the right"
 	                    " (your file of this name wins)\n"), std::string::npos) << list;
 	EXPECT_TRUE(list.ends_with("  bira          ~/.config/lesh/prompts/bira.lua\n"
 	                           "  zed           ~/.config/lesh/prompts/zed.lua\n")) << list;
@@ -394,6 +419,14 @@ TEST_F(UiPromptThemes, AThemeIsDrawnForTheCurrentFolder) {
 	config("prompts/bira.lua", "return 'mine {path::short}> '");
 	EXPECT_EQ(shown("bira"), "mine site> \n");
 	EXPECT_FALSE(std::filesystem::exists(dir.file("cache"))) << "it writes no bytecode";
+}
+
+TEST_F(UiPromptThemes, TheRightSideStandsAtTheEdge) {
+	config("prompts/right.lua", "return 'top\\n> {right}[r]'");
+	ASSERT_EQ(executor.run_input("COLUMNS=20"), 0);
+	EXPECT_EQ(shown("right"), "top\n>               [r]\n");
+	ASSERT_EQ(executor.run_input("COLUMNS=6"), 0);
+	EXPECT_EQ(shown("right"), "top\n> \n") << "no room";
 }
 
 TEST_F(UiPromptThemes, ShowingOneChangesNothing) {
