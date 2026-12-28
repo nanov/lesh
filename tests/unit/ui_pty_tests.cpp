@@ -13061,6 +13061,10 @@ TEST(UiPtyExecution, TheWordKeysAndTheLastWordOfTheCommandBefore) {
 		// But not after something typed and deleted, the word itself killed and put
 		// back, or the cursor gone and come again: zsh 5.9 goes on from there.
 		shell.type("true w1\rtrue w2\rtrue w3\rtrue w4\r");
+		// At the prompt after the tenth command: while one runs the terminal edits
+		// lines itself, and its own Ctrl-W takes both words of the next line away.
+		ASSERT_TRUE(shell.wait_for("\x1b]133;D", 10)) << where << shell.seen();
+		ASSERT_TRUE(shell.wait_until_editing()) << where << shell.seen();
 		shell.type("echo go \x1b.q\x7f\x1b.\x17\x19\x1b.\x02\x06\x1b.-on\r");
 		ASSERT_TRUE(shell.wait_for("go w1-on")) << where << shell.seen();
 		// The next line starts anew, with the same word in the same place too.
