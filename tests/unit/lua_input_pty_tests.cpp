@@ -80,8 +80,8 @@ public:
 	void type(std::string_view keys) const { ASSERT_EQ(::write(_master, keys.data(), keys.size()), ssize_t(keys.size())); }
 
 	template <typename Done>
-	[[nodiscard]] bool until(Done done) {
-		const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+	[[nodiscard]] bool until(Done done, std::chrono::milliseconds patience = std::chrono::seconds{20}) {
+		const auto limit = std::chrono::steady_clock::now() + patience;
 		for (;;) {
 			char block[4096];
 			for (ssize_t n; (n = ::read(_master, block, sizeof block)) > 0;)
@@ -103,11 +103,18 @@ public:
 		});
 	}
 	// The editor has the terminal in raw mode, a command in the line mode.
-	[[nodiscard]] bool editing(bool raw = true) {
+	[[nodiscard]] bool editing(bool raw = true, std::chrono::milliseconds patience = std::chrono::seconds{20}) {
 		return until([&] {
 			struct termios now {};
 			return ::tcgetattr(_master, &now) == 0 && ((now.c_lflag & ICANON) == 0) == raw;
-		});
+		}, patience);
+	}
+	// Ctrl-C, and again each second the prompt has not come back, `presses` times
+	// at most. A press that comes late finds an empty line at the prompt.
+	void interrupt(int presses) {
+		do
+			type("\x03");
+		while (--presses > 0 && !editing(true, std::chrono::seconds{1}));
 	}
 	// Runs `line` at a prompt, and waits for `text`, which the line must not hold.
 	[[nodiscard]] bool run(std::string_view line, std::string_view text) {
@@ -297,7 +304,12 @@ TEST(LuaLoopPty, CtrlCEndsABuiltin) {
 			ASSERT_TRUE(shell.run(line + "; echo not''-reached", "spinning ")) << shell.seen();
 			ASSERT_TRUE(shell.editing(false)) << shell.seen();
 			std::this_thread::sleep_for(std::chrono::milliseconds{50});
-			shell.type("\x03");
+			// ONE PRESS ENDS A LINE, but for the one that starts a command after another.
+			// Each has the terminal in a group of its own, and a Ctrl-C between its
+			// exit and the shell's taking the terminal back is sent to that group,
+			// where only a zombie is left: nobody gets it. zsh loses about as many in
+			// `while true; do sh -c :; done`, 4 in 100.
+			shell.interrupt(line == "command='sh -c :'; commands" ? 5 : 1);
 			const std::string tag = std::to_string(++n) + "=";
 			ASSERT_TRUE(shell.run("echo aft''er" + tag + "$?", "after" + tag + "130")) << shell.seen();
 		}
