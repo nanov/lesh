@@ -103,6 +103,65 @@ TEST_F(LuaPromptPreset, EveryShippedThemeIsWhatSetMakesOfItsText) {
 	EXPECT_FALSE(std::filesystem::exists(dir.file("cache"))) << "a shipped theme is no file";
 }
 
+// Each theme in a repository, as text: clean, then changed and after a failure.
+TEST_F(LuaPromptPreset, TheThemesShowTheMarkAndTheFailure) {
+	struct look { const char* name; const char* clean; const char* changed; };
+	for (const look& one : {look{"robbyrussell", "<1;32>➜  <1;36>lesh <1;34>git:(<1;31>topic<1;34>) ",
+	                             "<1;31>➜  <1;36>lesh <1;34>git:(<1;31>topic<1;34>)<1;33> ✗ "},
+	                        look{"ys", "\n<1;34># <36>ann @ <32>box in <1;33>~/src/lesh on git:<36>topic<32> o [09:05]\n<1;31>$ ",
+	                             "\n<1;34># <36>ann @ <32>box in <1;33>~/src/lesh on git:<36>topic<31> x [09:05] C:<31>3\n<1;31>$ "},
+	                        look{"bira", "╭─<1;32>ann@<1;32>box <1;34>~/src/lesh <33>‹<33>topic<33>›\n╰─<1>$ ",
+	                             "╭─<1;32>ann@<1;32>box <1;34>~/src/lesh <33>‹<33>topic<31>●<33>›\n╰─<1>$ "},
+	                        look{"avit", "\n<1;34>~/src/lesh<32> topic<32> ✔\n▶ ",
+	                             "\n<1;34>~/src/lesh<32> topic<31> ✗\n<31>▶ "},
+	                        look{"candy", "<1;32>ann@<1;32>box <34>[09:05] [~/src/lesh] <32>[<32>topic<32>]\n<34>-> <1;34>% ",
+	                             "<1;32>ann@<1;32>box <34>[09:05] [~/src/lesh] <32>[<32>topic<31> *<32>]\n<34>-> <1;34>% "}}) {
+		ASSERT_TRUE(run("lesh.prompt.module('git', function() return 'topic' end) lesh.prompt.preset('"
+		                + std::string{one.name} + "')")) << lua.last_error();
+		lesh::ui::prompt::state facts;
+		facts.pwd = "/home/ann/src/lesh";
+		facts.home = "/home/ann";
+		facts.host = "box";
+		facts.hours = 9;
+		facts.minutes = 5;
+		facts.getvar = &known_variable;
+		facts.git.known = true;
+		const auto look_of = [&] {
+			prompts.render_full(facts);
+			std::string text{std::string_view{prompts.output(surface_id::left)}};
+			for (std::size_t at; (at = text.find("\x1b[0m")) != std::string::npos;)
+				text.erase(at, 4);
+			for (std::size_t at; (at = text.find("\x1b[")) != std::string::npos;) {
+				text[text.find('m', at)] = '>';
+				text.replace(at, 2, "<");
+			}
+			return text;
+		};
+		EXPECT_EQ(look_of(), one.clean) << one.name;
+		facts.git.changed = true;
+		facts.status = 3;
+		EXPECT_EQ(look_of(), one.changed) << one.name;
+	}
+}
+
+TEST_F(LuaPromptPreset, FailedIsTheStyleAfterAFailure) {
+	ASSERT_TRUE(run(R"(local P, S = lesh.prompt, lesh.styles
+		P.set(P(P.literal('x', S.green, { failed = S.red }), P.path(S.cyan, { failed = 'red.bold' }),
+		        P.group(P.env('USER', nil, { failed = S.red, prefix = '@' })),
+		        P.char('>', '#', S.blue, { failed = S.red }), P.char('>', nil, nil, { failed = S.red })))
+	)")) << lua.last_error();
+	const std::string mark = ::geteuid() == 0 ? "#" : ">";
+	EXPECT_EQ(drawn(prompts), "\x1b[32mx\x1b[0m\x1b[36m~/src/lesh\x1b[0m@ann\x1b[34m" + mark + "\x1b[0m>|> ");
+	EXPECT_EQ(drawn(prompts, 1), "\x1b[31mx\x1b[0m\x1b[1;31m~/src/lesh\x1b[0m\x1b[31m@ann\x1b[0m\x1b[31m" + mark
+	                                 + "\x1b[0m\x1b[31m>\x1b[0m|> ");
+	// A record written before has none left in its slots.
+	ASSERT_TRUE(run("local P = lesh.prompt P.set(P(P.literal('x'), P.char('>'), P.path(nil, { type = 'short' })))"))
+		<< lua.last_error();
+	EXPECT_EQ(drawn(prompts, 1), "x>lesh|> ");
+	EXPECT_NE(error_of("lesh.prompt.path(nil, { failed = 'rde' })"), "<no error>");
+	EXPECT_NE(error_of("lesh.prompt.char('>', '#', nil, 'red')").find("options must be a table"), std::string::npos);
+}
+
 TEST_F(LuaPromptPreset, LeshIsThePromptWithoutAConfiguration) {
 	engine untouched;
 	const std::string before = drawn(untouched);
@@ -306,7 +365,7 @@ protected:
 TEST_F(UiPromptThemes, TheListHasTheShippedOnesAndTheUsers) {
 	EXPECT_EQ(command("leshper prompt"),
 	          "  lesh          the default: the folder and >\n"
-	          "  robbyrussell  an arrow, the folder's name and the git branch\n"
+	          "  robbyrussell  an arrow, red after a failure, the folder's name and the git branch\n"
 	          "  ys            who, where, branch, time and exit status, then $ on a line of its own\n"
 	          "  bira          two lines in a frame: who, where and the branch, then $\n"
 	          "  avit          the folder and the branch, then an arrow on a line of its own\n"
@@ -325,8 +384,11 @@ TEST_F(UiPromptThemes, AThemeIsDrawnForTheCurrentFolder) {
 	EXPECT_EQ(shown("robbyrussell"),
 	          "\x1b[1;32m➜\x1b[0m  \x1b[1;36msite\x1b[0m \x1b[1;34mgit:(\x1b[0m\x1b[1;31mtopic\x1b[0m"
 	          "\x1b[1;34m)\x1b[0m \n");
-	EXPECT_EQ(shown("bira"), "╭─\x1b[1;32mann@\x1b[0m\x1b[1;32mbox\x1b[0m \x1b[1;34m~/work/site\x1b[0m"
-	                         "\x1b[33m ‹topic›\x1b[0m\n╰─\x1b[1m$\x1b[0m \n");
+	char host[256] = {};
+	ASSERT_EQ(::gethostname(host, sizeof host - 1), 0);
+	const std::string box = std::string{host}.substr(0, std::string{host}.find('.'));
+	EXPECT_EQ(shown("bira"), "╭─\x1b[1;32mann@\x1b[0m\x1b[1;32m" + box + "\x1b[0m \x1b[1;34m~/work/site\x1b[0m"
+	                         " \x1b[33m‹\x1b[0m\x1b[33mtopic\x1b[0m\x1b[33m›\x1b[0m\n╰─\x1b[1m$\x1b[0m \n");
 	EXPECT_EQ(shown("avit"), "\n\x1b[1;34m~/work/site\x1b[0m\x1b[32m topic\x1b[0m\n▶ \n");
 	EXPECT_EQ(command("(exit 4); leshper prompt ys").find(" C:\x1b[31m4\x1b[0m\n") == std::string::npos, false);
 	config("prompts/bira.lua", "return 'mine {path::short}> '");

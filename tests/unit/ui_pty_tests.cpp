@@ -1203,11 +1203,231 @@ TEST_P(UiPtyPromptTheme, TheFirstPromptIsTheThemes) {
 INSTANTIATE_TEST_SUITE_P(
 	Shipped, UiPtyPromptTheme,
 	::testing::Values(std::pair{"lesh", "~/work/site>"}, std::pair{"robbyrussell", "➜  site git:(topic)"},
-                      std::pair{"ys", "# ann @ |in ~/work/site on git:topic [|:|]|$"},
+                      std::pair{"ys", "# ann @ | in ~/work/site on git:topic [|:|]|$"},
                       std::pair{"bira", "╭─ann@|~/work/site ‹topic›|╰─$"},
                       std::pair{"avit", "~/work/site topic|▶"},
                       std::pair{"candy", "ann@|[|:|] [~/work/site] [topic]|-> %"}),
 	[](const auto& one) { return std::string{one.param.first}; });
+
+// #515: the prompt's marks, in a real repository and with a git whose `status`
+// waits for the test. `MARK` stands for uncommitted changes, `CLEAN` for none.
+constexpr const char* kGitMarkModes[] = {nullptr, "inline"};
+
+struct marked_repository {
+	explicit marked_repository(std::string_view rc = "") : home{rc} {
+		std::filesystem::create_directories(home.path() + "/bin");
+		std::filesystem::create_directories(home.path() + "/none");
+		std::ofstream{home.path() + "/.gitconfig"} << "[user]\n\tname = a\n\temail = a@a\n[init]\n\tdefaultBranch = main\n";
+		EXPECT_EQ(::mkfifo((home.path() + "/gate").c_str(), 0600), 0);
+		gate = ::open((home.path() + "/gate").c_str(), O_RDWR | O_CLOEXEC);
+		std::string real;
+		std::istringstream parts{::getenv("PATH")};
+		for (std::string one; real.empty() && std::getline(parts, one, ':');)
+			if (!one.empty() && one.front() == '/' && ::access((one + "/git").c_str(), X_OK) == 0)
+				real = one + "/git";
+		const std::string git = home.path() + "/bin/git";
+		std::ofstream{git} << "#!/bin/sh\ncase \"$*\" in *' status '*) echo $$ >>'" << home.path()
+		                   << "/asked'; read go <'" << home.path() << "/gate';; esac\nexec '" << real << "' \"$@\"\n";
+		std::filesystem::permissions(git, std::filesystem::perms::owner_all);
+		EXPECT_EQ(std::system(("env -i PATH=/usr/bin:/bin HOME='" + home.path() + "' GIT_CONFIG_NOSYSTEM=1 GIT='"
+		                       + real + "' /bin/sh -c 'mkdir \"$HOME/repo\" && cd \"$HOME/repo\" && \"$GIT\" init -q && "
+		                         "echo one >file && echo one >aa1 && echo one >aa2 && \"$GIT\" add . && "
+		                         "\"$GIT\" commit -qm one'").c_str()), 0);
+		home.write_config("init.lua", "lesh.prompt.set('{git_dirty::MARK}{git_clean::CLEAN}> ', 'more> ')\n");
+		env.emplace(std::vector<std::pair<std::string, std::string>>{
+			{"PATH", home.path() + "/bin:/usr/bin:/bin"}, {"GIT_CONFIG_NOSYSTEM", "1"}});
+	}
+	~marked_repository() { ::close(gate); }
+	// One `git status` goes on.
+	void open_the_gate() const { EXPECT_EQ(::write(gate, "go\n", 3), 3); }
+	[[nodiscard]] std::size_t asked() const {
+		std::ifstream in{home.path() + "/asked"};
+		return static_cast<std::size_t>(std::count(std::istreambuf_iterator<char>{in}, {}, '\n'));
+	}
+	// Until `times` of them wait at the gate or have been stopped there.
+	[[nodiscard]] bool wait_until_asked(shell_on_a_pty& shell, std::size_t times) const {
+		for (int i = 0; i < 1000 && asked() < times; ++i)
+			shell.drain_for(std::chrono::milliseconds{10});
+		return asked() == times;
+	}
+	scratch_home home;
+	std::optional<terminal_env_scope> env;
+	int gate = -1;
+};
+
+// What the terminal shows on its last line is hard to tell from the bytes of small
+// repaints, so the text a prompt is drawn with is looked for behind `from`.
+[[nodiscard]] bool wait_behind(shell_on_a_pty& shell, std::size_t from, std::string_view text) {
+	for (int i = 0; i < 1000; ++i) {
+		if (shell.uncoloured().find(text, from) != std::string::npos)
+			return true;
+		shell.drain_for(std::chrono::milliseconds{10});
+	}
+	return false;
+}
+
+TEST(UiPtyGitMarks, TheMarkComesWhileTypingAndGoesAfterACommit) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in;
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/repo\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, 1)) << shell.seen();
+		in.open_the_gate();
+		ASSERT_TRUE(shell.wait_for_uncoloured("CLEAN>")) << shell.seen();
+
+		// The last answer stands until the next one, and that comes under a text.
+		std::size_t from = shell.uncoloured().size();
+		shell.type("echo two >file\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, 2)) << shell.seen();
+		EXPECT_TRUE(wait_behind(shell, from, "CLEAN>")) << shell.seen();
+		shell.type("echo typ''ed");
+		in.open_the_gate();
+		EXPECT_TRUE(wait_behind(shell, from, "MARK> echo typ''ed")) << shell.seen();
+
+		// Over a text of several lines, with the cursor on the last.
+		shell.type("\r");
+		ASSERT_TRUE(shell.wait_for("typed")) << shell.seen();
+		ASSERT_TRUE(in.wait_until_asked(shell, 3)) << shell.seen();
+		shell.type("for i in 1 2\rdo echo v$i\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("more>")) << shell.seen();
+		in.open_the_gate();
+		shell.type("done\r");
+		ASSERT_TRUE(shell.wait_for("v2")) << shell.seen();
+		ASSERT_TRUE(in.wait_until_asked(shell, 4)) << shell.seen();
+
+		// And with a list open.
+		in.open_the_gate();
+		shell.drain_for(std::chrono::milliseconds{50});
+		shell.type("git commit -qam two\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, 5)) << shell.seen();
+		shell.type("cat aa\t");
+		ASSERT_TRUE(shell.wait_for_uncoloured("aa2")) << shell.seen();
+		from = shell.uncoloured().size();
+		in.open_the_gate();
+		EXPECT_TRUE(wait_behind(shell, from, "CLEAN>")) << shell.seen();
+		EXPECT_EQ(in.asked(), 5u);
+	}
+}
+
+TEST(UiPtyGitMarks, ASlowGitDelaysNothingAndNothingOfItRemains) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in;
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/repo\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, 1)) << shell.seen();
+		// Nobody opens the gate: git says nothing, and each line runs at once. Under a
+		// question of `prompt_git::k_seconds` each, waiting for them would take 15 s.
+		const auto began = awake_clock::now();
+		for (int i = 0; i < 20; ++i)
+			shell.type("\r");
+		for (std::size_t i = 0; i < 3; ++i) {
+			const std::size_t before = in.asked();
+			shell.type("echo ran-$((" + std::to_string(i) + " + 40))\r");
+			ASSERT_TRUE(shell.wait_for("ran-4" + std::to_string(i))) << shell.seen();
+			for (int turns = 0; turns < 1000 && in.asked() == before; ++turns)
+				shell.drain_for(std::chrono::milliseconds{5});
+		}
+		EXPECT_LT(awake_clock::now() - began, std::chrono::seconds{10});
+		// One question at a time, and Ctrl-C still gives the line up.
+		const auto programs = [&] {
+			return std::ranges::count_if(session_members(shell.child()),
+			                             [&](pid_t pid) { return pid != shell.child(); });
+		};
+		EXPECT_LE(programs(), 1);
+		shell.type("echo not''-run\x03");
+		shell.type("echo after-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("after-2")) << shell.seen();
+		EXPECT_EQ(shell.count_of("not-run"), 0u);
+		// Out of the repository there is no question, and the last is gone.
+		shell.type("cd ~/none; echo out-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("out-2")) << shell.seen();
+		const std::size_t asked = in.asked();
+		for (int i = 0; i < 1000 && programs() != 0; ++i)
+			shell.drain_for(std::chrono::milliseconds{5});
+		EXPECT_EQ(programs(), 0);
+		shell.type("cd ~/repo\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, asked + 1)) << shell.seen();
+		const pid_t session = shell.child();
+		shell.type("exit 3\r");
+		const std::optional<int> status = shell.reap();
+		ASSERT_TRUE(status.has_value()) << shell.seen();
+		EXPECT_EQ(WEXITSTATUS(*status), 3);
+		for (int i = 0; i < 1000 && !session_members(session).empty(); ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds{5});
+		EXPECT_TRUE(session_members(session).empty()) << "git outlived the shell";
+	}
+}
+
+TEST(UiPtyGitMarks, JobsWaitAndAChldTrapSeeNothingOfIt) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in{"trap 'echo tra''pped' CHLD; trap 'echo us''r1' USR1\n"};
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/repo\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, 1)) << shell.seen();
+		in.open_the_gate();
+		ASSERT_TRUE(shell.wait_for_uncoloured("CLEAN>")) << shell.seen();
+		// One that has ended, one that is stopped by the line, one that still runs.
+		shell.type("jobs; echo last-$! -no; (exit 7)\r");
+		ASSERT_TRUE(shell.wait_for("last-0 -no")) << shell.seen();
+		ASSERT_TRUE(in.wait_until_asked(shell, 2)) << shell.seen();
+		shell.type("echo st-$?; wait; echo waited-$?\r");
+		ASSERT_TRUE(shell.wait_for("st-7")) << shell.seen();
+		ASSERT_TRUE(shell.wait_for("waited-0")) << shell.seen();
+		EXPECT_LE(shell.count_of("trapped"), 1u) << "only the ( ) was a child of the user's: " << shell.seen();
+		const std::size_t before = shell.count_of("trapped");
+		ASSERT_TRUE(in.wait_until_asked(shell, 3)) << shell.seen();
+		in.open_the_gate();
+		shell.drain_for(std::chrono::milliseconds{200});
+		shell.type(":\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, 4)) << shell.seen();
+		shell.type("echo end-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("end-2")) << shell.seen();
+		EXPECT_EQ(shell.count_of("trapped"), before) << shell.seen();
+		// Nor when another trap runs at the prompt while git is asked.
+		ASSERT_TRUE(in.wait_until_asked(shell, 5)) << shell.seen();
+		ASSERT_EQ(::kill(shell.child(), SIGUSR1), 0);
+		ASSERT_TRUE(shell.wait_for("usr1")) << shell.seen();
+		shell.drain_for(std::chrono::milliseconds{100});
+		EXPECT_EQ(shell.count_of("trapped"), before) << shell.seen();
+		// The trap is there for what is the user's.
+		shell.type("/usr/bin/true; echo one-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("one-2")) << shell.seen();
+		EXPECT_EQ(shell.count_of("trapped"), before + 1) << shell.seen();
+		shell.type("sleep 0.2 &\r");
+		ASSERT_TRUE(shell.wait_for("trapped", before + 2)) << shell.seen();
+	}
+}
+
+TEST(UiPtyGitMarks, AWidgetThatRunsAProgramIsAskedAfter) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in{"change() { /usr/bin/touch new; }; zle -N change; bindkey '^X^X' change\n"
+		                           "nothing() { :; }; zle -N nothing; bindkey '^X^N' nothing\n"};
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/repo\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, 1)) << shell.seen();
+		in.open_the_gate();
+		ASSERT_TRUE(shell.wait_for_uncoloured("CLEAN>")) << shell.seen();
+		shell.type("abc\x18\x0e");
+		shell.drain_for(std::chrono::milliseconds{200});
+		EXPECT_EQ(in.asked(), 1u) << "a widget that ran no program";
+		shell.type("\x18\x18");
+		ASSERT_TRUE(in.wait_until_asked(shell, 2)) << shell.seen();
+		in.open_the_gate();
+		EXPECT_TRUE(shell.wait_for_uncoloured("MARK> abc")) << shell.seen();
+	}
+}
 
 TEST(UiPty, AThemeOfTheUsersIsFoundUnderXdgConfigHomeAndSetWinsOverIt) {
 	const scratch_home home{""};

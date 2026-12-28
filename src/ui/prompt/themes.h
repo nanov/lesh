@@ -29,7 +29,7 @@ consteval void put_text(char (&into)[N], std::string_view from) {
 struct shipped_theme {
 	char name[16]{};
 	char about[72]{};
-	char main[176]{};
+	char main[320]{};
 
 	consteval shipped_theme(std::string_view named, std::string_view says, std::string_view text) {
 		put_text(name, named);
@@ -41,16 +41,16 @@ struct shipped_theme {
 inline constexpr shipped_theme kShippedThemes[] = {
 	// The prompt of a shell without a configuration, from the text it is compiled from.
 	{"lesh", "the default: the folder and >", kDefaultLeftTemplate},
-	{"robbyrussell", "an arrow, the folder's name and the git branch",
-	 R"({literal:green.bold::➜}  {path:cyan.bold:short}( {literal:blue.bold::git\:\(}{git:red.bold}{literal:blue.bold::\)}) )"},
+	{"robbyrussell", "an arrow, red after a failure, the folder's name and the git branch",
+	 R"({literal:green.bold/red.bold::➜}  {path:cyan.bold:short}( {literal:blue.bold::git\:\(}{git:red.bold}{literal:blue.bold::\)}{git_dirty:yellow.bold:✗: }) )"},
 	{"ys", "who, where, branch, time and exit status, then $ on a line of its own",
-	 R"(\n{literal:blue.bold::#} {env:cyan:USER} @ {env:green:HOST} in {path:yellow.bold}( on git:{git:cyan}) [{time}]( C:{status:red})\n{char:red.bold:$ #} )"},
+	 R"(\n{literal:blue.bold::#} {user:cyan} @ {host:green} in {path:yellow.bold}( on git:{git:cyan}{git_dirty:red:x: }{git_clean:green:o: }) [{time}]( C:{status:red})\n{char:red.bold:$ #} )"},
 	{"bira", "two lines in a frame: who, where and the branch, then $",
-	 R"(╭─{env:green.bold:USER::@}{env:green.bold:HOST} {path:blue.bold}{git:yellow:: ‹:›}\n╰─{char:bold:$ #} )"},
+	 R"(╭─{user:green.bold:::@}{host:green.bold} {path:blue.bold}( {literal:yellow::‹}{git:yellow}{git_dirty:red:●}{literal:yellow::›})\n╰─{char:bold:$ #} )"},
 	{"avit", "the folder and the branch, then an arrow on a line of its own",
-	 R"(\n{path:blue.bold}{git:green:: }\n▶ )"},
+	 R"(\n{user:cyan:ssh::@}{host:cyan:ssh::\:}{path:blue.bold}{git:green:: }{git_dirty:red:✗: }{git_clean:green:✔: }\n{literal:/red::▶} )"},
 	{"candy", "who, the time, where and the branch, then -> %",
-	 R"({env:green.bold:USER::@}{env:green.bold:HOST} {time:blue::[:]} [{path}]{git:green:: [:]}\n{literal:blue::->} {char:blue.bold:% #} )"},
+	 R"({user:green.bold:::@}{host:green.bold} {time:blue::[:]} [{path}]( {literal:green::[}{git:green}{git_dirty:red:*: }{literal:green::]})\n{literal:blue::->} {char:blue.bold:% #} )"},
 };
 
 } // namespace lesh::ui::prompt
