@@ -553,7 +553,7 @@ lesh.plugins{ "docker", git = { except = { "g" } } }
 There are `brew`, `docker`, `docker-compose`, `git`, `kubectl` and `npm`.
 `leshper plugins` lists them, and `leshper plugins git` shows every alias of one.
 Your own alias or function of a name always wins, wherever it stands in the file.
-A pack costs nothing at startup and no memory. The
+Turning packs on makes no alias, so it costs next to nothing at startup. The
 [reference](reference.md#leshplugins-alias-packs) has the rules and all the names.
 
 ## Reloading

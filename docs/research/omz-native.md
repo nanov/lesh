@@ -135,7 +135,7 @@ it closes a list or a popup. That is why lesh binds no key to it by itself.
 
 None of these is built.
 
-1. **Alias packs.** `lesh.plugins{ "git", "docker", "kubectl" }`, as the issue
+1. **Alias packs.** (Built in #519, with `except`.) `lesh.plugins{ "git", "docker", "kubectl" }`, as the issue
    writes it. A pack is a table inside the program; naming it adds its aliases,
    and a name the user has already set is left alone. Open: may the user leave
    some out, as in `lesh.plugins{ git = { except = { "g", "gp" } } }`?
