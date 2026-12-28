@@ -66,6 +66,24 @@ the module is not lost:
 One load settles every trigger of the spec, whichever fired. A module that
 raises is reported once, and its keys and commands fall back the same way.
 
+A module with nothing to wait for, such as one that only registers a reactor,
+can load behind the first prompt instead:
+
+```lua
+lesh.async(function() lesh.sleep(0); require("rainbow") end)
+```
+
+This is a task and not config time, so `lesh.lazy` raises in the module. Keys
+typed before the prompt was up may be answered before the module is there. Where
+a module has a trigger, `lesh.lazy` is better: the first prompt is as early, and a
+module that is never used is never loaded.
+
+**Memory.** Lua's garbage collector waits while init.lua loads, until the load
+has allocated 8 MB. When a load (init.lua, a reload, a lazy module) leaves a heap
+of 384 KB or more, lesh collects what it left as garbage behind the prompt, in
+pieces short enough that typing does not wait for them. A config that calls
+`collectgarbage("stop")` keeps the collector stopped.
+
 **`lesh.reload`** runs init.lua again in the same Lua state, as Neovim
 re-sources its config. Every write the file makes through `lesh.*` is
 journalled first, and the reload commits only if the file runs to its end. If
@@ -2072,7 +2090,7 @@ the builtin without a spec of its own keeps the one from the lazy line.
 | `fg` | `S.fg(n) -> style`, palette entry 0-255 | config | raises outside 0-255 | available |
 | `hex` | `S.hex(0xRRGGBB) -> style` | config | raises outside 0-0xFFFFFF | available |
 | `bg` | `S.bg(style) -> style`, that style's foreground as a background | config | raises for a non-style | available |
-| combine | `S(...) -> style` | config; arithmetic, no allocation | raises for an argument that is not a style or a style string | available |
+| combine | `S(...) -> style` | any; arithmetic, no allocation | raises for an argument that is not a style or a style string | available |
 
 A style is a number: the attributes, the foreground and the background packed
 into one integer, with `S.none` 0. In `S(...)` a later colour wins and
@@ -2277,6 +2295,9 @@ backtracks.
 | `req:span(i, j, style)` | Highlights bytes `i..j` with a style name (a theme slot such as `"comment"`). Each name is looked up once and cached, so a repeated emit allocates nothing. |
 | `req:virtual_text(i, text[, style])` | Shows `text` before byte `i`, outside the buffer. |
 | `req:overlay(i, text[, style])` | A box anchored at byte `i`. |
+
+A style can be combined inside `run`. Once the reactor is compiled, `S(S.cyan, S.bold)`
+there costs 3 to 6 ns more than a style kept outside it.
 
 A rainbow word: each `rainbow` typed on the line cycles through six colours
 for a second and a half, then stays plain. The colours are built once, at

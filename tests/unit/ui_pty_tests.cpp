@@ -5465,6 +5465,30 @@ TEST(UiPtyExecution, InitLuasGarbageIsGoneBehindTheFirstPromptInBothModes) {
 	}
 }
 
+TEST(UiPtyExecution, AConfigsAsyncSleepLoadsAModuleBehindTheFirstPromptInBothModes) {
+	// What `lesh.defer` would have done (#282), as the reference shows it.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{"order=\"$order,rc\"\n" + std::string{kRc}};
+		home.write_config("lua/late.lua",
+		                  "lesh.var.order = lesh.var.order .. ',late'\n"
+		                  "lesh.builtin('late', function() print('order=[' .. lesh.var.order .. ']') return 0 end)\n");
+		home.write_config("init.lua",
+		                  "lesh.async(function() lesh.sleep(0); require('late') end)\n"
+		                  "lesh.var.order = 'init'\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		// Keys that were there already are answered before the module is in.
+		bool found = false;
+		for (int asked = 1; asked <= 50 && !found; ++asked) {
+			shell.type("late | /usr/bin/tr i I\r");
+			ASSERT_TRUE(shell.wait_for(kPrompt, asked + 1)) << mode_name(execution) << ": saw: " << shell.seen();
+			found = shell.seen().find("order=[InIt,rc,late]") != std::string::npos;
+		}
+		EXPECT_TRUE(found) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, InitLuaRunsBeforeTheRcAndBothRunInBothModes) {
 	const std::string rc = std::string{kRc} + "order=\"$order,rc\"\n";
 	for (const char* execution : kExecutionModes) {
