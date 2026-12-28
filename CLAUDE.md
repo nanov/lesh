@@ -191,13 +191,11 @@ there runs `--gtest_filter='*UiPtyJobs*:Cooperation*'` (every case in both
 execution modes) and the three `jobs.spec` files, then the sweeps. Conformance
 excludes job control, so it proves nothing about it.
 
-**`LESH_TYPEAHEAD=bytes` forces per-byte terminal reads** (#264). Keys typed after
-the Enter that starts a command reach the command: on macOS the loop pushes the
-leftover bytes back with TIOCSTI after leaving raw mode (re-encoded to legacy
-bytes under kitty); where TIOCSTI is refused (Linux 6.2+ without
-`legacy_tiocsti`) it reads one byte at a time outside a paste and stops after
-Enter. The variable forces the second mode on macOS; `UiPty` passes it through
-`typeahead_scope`.
+**Type-ahead stays in the kernel** (#264, #500). The editor reads one byte at a
+time and never past an Enter, so what is typed behind it is the command's. On
+macOS a command runs without ICANON while the input queue may wrap
+(`ui::terminal::note_read`; ICANON comes on only over an empty queue, or one of
+at most 256 bytes quiet for 10 ms); `cat` then ends on Ctrl-C, not Ctrl-D.
 
 **`LESH_SPAWN=fork` puts every external command back on fork+exec** (#290).
 Unset, a simple command with no terminal to hand over starts with `posix_spawn`:
