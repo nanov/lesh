@@ -8741,8 +8741,19 @@ bool tree_walking_executor::may_glob(std::string_view text, word_splits splits) 
 			case '*':
 			case '?':
 				return true;
-			case '(':  // of `@(...)` and its kin; `?(` and `*(` returned above
-				if (_state.opts().on(zsh_opt::opt::kshglob))
+			case '(':  // zsh's `d/(a|b)`, closed or not, and `@(...)` and its kin
+			case '<':  // `<1-9>`
+				if (!_state.opts().on(zsh_opt::opt::shglob) ||
+				    (text[i] == '(' && _state.opts().on(zsh_opt::opt::kshglob)))
+					return true;
+				break;
+			case '~':
+				if (i == 0)
+					break;
+				[[fallthrough]];
+			case '^':
+			case '#':
+				if (_state.opts().on(zsh_opt::opt::extendedglob))
 					return true;
 				break;
 			case '[':

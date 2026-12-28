@@ -1183,6 +1183,30 @@ bool glob_pattern_bad(std::string_view pattern, uint8_t dialect) noexcept {
 	       extended_cached(pattern, dialect) == nullptr;
 }
 
+bool glob_refuses(std::string_view pattern, uint8_t dialect) noexcept {
+	const size_t first = pattern.find_first_of("([)");
+	if (first == std::string_view::npos) [[likely]]
+		return false;
+	if (pattern.find('/', first) != std::string_view::npos) {
+		for (size_t i = first; i < pattern.size(); ++i) {
+			if (pattern[i] == '\\') {
+				++i;
+			} else if (pattern[i] == '[') {
+				size_t past = i;
+				bool well_formed = true;
+				std::ignore = pattern_detail::bracket(pattern, past, 0, well_formed);
+				if (!well_formed)
+					break;
+				if (pattern.substr(i, past - i).find('/') != std::string_view::npos)
+					return true;
+				i = past - 1;
+			}
+		}
+	}
+	return pattern.find_first_of("()", first) != std::string_view::npos &&
+	       glob_pattern_bad(pattern, dialect);
+}
+
 size_t find_glob_qualifiers(std::string_view p, bool bare, bool hash_q, bool ksh) noexcept {
 	if (p.size() < 3 || p.back() != ')')
 		return std::string_view::npos;

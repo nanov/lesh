@@ -124,6 +124,9 @@ struct glob_qualifiers {
 // badpattern's question about a word that globbed to nothing: an unclosed `[`
 // past the first byte, or a pattern the extended engine refuses.
 [[nodiscard]] bool glob_pattern_bad(std::string_view pattern, uint8_t dialect) noexcept;
+// The same about one that found something, and whether a bracket holds a `/`,
+// which in zsh is one set over two components.
+[[nodiscard]] bool glob_refuses(std::string_view pattern, uint8_t dialect) noexcept;
 
 [[nodiscard]] inline bool expand_pathnames(tl::arena_blocks& blocks, std::string_view word,
                                            tl::arena_array<std::string_view>& out) {

@@ -3460,6 +3460,10 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
 		return -1;
 	}
 	++_patterns;
+	// Whatever it found: a `(` or `)` without its other half, `d/(e|x`, is a bad
+	// pattern, and a set with a `/` in it, `d/[(/]x`, matches no name.
+	if (globbed.size() != mark && !sh && glob_refuses(walked, dialect)) [[unlikely]]
+		globbed.truncate(mark);
 	if (!ignore.empty())
 		drop_ignored(ignore, dialect, mark, globbed);
 	if (globbed.size() == mark) {

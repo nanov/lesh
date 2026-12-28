@@ -21,3 +21,22 @@ setopt rcquotes; eval "case \"a'b\" in 'a''b') echo one;; ab) echo two;; esac"; 
 
 --- an array is its elements, joined
 a=(x y); [[ 'x y' == $a ]] && echo joined; [[ 'x y' == "$a" ]] && echo joined
+
+--- an unclosed group is a bad pattern where the word is a glob
+mkdir d; touch d/e
+for c in 'print d/(e' 'print d/(e|x' 'print d/e)' 'print [(]' 'print d/[(/]x' 'print *(' 'for i in d/(e; do print $i; done' 'a=(d/(e)' 'print a >d/(e' 'print a >>f(' 'cat <d/(e' 'print `print d/(e`' 'print x >d/[(/]x' '[[ e = (e ]]' 'case e in (e) print d/(q;; esac'; do
+print -r -- "$c"; eval $c 2>/dev/null; print st $?; done; print -r -- *
+
+--- the word goes on over blanks and lines
+"$TESTEE" -c 'print d/(e f
+print two' 2>/dev/null; print st $?
+"$TESTEE" -c 'print one; print d/(e f; print two' 2>/dev/null; print st $?
+print 'print d/(e f' | "$TESTEE" 2>/dev/null; print st $?
+
+--- an unclosed group is text where nothing globs
+x=d/(e; print -r -- $x; noglob print -r -- d/(e
+unsetopt badpattern; print -r -- d/(e
+set -f; print -r -- d/(e x
+
+--- a group in a file's name after > is a glob
+mkdir d; touch d/a; print one >d/(a|b); print two >>d/a(.); print three >d/<5-6>x 2>/dev/null

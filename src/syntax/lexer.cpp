@@ -1204,7 +1204,9 @@ token lexer::lex_word(lex_mode mode) noexcept {
 	// and together so this is one range test.
 	const bool conditional = mode >= lex_mode::conditional;
 	const bool regex = mode == lex_mode::conditional_regex;
-	int groups = 0;  // open `(` of a conditional's word
+	// Open `(` of a conditional's word, or of a command's with one that nothing
+	// closes.
+	int groups = 0;
 
 	token t;
 	t.kind = token_kind::word;
@@ -1488,14 +1490,14 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		}
 
 		// zsh's group inside a word (#347); see allow_word_groups.
-		if (c == '(' && _word_groups != word_groups::off && mode == lex_mode::command &&
+		if (c == '(' && _word_groups != word_groups::off && mode == lex_mode::command && groups == 0 &&
 		    (_position > start ? _source[_position - 1] != '=' : _word_groups == word_groups::leading)) [[unlikely]] {
 			const uint32_t opened_at = _position;
 			if (const uint32_t end = group_end(opened_at); end != opened_at) {
 				literal = false;
-				_position = end;
-				if (_incomplete)
-					return finish(token_error::unterminated_group, opened_at);
+				_position = _incomplete ? opened_at + 1 : end;
+				groups = _incomplete ? 1 : 0;
+				_incomplete = false;
 				continue;
 			}
 		}
@@ -1515,8 +1517,17 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			continue;
 		}
 
-		if (operators_terminate && is_word_terminator(c))
-			break;
+		if (operators_terminate && is_word_terminator(c)) {
+			// `d/(e` and `d/[(/]x`: a group nothing closes is no error of the
+			// grammar in zsh. The word goes on over blanks and newlines, up to an
+			// operator or the end of the input, and the pattern is refused when it
+			// is used, if it is: `x=d/(e` is text.
+			if (groups == 0) [[likely]]
+				return finish();
+			if (c == ';' || c == '&' || c == '<' || c == '>')
+				break;
+			groups += c == '(' ? 1 : c == ')' ? -1 : 0;
+		}
 
 		bytes |= kWordByte[static_cast<unsigned char>(c)];
 		++_position;
