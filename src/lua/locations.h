@@ -1,7 +1,7 @@
 #pragma once
 
-// Where Lua's files live (#258, ADR-0012): the config directory init.lua and
-// `require`'s modules are read from, and the cache directory compiled chunks are
+// Where lesh's own files live (#258, ADR-0012): the config directory the env
+// file, init.lua and `require`'s modules are read from, and the cache directory compiled chunks are
 // written to.
 //
 // XDG, with the same rule the history's data directory keeps
@@ -27,6 +27,10 @@ struct locations {
 
 	[[nodiscard]] tl::small_string init_file() const {
 		return config.empty() ? tl::small_string{} : config + "/init.lua";
+	}
+	// The env file (#355): in shell syntax, the one file here every lesh reads.
+	[[nodiscard]] tl::small_string env_file() const {
+		return config.empty() ? tl::small_string{} : config + "/env";
 	}
 	[[nodiscard]] tl::small_string module_root() const {
 		return config.empty() ? tl::small_string{} : config + "/lua";

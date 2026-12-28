@@ -5503,6 +5503,46 @@ TEST(UiPtyExecution, InitLuaRunsBeforeTheRcAndBothRunInBothModes) {
 	}
 }
 
+// The env file (#355): before the other two, and what it exports decides where
+// init.lua is.
+TEST(UiPtyExecution, TheEnvFileIsReadBeforeTheOtherFilesInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{std::string{kRc} + "rc=\"after-$order\"\n"};
+		home.write_config("env",
+		                  "order=env\nexport XDG_CONFIG_HOME=\"$HOME/.config/lesh/moved\"\n"
+		                  "alias al='echo alias-from-env'\nfalse\nset -e\n");
+		home.write_config("init.lua", "lesh.var.place = 'old'\n");
+		home.write_config("moved/lesh/init.lua", "lesh.var.place = 'moved-' .. lesh.var.order\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		// `set -e` stayed in the file: this would end the shell.
+		shell.type("false\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo \"[$rc/$place]\" | /usr/bin/tr a A; al | /usr/bin/tr f F\r");
+		EXPECT_TRUE(shell.wait_for("[After-env/moved-env]"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("alias-From-env"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// As in zsh, Ctrl-C ends a file that hangs and the prompt comes up.
+TEST(UiPtyExecution, ControlCEndsAnEnvFileThatHangsInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("env", "echo hanging-now; /bin/sleep 60\nlate=yes\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("hanging-now")) << mode_name(execution) << ": saw: " << shell.seen();
+		std::this_thread::sleep_for(std::chrono::milliseconds{200});
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo \"late=[$late]\" | /usr/bin/tr l L\r");
+		EXPECT_TRUE(shell.wait_for("Late=[]")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ASyntaxErrorInInitLuaIsOneDiagnosticAndThePromptComesUpInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};

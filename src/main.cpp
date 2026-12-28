@@ -37,6 +37,7 @@ x .d88"               z`    ^%    .uef^"
 #include <sys/auxv.h>
 #endif
 #include <unistd.h>
+#include <utility>
 
 #include "leshnici/leshnici.h"
 #include "leshper/banner.h"
@@ -458,6 +459,43 @@ namespace {
 	}
 }
 
+// What the env file exported, in this process's own environment too: the terminal,
+// the locale, the time zone, the history and Lua's files are found through
+// getenv, and a lesh started by this one finds them there. A copy, since the
+// state's block moves with the next export.
+class environment_in_process {
+public:
+	environment_in_process() = default;
+	environment_in_process(const environment_in_process&) = delete;
+	environment_in_process& operator=(const environment_in_process&) = delete;
+	~environment_in_process() {
+		if (_was != nullptr)
+			lesh::process_environ() = _was;
+	}
+	void publish(char* const* block) {
+		size_t bytes = 0;
+		size_t count = 0;
+		for (; block[count] != nullptr; ++count)
+			bytes += std::strlen(block[count]) + 1;
+		_text.resize(bytes);
+		_entries.reserve(count + 1);
+		char* at = _text.data();
+		for (size_t i = 0; i < count; ++i) {
+			const size_t size = std::strlen(block[i]) + 1;
+			std::memcpy(at, block[i], size);
+			_entries.push_back(at);
+			at += size;
+		}
+		_entries.push_back(nullptr);
+		_was = std::exchange(lesh::process_environ(), _entries.data());
+	}
+
+private:
+	lesh::tl::string _text;
+	lesh::tl::vector<char*> _entries;
+	char** _was = nullptr;
+};
+
 // Whether there is a terminal this shell could do job control on.
 bool controls_a_terminal() {
 	const int tty = ::open("/dev/tty", O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -507,13 +545,6 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	// which is why the flag is a tri-state rather than a bool.
 	const bool interactive = inv.interactive.value_or(
 		!command_string && !script_path && isatty(STDIN_FILENO) && isatty(STDERR_FILENO));
-
-	// THE USER'S `$TERM`, for #97's floor check. lesh never exports a TERM it
-	// invented (#393): a set TERM is used as-is by lesh and its children, and an
-	// unset or empty one on an interactive tty is assumed xterm-256color by
-	// lesh's own terminal_capabilities while the environment stays unset.
-	const char* const term_on_entry = std::getenv("TERM");
-
 
 	// BEFORE the state, so it outlives it: the state holds the trees a function
 	// body is a node in, and those nodes are allocated here (#106).
@@ -619,11 +650,6 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	// The data directory is the one an interactive session's store opens.
 	lesh::ui::history::import_console importer{state};
 	state.set_history_console(&importer);
-	// `leshper lua check` (#277), in both modes by the same argument: it reads
-	// files and applies nothing.
-	lesh::ui::lua_check_console lua_checker{state, lesh::lua::locations::from_environment(),
-	                                        &lesh::leshnici::install_prompt_modules};
-	state.set_lua_console(&lua_checker);
 	// `bindkey`, `zle -N` and `bind` (#369), in both modes: a script works on
 	// keymaps of its own, as zsh's does with zle off, made on first use only.
 	// An interactive session installs its editor's in place of this one.
@@ -641,6 +667,31 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	if (bash)
 		state.keep_script_arguments(argv + i);
 
+	if (script_path == nullptr && argc > 0 && argv[0] != nullptr)
+		state.set_own_name(argv[0]);
+	// THE ENV FILE (#355), before anything else is read or looked for: a script's
+	// name may be on the $PATH it sets, and what it exports decides where the
+	// other files are. The lesh preset's only, and `-f` reads no file.
+	lesh::lua::locations places = lesh::lua::locations::from_environment();
+	environment_in_process exported;
+	if (state.current_emulation().shell == lesh::runtime::emulation::lesh && !inv.no_rc) {
+		const lesh::tl::small_string path = places.env_file();
+		// O_NONBLOCK: opening a FIFO would wait for its writer.
+		if (const int fd = path.empty() ? -1 : ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+		    fd >= 0) [[unlikely]] {
+			lesh::runtime::tree_walking_executor executor{pool, state};
+			if (const std::optional<int> left = executor.run_env_file(fd, path.c_str()))
+				return executor.finish(*left);
+			exported.publish(state.environment_block());
+			places = lesh::lua::locations::from_environment();
+		}
+	}
+	// `leshper lua check` (#277), in both modes as `leshper import` is: it reads
+	// files and applies nothing.
+	lesh::ui::lua_check_console lua_checker{state, std::move(places),
+	                                        &lesh::leshnici::install_prompt_modules};
+	state.set_lua_console(&lua_checker);
+
 	lesh::tl::vector<lesh::tl::string> startup;
 	if (state.current_emulation().shell == lesh::runtime::emulation::sh && inv.login) [[unlikely]] {
 		std::string_view home;
@@ -655,8 +706,6 @@ int start_shell(int argc, char** argv, const char* own_path) {
 			std::fputs("bash: no job control in this shell\n", stderr);
 	}
 
-	if (script_path == nullptr && argc > 0 && argv[0] != nullptr)
-		state.set_own_name(argv[0]);
 	if (command_string) {
 		state.set_command_string();
 		// `-c` does not echo under `set -v`; see run_shell. Its last command may
@@ -756,7 +805,11 @@ int start_shell(int argc, char** argv, const char* own_path) {
 				return executor.finish(state.last_status());
 		}
 	}
-	return run_interactive(state, pool, term_on_entry, inv);
+	// THE USER'S `$TERM`, for #97's floor check. lesh never exports a TERM it
+	// invented (#393): a set TERM is used as-is by lesh and its children, and an
+	// unset or empty one on an interactive tty is assumed xterm-256color by
+	// lesh's own terminal_capabilities while the environment stays unset.
+	return run_interactive(state, pool, std::getenv("TERM"), inv);
 }
 
 } // namespace

@@ -262,6 +262,12 @@ public:
 	// A STARTUP FILE (#469): `.` on `path`, saying nothing when it is not
 	// there. The caller asks exit_requested() before it goes on.
 	void run_startup_file(std::string_view path);
+	// THE ENV FILE (#355), open at `fd`, which this closes; `path` is its name in
+	// messages. Read as zsh reads .zshenv: an error ends the file and not the
+	// shell, and `set -e` ends nothing. What runs next finds `$?`, `$_`, `$0`, the
+	// positional parameters, errexit and noexec as if there were no file, and a
+	// $PATH without repeats. The shell's status when the file called `exit`.
+	[[nodiscard]] std::optional<int> run_env_file(int fd, const char* path);
 	// Lua's `lesh.source` (#486): `.` on exactly the file `path` names, which the
 	// caller found readable, with no search of $PATH. False when an error ended
 	// it early, which was reported.
