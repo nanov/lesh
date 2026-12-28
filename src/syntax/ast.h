@@ -170,6 +170,11 @@ inline constexpr uint32_t kFunctionAnonymous = 1u << 30;
 inline constexpr uint32_t kFunctionTraced = 1u << 29;
 inline constexpr uint32_t kFunctionNameMask = kFunctionTraced - 1;
 
+// The aux of a conditional that did not parse: the token where a condition was
+// expected, or the one the parser stopped at, or nothing.
+inline constexpr uint32_t cond_stopped_at = 1u << 31;
+inline constexpr uint32_t cond_after_whole = 1u << 30;  // a word after a whole condition
+
 // What a conditional's test is (#320). Resolved by the parser from the
 // operator's text, so the executor switches on a number and never compares a
 // string. Unary first, binary from str_eq.

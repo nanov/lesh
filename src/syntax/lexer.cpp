@@ -1437,7 +1437,7 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			break;
 		if (conditional && (c == '(' || (c == ')' && groups > 0) ||
 		                    (groups > 0 && c != '\n' && is_word_terminator(c)) ||
-		                    (regex && c == '|' && peek(1) != '|'))) {
+		                    (regex && c == '|' && peek(1) != '|' && !_zsh_operators))) {
 			literal = false;
 			if (c == '(') {
 				if (groups == kMaxScanNesting) {
@@ -2082,7 +2082,7 @@ token lexer::next(lex_mode mode) noexcept {
 		is_word_terminator(c) &&
 		(mode == lex_mode::command || mode == lex_mode::conditional ||
 		 ((mode >= lex_mode::conditional_operand) && c != '(' &&
-		  !(regex && c == '|' && peek(1) != '|') &&
+		  !(regex && c == '|' && peek(1) != '|' && !_zsh_operators) &&
 		  !(c == '<' && scan_numeric_range(_position) != 0)));
 	// `<(` and `>(` begin a WORD where the lexer was told (#400).
 	const bool process_sub = operator_here && (c == '<' || c == '>') && _process_subs &&

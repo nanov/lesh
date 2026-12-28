@@ -55,6 +55,11 @@ TEST(ConditionalLex, ALoneBarIsPartOfARegexOnly) {
 	lexer c{"a||b"};
 	EXPECT_EQ(next_word(c, lex_mode::conditional_regex), "a");
 	EXPECT_EQ(c.next(lex_mode::conditional_regex).kind, token_kind::or_if);
+	// zsh has a `|` in a group alone (#319).
+	lexer d{"(a|b)c|d"};
+	d.allow_zsh_operators(true);
+	EXPECT_EQ(next_word(d, lex_mode::conditional_regex), "(a|b)c");
+	EXPECT_EQ(d.next(lex_mode::conditional).kind, token_kind::pipe);
 }
 
 TEST(ConditionalLex, NoDigitRunIsADescriptor) {

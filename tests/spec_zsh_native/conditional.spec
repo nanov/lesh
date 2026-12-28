@@ -182,3 +182,28 @@ typeset -A h=(k v 'a*' w); for x in 'h[(r)v]' 'h[(r)q]' 'h[(R)w*]' 'h[(R)q]' 'h[
 a=(x y) s=str; typeset -A h=(k v)
 for x in 'nope[' 'nope[]' 'nope[1' 'a[' 'a[1' 'a[]' 'a[]]' 's[' 'h[k' '@[1' 'a[1,]' 's[1+]'; do ( [[ -v $x ]]; print -r -- "$x $?" ); done
 } 2>&1 | sed -E 's/^(zsh|lesh):/X:/'
+
+--- after =~ a | outside parentheses is a parse error (#319)
+eval '[[ abc =~ a|b ]]'; echo $?; eval '[[ abc =~ x|(b) ]]'; echo $?; eval '[[ abc =~ a\|b ]]'; echo $?; [[ abc =~ (a|b) ]]; echo $?; r='x|b'; [[ abc =~ $r ]]; echo $?; [[ abc =~ 'x|b' ]]; echo $?; [[ abc =~ x || a = a ]]; echo $?
+
+--- and names the token it stops at
+for c in 'a =~ a|b' 'a == a&b' 'a =~ a;b' 'a -eq a<b' 'a ) ' '-n a > b' 'a && | b'; do eval "[[ $c ]]" 2>&1 | sed 's/^[^ ]* //'; done
+
+--- a number that does not evaluate leaves the text (#319)
+f() { [[ 1 -eq '1+' ]]; echo in }; ( f; echo out ); echo $?; eval "[[ ! 1 -eq '1+' ]]; echo in"; echo $?
+
+--- and a loop it was in with 1
+( for x in 1; do [[ -q a ]]; done ); echo $?; ( while true; do [[ -q a ]]; done ); echo $?; ( repeat 2 do [[ -q a ]]; done ); echo $?; ( for (( i = 0; i < 2; i++ )); do [[ 1 -eq '1+' ]]; done ); echo $?
+
+--- as a loop's condition with 1 [divergence: zsh -c leaves with 0 there and with 1 from a file, and 0 is success for a script that did not run to its end]
+while [[ -q a ]]; do :; done
+=== expect [status: 1] [stderr]
+
+--- -v of a subscript zsh has no reading for (#347)
+a=(1 2 3 4); [[ -v a[1,2,3] ]]; echo $?; [[ -v a[1,2] ]]; echo $?; typeset -A h; h=(c 2); [[ -v h[(w)c] ]]; echo $?; [[ -v h[(k)c] ]]; echo $?; [[ -v h[(i)z] ]]; echo $?
+
+--- test -v answers as [[ -v ]] does (#347)
+a=(1 2 3 4); for s in 1,2 1,2,3 7 '(r)3' '(w)1' '(i)9' '*' '@'; do test -v "a[$s]"; echo "$s $?"; done; typeset -A h; h=(c 2); for s in c z '(i)c' '(r)2' '(r)z' '@'; do test -v "h[$s]"; echo "$s $?"; done; set -- pq r; for n in '?' '#' '$' '!' - _ 0 '*' @ 1 3 '0[1]' '1[2]' '1[9]' '@[2]' '*[3]' 'a b' ''; do test -v "$n"; echo "$n $?"; done
+
+--- and ends as it does where the subscript does not evaluate
+a=(1); ( test -v 'a[1+]'; echo in ); echo $?; eval "test -v 'a[1+]'"; echo $?; test a = a -o -v 'a[1+]'; echo $?

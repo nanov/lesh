@@ -2949,6 +2949,12 @@ public:
 			(void)args;
 			return math_call_end::no_shell_function;
 		}
+		// `test -v operand` as `[[ -v ]]` answers it; `aborted` when it could not.
+		virtual bool is_variable_set(std::string_view operand, bool& aborted) {
+			(void)operand;
+			(void)aborted;
+			return false;
+		}
 		// Shell code a builtin runs as part of its own work (#372). False when
 		// the shell is leaving from inside it. `status` gets the code's own.
 		virtual bool run_in_builtin(std::string_view code, int* status) {
@@ -3034,6 +3040,9 @@ public:
 	// The two prompt questions, through the runner when there is one.
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) const {
 		return _hook_runner != nullptr && _hook_runner->substitute_prompt(text, out);
+	}
+	[[nodiscard]] bool is_variable_set(std::string_view operand, bool& aborted) {
+		return _hook_runner != nullptr && _hook_runner->is_variable_set(operand, aborted);
 	}
 	bool run_in_builtin(std::string_view code, int* status = nullptr) {
 		return _hook_runner != nullptr && _hook_runner->run_in_builtin(code, status);

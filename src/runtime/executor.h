@@ -734,6 +734,7 @@ private:
 	int condition_posix_regex(std::string_view subject, std::string_view pattern);
 	int condition_files(syntax::cond_op op, std::string_view left, std::string_view right);
 	int condition_subscript_set(std::string_view operand, expander& ex);
+	int variable_set(std::string_view operand, bool bash, expander& ex);
 	int condition_integer(std::string_view text, int64_t& out);
 	int condition_number(std::string_view text, arith_value& out);
 	bool condition_operand(const syntax::tree& t, syntax::node_index word, expander& ex,
@@ -821,6 +822,7 @@ private:
 	                       tl::vector<tl::small_string>& answer) override;
 	math_call_end run_math_function(const math_function& f,
 	                                std::span<const tl::small_string> args) override;
+	bool is_variable_set(std::string_view operand, bool& aborted) override;
 	// PROMPT_SUBST and %j (#370), for `runtime/prompt_escapes.cpp`.
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) override;
 	bool expand_subscript(std::string_view text, lesh::tl::string& out) override;
@@ -1067,6 +1069,7 @@ private:
 	// `_exit_requested`, the unwind every construct already stops for, and
 	// `_aborting` says that this one is to be contained. Returns 1.
 	int abort_to_eval();
+	[[nodiscard, gnu::cold]] int left_loop(int status) const noexcept;
 	// bash's too many operands (failure_kind::discards), and arithmetic an
 	// integer is given and cannot be read.
 	int discard_to_top(int status);

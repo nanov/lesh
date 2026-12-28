@@ -32,8 +32,8 @@ parser picks the mode for each token inside `[[`. There are three new modes:
   instead of a parenthesised sub-expression: `[[ $x == (a|b) ]]`.
 - `conditional_regex`, for the word after `=~`. It works like the operand mode,
   and a single `|` outside any group also belongs to the word. bash reads
-  `[[ $x =~ a|b ]]` this way. zsh refuses it as a parse error, so accepting it
-  changes the meaning of no zsh script.
+  `[[ $x =~ a|b ]]` this way. zsh refuses it as a parse error, and so do the
+  presets with zsh's operators (#319): there the word ends at the `|`.
 
 `]]` is not a reserved word. Only `[[` is, and because `[` is a pattern byte the
 token is never `flag_literal`, so the parser recognises it by its text. The

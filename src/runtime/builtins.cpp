@@ -868,15 +868,28 @@ struct test_failure {
 	bool leftover = false;
 };
 
+// The message of a `-v` whose subscript met an error zsh ends the evaluation for;
+// it is already reported.
+constexpr char kTestAborted[] = "";
+
 // The shell a running `test` asks: `-v`, which dash does not have, and zsh's
 // readings of an operator with no operand. Set for the one call.
-const shell_state* t_test_shell = nullptr;
+shell_state* t_test_shell = nullptr;
 bool t_test_zsh = false;
 
 // `-v NAME` and `-v NAME[SUBSCRIPT]`.
-bool test_variable(const shell_state& state, std::string_view text) {
+bool test_variable(shell_state& state, std::string_view text, test_failure& fail) {
 	if (text.empty())
 		return false;
+	if (t_test_zsh && !shell_name::is(text)) [[unlikely]] {
+		bool aborted = false;
+		const bool set = state.is_variable_set(text, aborted);
+		if (aborted)
+			fail.message = kTestAborted;
+		return set;
+	}
+	if (text == "_" && t_test_zsh)
+		return true;
 	std::string_view name = text;
 	std::string_view subscript;
 	if (const size_t open = text.find('['); open != std::string_view::npos) {
@@ -914,11 +927,11 @@ bool test_variable(const shell_state& state, std::string_view text) {
 	if (subscript == "@" || subscript == "*")
 		return array || state.lookup(name, ignored);
 	arithmetic_result r;
-	evaluate_into(key(subscript), const_cast<shell_state&>(state), state.arithmetic_mode(), r);
+	evaluate_into(key(subscript), state, state.arithmetic_mode(), r);
 	if (!r.ok)
 		return false;
 	const bool ksh = state.opts().on(zsh_opt::opt::ksharrays);
-	const bool scalar = !array && !t_test_zsh && state.lookup(name, ignored);
+	const bool scalar = !array && state.lookup(name, ignored);
 	if (!array && !scalar)
 		return false;
 	const int64_t subscript_at = zsh_opt::subscript_index(r.value, ksh);
@@ -1017,7 +1030,7 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 		return isatty(static_cast<int>(fd)) == 1;
 	}
 	if (op == "-v")
-		return test_variable(*t_test_shell, text);
+		return test_variable(*t_test_shell, text, fail);
 	if (op == "-o")
 		return is_bash_option_on(*t_test_shell, text);
 	// -h and -L ask about the LINK, so they must not follow it; everything else
@@ -1191,6 +1204,9 @@ struct test_parser {
 	test_failure fail;
 	// Open parentheses. See kMaxTestNesting.
 	int depth = 0;
+	// The operand here is read for its form alone: `-v` evaluates a subscript, and
+	// zsh leaves that out as `||` would.
+	bool settled = false;
 
 	[[nodiscard]] std::string_view peek() const {
 		return at < count ? std::string_view{args[at]} : std::string_view{};
@@ -1203,7 +1219,9 @@ struct test_parser {
 			++at;
 			// Not short-circuited: `test x -o BADOP y` must still report the operator,
 			// and POSIX gives `test` no lazy evaluation to hide an error behind.
+			const bool outer = std::exchange(settled, settled || value);
 			const bool right = parse_and();
+			settled = outer;
 			value = value || right;
 		}
 		return value;
@@ -1213,7 +1231,9 @@ struct test_parser {
 		bool value = parse_negation();
 		while (!fail.message && peek() == "-a") {
 			++at;
+			const bool outer = std::exchange(settled, settled || !value);
 			const bool right = parse_negation();
+			settled = outer;
 			value = value && right;
 		}
 		return value;
@@ -1274,7 +1294,7 @@ struct test_parser {
 		    !(t_test_zsh && (next == "-a" || next == "-o"))) {
 			const std::string_view op = peek();
 			at += 2;
-			return test_unary(op, args[at - 1], fail);
+			return !(settled && op == "-v" && t_test_zsh) && test_unary(op, args[at - 1], fail);
 		}
 		char* const left = args[at++];
 		if (!done() && is_test_binary(peek()) && at + 1 < count) {
@@ -1361,6 +1381,8 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 	}
 
 	if (fail.message != nullptr) {
+		if (fail.message == kTestAborted)
+			return {1, control_flow::exit_shell, 1, failure_kind::aborts};
 		// zsh's words for operands left over, `(eval):[:1: too many arguments`.
 		if (zsh_words && fail.leftover)
 			report_zsh(invoked_as, "too many arguments");
