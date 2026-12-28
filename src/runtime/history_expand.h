@@ -24,13 +24,30 @@ enum class history_answer : std::uint8_t {
 	failed,     // reported, and nothing runs
 };
 
+// Whether the `!` of a `$!` is the parameter's, by what is `behind` it (#513): no
+// event is meant by `$!)` or `$!|`, where zsh looks for one. `$!!`, `$!foo` and
+// `$!$` are events, as there, and `$!-` before a digit.
+[[nodiscard]] constexpr bool ends_parameter(std::string_view behind, char bang) noexcept {
+	if (behind.empty())
+		return true;
+	const auto digit = [behind](size_t at) { return behind.size() > at && behind[at] >= '0' && behind[at] <= '9'; };
+	const char next = behind[0];
+	const char lower = static_cast<char>(next | 0x20);
+	if (next == '-')
+		return !digit(1);
+	return !(lower >= 'a' && lower <= 'z') && !digit(0) && static_cast<unsigned char>(next) < 0x80 &&
+	       next != bang && std::string_view{"$?#{*^:%_"}.find(next) == std::string_view::npos;
+}
+// Whether one `!` of the line may be an event: false when each is that of a `$!`.
+[[nodiscard]] bool holds_history_mark(std::string_view line, char bang) noexcept;
+
 // Whether the line can hold an expansion at all: the one test a line without
 // one pays.
 [[nodiscard]] inline bool may_expand_history(
 	std::string_view line, shell_state::history_characters marks) noexcept {
 	if (marks.bang == '\0') [[unlikely]]
 		return false;
-	return line.find(marks.bang) != std::string_view::npos ||
+	return holds_history_mark(line, marks.bang) ||
 	       (marks.hat != '\0' && (line.starts_with(marks.hat) ||
 	                              (line.starts_with(' ') && line.find(marks.hat) != std::string_view::npos)));
 }

@@ -1830,7 +1830,7 @@ public:
 		       "; exit\" HUP; trap \"echo kept >" + _said +
 		       "; exit\" USR1; echo up-$((1 + 1)) >/dev/tty; i=0; " +
 		       "while [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done' >/dev/null 2>&1 " +
-		       std::string{end} + " echo job-${!}-\r";
+		       std::string{end} + " echo job-$!-\r";
 	}
 	// "hup" or "kept". The shell has been reaped.
 	[[nodiscard]] std::string fate(const std::string& seen) const {
@@ -4534,7 +4534,7 @@ TEST_P(UiPtyJobs, ACommandNotFoundHandlerIsOneJob) {
 TEST_P(UiPtyJobs, MonitorIsOnAtAPromptAndTurnsOffWhereItMay) {
 	// `row-<name>:<$->:<set -o>:<whether a job leads a group>`.
 	const std::string say =
-		"say() { /bin/sleep 1000 & set -o > \"$HOME/o\"; [ $(ps -o pgid= -p ${!}) = $! ]; group=$?; "
+		"say() { /bin/sleep 1000 & set -o > \"$HOME/o\"; [ $(ps -o pgid= -p $!) = $! ]; group=$?; "
 		"case $- in *m*) flag=m;; *) flag=no;; esac; "
 		"echo row-$1:$flag:$(grep monitor \"$HOME/o\" | tr -d ' \\t'):$group-; kill -9 $!; }";
 	const auto row = [&](std::string_view name, bool on) {
@@ -5950,7 +5950,7 @@ TEST(UiPtyCompletion, KillByNameTakesTheProcessesNumber) {
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive());
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
-		shell.type("$HOME/leshzz-pty & echo number=${!}.\r");
+		shell.type("$HOME/leshzz-pty & echo number=$!.\r");
 		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
 		const std::string& seen = shell.seen();
 		const std::size_t at = seen.rfind("number=") + 7;

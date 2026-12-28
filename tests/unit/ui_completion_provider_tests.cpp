@@ -7,6 +7,7 @@
 #include "lua/runtime.h"
 #include "runtime/builtins.h"
 #include "runtime/executor.h"
+#include "runtime/history_expand.h"
 #include "runtime/shell_state.h"
 #include "ui/completion.h"
 #include "ui/completion_provider.h"
@@ -91,7 +92,7 @@ public:
 	}
 	[[nodiscard]] bool path(std::string_view& out) const override { return variable("PATH", out); }
 	[[nodiscard]] bool history_word(std::string_view word) const override {
-		return expands_history && word.find('!') != std::string_view::npos;
+		return expands_history && lesh::runtime::may_expand_history(word, {});
 	}
 	bool expands_history = false;
 	[[nodiscard]] bool variable(std::string_view name, std::string_view& out) const override {
@@ -891,6 +892,20 @@ TEST(UiCompletionProviders, APauseOnAnEventOfTheHistorysOpensNothing) {
 	EXPECT_FALSE(f.run("ls alpha!").candidates.empty()) << "Tab still asks";
 	EXPECT_FALSE(f.pause("ls alpha\\!").candidates.empty()) << "that one is a character";
 	EXPECT_FALSE(f.pause("ls !$ al").candidates.empty()) << "another word";
+	EXPECT_FALSE(f.pause("ls $(kill $!) al").candidates.empty()) << "a parameter";
+}
+
+TEST(HistoryExpansion, TheMarkOfADollarBangIsNoEvent) {
+	// #513: what one line may hold, asked by the shell, the highlighter and the popup.
+	const auto may = [](std::string_view line) { return lesh::runtime::may_expand_history(line, {}); };
+	for (const char* line : {"kill $!", "(kill $!)", "x $!|cat", "x $!&", "x $!<f", "x $!>f", "x $!.", "[ $!]",
+	                         "{ $!}", "x $!; y", "\"$!\"", "x $!-", "x $!-a", "x $!/a", "$!) $!|"})
+		EXPECT_FALSE(may(line)) << line;
+	for (const char* line : {"$!!", "$!foo", "$!2", "$!$", "$!?a?", "$!#", "$!{a}", "$!-2", "$!*", "$!^", "$!:1",
+	                         "$!%", "$!_", "\\$!)", "$!) !!", "!)"})
+		EXPECT_TRUE(may(line)) << line;
+	EXPECT_FALSE(lesh::runtime::may_expand_history("x $!)", {.bang = '@'}));
+	EXPECT_FALSE(lesh::runtime::may_expand_history("x $@)", {.bang = '@'}));
 }
 
 // ---------------------------------------------------------------------------

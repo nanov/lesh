@@ -713,6 +713,10 @@ history_answer history_line::read(tl::string& run, tl::string& shown) {
 			copy(std::min(_in.view().find('\n', _at), _in.size()) - _at, run, shown);
 			continue;
 		}
+		if (c == '$' && peek(1) == _marks.bang && ends_parameter(_in.view().substr(_at + 2), _marks.bang)) {
+			copy(2, run, shown);
+			continue;
+		}
 		if (c != _marks.bang) {
 			step(c, run, shown);
 			continue;
@@ -743,6 +747,16 @@ history_answer history_line::read(tl::string& run, tl::string& shown) {
 }
 
 } // namespace
+
+bool holds_history_mark(std::string_view line, char bang) noexcept {
+	for (size_t at = 0; (at = line.find(bang, at)) != std::string_view::npos; ++at) {
+		// Behind a backslash it is `read` that knows whose the `$` is.
+		if (at == 0 || line[at - 1] != '$' || (at > 1 && line[at - 2] == '\\') ||
+		    !ends_parameter(line.substr(at + 1), bang))
+			return true;
+	}
+	return false;
+}
 
 history_answer expand_history(shell_state& state, command_runner& runner, tl::buffer_pool& pool,
                               std::string_view line, tl::string& run, tl::string& shown,

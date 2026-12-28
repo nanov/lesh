@@ -1218,14 +1218,19 @@ namespace {
 
 // Whether the word that ends `line` holds a `!` that history expansion reads.
 [[gnu::noinline]] bool holds_event(const shell_knowledge& shell, std::string_view line) {
-	if (line.find('!') == std::string_view::npos || !shell.history_word("!"))
+	if (line.find('!') == std::string_view::npos)
 		return false;
 	bool holds = false;
 	for (std::size_t at = 0; at < line.size(); ++at) {
-		if (line[at] == '\\')
+		if (line[at] == '\\') {
 			++at;
-		else if (line[at] == '!' || line[at] == ' ')
-			holds = line[at] == '!';
+		} else if (line[at] == ' ') {
+			holds = false;
+		} else if (line[at] == '!') {
+			// With the `$` in front and what is behind: `$!)` is no event.
+			const std::size_t from = at > 0 && line[at - 1] == '$' && (at < 2 || line[at - 2] != '\\') ? at - 1 : at;
+			holds = holds || shell.history_word(line.substr(from, at + 3 - from));
+		}
 	}
 	return holds;
 }

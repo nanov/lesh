@@ -513,3 +513,31 @@ setopt banghist; echo on !! !$; [[ -o banghist ]] && echo yes
 --- how a listing quotes the !
 x='a!b'; print -r - ${(q)x} ${(qq)x} ${(q+)x}; typeset -p x; alias z='p !x'; alias z
 unsetopt banghist; print -r - ${(q)x} ${(q+)x}; typeset -p x; alias z
+
+--- the ! of $! is the parameter's [divergence: zsh looks for an event named `)` or `|cat` and refuses the line; nobody means one there (#513)]
+t() { PS1= PS2= PROMPT_EOL_MARK= HISTFILE= $TESTEE -fis 2>&1 | tr -d '\r' | sed -E 's/^ *//; /^$/d; s/^[^ ]*(zsh|lesh):/X:/'; echo "--"; }
+t <<'__'
+print -r - $(print a$!) $!. "$!" "$!," $!- $!/x $!"y"
+print -r - $!|cat
+print -r - $!>/dev/null&&print b
+x=($!); print $#x $!,!$
+__
+=== expect
+a0 0. 0 0, 0- 0/x 0y
+0
+b
+x=($!); print $#x $!,b
+1 0,b
+--
+
+--- $! in front of an event's name is still one
+t() { PS1= PS2= PROMPT_EOL_MARK= HISTFILE= $TESTEE -fis 2>&1 | tr -d '\r' | sed -E 's/^ *//; /^$/d; s/^[^ ]*(zsh|lesh):/X:/'; echo "--"; }
+t <<'__'
+x=5
+print -r - $!!
+print -r - $!pr
+print -r - $!-2 $!{x} $!:0
+: $!$
+print -r - \$!)
+print -r - $!nosuch
+__

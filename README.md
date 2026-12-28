@@ -48,8 +48,8 @@ Enter replaces them, prints the line it is about to run, and keeps that line in 
 history; nothing changes while you type. Only a typed line is read this way, never a
 script, `-c`, `eval`, a sourced file or init.lua. A `!` in single quotes, behind a
 backslash or right before a closing double quote (`"done!"`) is a plain character,
-and so is one in a comment. As in zsh, `$!` with something right behind it, `$!)` or
-`$!|cat`, is taken for an event: write `${!}` there. `setopt histverify` puts the new line on the prompt first.
+and so is one in a comment or that of `$!`, unless an event's name follows (`$!!`,
+`$!foo`). `setopt histverify` puts the new line on the prompt first, and
 `unsetopt banghist` turns it all off.
 
 `rm *` and `rm dir/*` typed at the prompt ask first: `sure you want to delete all 12

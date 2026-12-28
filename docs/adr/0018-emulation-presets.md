@@ -230,6 +230,12 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   - A `!` before a closing `"` is text (`"hi!"`), where zsh reads on into the
     next line. A `!` in a comment is text with `interactivecomments` off too,
     because lesh always reads comments at a prompt.
+  - The `!` of a `$!` is the parameter's (#513): `$(ps -p $!)`, `$!|cat`,
+    `kill $!||:`, `$!>f`. zsh looks for an event there, and reads on after
+    `"$!"`. `$!` stays an event as in zsh before a letter, a digit or one of
+    `! $ ? # { * ^ : % _`, and before a `-` with a digit behind it (`$!-2`).
+    The rule is `ends_parameter` in `runtime/history_expand.h`; the expansion,
+    the highlighter and the automatic popup all read it.
   - An event's number is its place in `history`, where lesh lists a repeated
     line once.
   - After an event that is not there, lesh prints the message alone; zsh also
