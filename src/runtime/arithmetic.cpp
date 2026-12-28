@@ -459,7 +459,7 @@ public:
 	bool run(arithmetic_result& r, arithmetic_format* format) noexcept {
 		const V value = parse_whole();
 		if constexpr (!Wide) {
-			if (_need_wide) [[unlikely]] {
+			if (_mark != 0) [[unlikely]] {
 				undo();
 				return false;
 			}
@@ -486,7 +486,7 @@ public:
 private:
 
 	[[gnu::noinline]] void need_wide() noexcept {
-		_need_wide = true;
+		_mark = 1;
 		_failed = true;  // no further writes
 		_p = _end;
 	}
@@ -553,8 +553,10 @@ private:
 	bool _out_bare = false;
 	uint8_t _out_base = 0;
 	uint8_t _out_group = 0;
-	// The integer pass met something only the wide one can do.
-	bool _need_wide = false;
+	// The integer pass: it met something only the wide one can do. The wide pass:
+	// the base of the last constant that names one. One byte, so that the eight
+	// of them start as one store.
+	int8_t _mark = 0;
 	const char* _error = nullptr;
 	const char* _zsh_error = nullptr;
 	// How many of the recursive productions are open. See kMaxNesting.
@@ -765,7 +767,11 @@ private:
 			too_many_levels(text.view());
 			return {};
 		}
-		evaluator inner{text.view(), _vars, _mode, _depth, level, static_cast<int16_t>(_frames + 1)};
+		evaluator inner{text.view(), _vars, static_cast<arith_modes>(_mode & ~arith_want_base), _depth, level,
+		                static_cast<int16_t>(_frames + 1)};
+		inner._out_spec = _out_spec;
+		inner._out_bare = _out_bare;
+		inner._out_base = _out_base;
 		V value = inner.parse_whole();
 		if (inner._failed) {
 			const char* at = inner._begin;
@@ -1035,7 +1041,14 @@ private:
 		}
 		if (_p != _end && *_p == '(' && zsh() && at_subscript_flags()) [[unlikely]]
 			return searched_subscript(lv);
-		lv.index = parse_comma().as_integer();
+		if constexpr (Wide) {
+			const int8_t before = _mark;
+			lv.index = parse_comma().as_integer();
+			if (_mark != before) [[unlikely]]
+				forget_subscript_base(before);
+		} else {
+			lv.index = parse_comma().as_integer();
+		}
 		lv.indexed = true;
 		if (!take(']')) {
 			fail_words("expected ']'", "bad math expression: ']' expected");
@@ -1139,6 +1152,8 @@ private:
 			++op_at;
 		const assignment_token op = classify_assignment(op_at, _end);
 		if (op.length != 0 && (!is_logical(op.kind) || zsh())) {
+			if (leaves_element_to_wide())
+				return {};
 			_p = op_at + op.length;
 			V rhs = parse_assignment();
 			if (bash()) [[unlikely]]
@@ -1183,11 +1198,66 @@ private:
 			else
 				need_wide();
 		} else {
+			if (_mark != 0 || _out_spec) [[unlikely]] {
+				store_based(name, value);
+				return;
+			}
 			if (!_vars.set_value(name, value)) [[unlikely]] {
 				_refused = true;
 				fail("readonly variable");
 			}
 		}
+	}
+
+	[[gnu::cold, gnu::noinline]] void store_based(std::string_view name, V& value) noexcept {
+		if constexpr (Wide) {
+			const bool made = _out_spec && !_vars.defined(name);
+			if (!_vars.set_value(name, value)) {
+				_refused = true;
+				fail("readonly variable");
+				return;
+			}
+			const auto output = static_cast<int8_t>(_out_bare ? -_out_base : _out_base);
+			_vars.keep_base(name, _mark, made ? output : int8_t{0});
+		}
+	}
+
+	// A constant named its base. Only zsh's reading remembers it, and only the
+	// wide pass writes integer variables, which keep it.
+	[[gnu::always_inline]] void note_base(uint64_t base) noexcept {
+		if constexpr (Wide)
+			_mark = static_cast<int8_t>(base);
+		if ((_mode & arith_want_base) != 0) [[unlikely]]
+			tell_base(base);
+	}
+
+	[[gnu::cold, gnu::noinline]] void tell_base(uint64_t base) noexcept {
+		// A subscript's constants do not count, and only the wide pass knows
+		// that it is in one.
+		if constexpr (!Wide) {
+			if (std::memchr(_begin, '[', static_cast<size_t>(_end - _begin)) != nullptr) {
+				need_wide();
+				return;
+			}
+		}
+		_vars.literal_base = static_cast<int8_t>(base);
+	}
+
+	[[gnu::cold, gnu::noinline]] void forget_subscript_base(int8_t before) noexcept {
+		_mark = before;
+		if ((_mode & arith_want_base) != 0)
+			_vars.literal_base = before;
+	}
+
+	// The integer pass writes no element, so it stops where it sees that one
+	// will be written.
+	[[nodiscard]] bool leaves_element_to_wide() noexcept {
+		if constexpr (Wide)
+			return false;
+		if (!_live || _failed)
+			return false;
+		need_wide();
+		return true;
 	}
 
 	void store(const lvalue& lv, V& value) noexcept {
@@ -1513,7 +1583,8 @@ private:
 		if (f.string) {
 			args.emplace_back(inside);
 		} else {
-			evaluator each{inside, _vars, _mode, _depth, _recursion, _frames};
+			evaluator each{inside, _vars, static_cast<arith_modes>(_mode & ~arith_want_base), _depth, _recursion,
+			               _frames};
 			each.arguments(args);
 			if (!each._unset_name.empty() && _unset_name.empty())
 				_unset_name = each._unset_name;
@@ -1528,7 +1599,10 @@ private:
 			fail_call("wrong number of arguments", whole);
 			return {};
 		}
-		switch (_vars.call_math_function(f, args)) {
+		const int8_t before = _vars.literal_base;
+		const math_call_end end = _vars.call_math_function(f, args);
+		_vars.literal_base = before;
+		switch (end) {
 			case math_call_end::ok: break;
 			case math_call_end::left:
 				_refused = true;
@@ -1607,10 +1681,13 @@ private:
 
 	// The same for an element.
 	[[gnu::noinline]] V operand(const lvalue& lv) noexcept {
-		const V value = read_lvalue(lv);
 		skip_blanks();
 		const char c = peek();
-		if ((c == '+' || c == '-') && peek(1) == c) {
+		const bool steps = (c == '+' || c == '-') && peek(1) == c;
+		if (steps && leaves_element_to_wide())
+			return {};
+		const V value = read_lvalue(lv);
+		if (steps) {
 			_p += 2;
 			V next = stepped(value, c == '+');
 			store(lv, next);
@@ -1731,6 +1808,8 @@ private:
 		const digit_run run = underscores ? scan_digits_underscored(rest(), base, literal_limit())
 		                                  : scan_digits(rest(), base, literal_limit());
 		_p += run.consumed;
+		if (zsh())
+			note_base(base);
 		return constant(run.value);
 	}
 
@@ -1747,6 +1826,7 @@ private:
 				const digit_run run =
 					scan_digits_underscored(rest(), x == 'x' ? 16 : 2, literal_limit(), true);
 				_p += run.consumed;
+				note_base(x == 'x' ? 16 : 2);
 				return constant(run.value);
 			}
 		}
@@ -1769,6 +1849,7 @@ private:
 			// and leaves it for the caller to refuse.
 			const digit_run octal = scan_digits(rest(), 8, literal_limit());
 			_p += octal.consumed;
+			note_base(8);
 			return constant(octal.value);
 		}
 		_p = after;
@@ -1798,6 +1879,8 @@ private:
 		_p += run.consumed;
 		if (base == 10 && peek() == '#')
 			return based(run.value, true);
+		if (base == 8)
+			note_base(8);
 		return constant(run.value);
 	}
 
@@ -1889,6 +1972,7 @@ private:
 	// printed, not a value - the operand after it is. `[base]digits` is zsh's
 	// old spelling of `base#digits`.
 	[[gnu::noinline]] V output_format() noexcept {
+		const char* const bracket = _p;
 		++_p;
 		const auto bad = [this] {
 			fail_words("bad output format", "bad output format specification");
@@ -1906,6 +1990,7 @@ private:
 			}
 			const digit_run run = scan_digits(rest(), base.value, literal_limit());
 			_p += run.consumed;
+			note_base(base.value);
 			return constant(run.value);
 		}
 		if (_p == _end || *_p != '#')
@@ -1939,7 +2024,23 @@ private:
 		skip_blanks();
 		if (_p == _end)
 			return {};  // `[#16]` alone is zero in that base
-		return parse_unary();
+		return starts_assignment(bracket) ? parse_assignment() : parse_unary();
+	}
+
+	// `[#16] x = 255`: whether an assignment may begin at the `[` at `at`.
+	[[nodiscard]] bool starts_assignment(const char* at) const noexcept {
+		while (at != _begin && is_blank_byte(at[-1]))
+			--at;
+		if (at == _begin)
+			return true;
+		switch (at[-1]) {
+			case '(':
+			case ',': return true;
+			case '=':
+				return at - 1 == _begin || std::strchr("=!<>", at[-2]) == nullptr ||
+				       (at - 2 != _begin && at[-2] != '=' && at[-3] == at[-2]);
+			default: return false;
+		}
 	}
 };
 
@@ -2024,12 +2125,17 @@ size_t format_arithmetic(int64_t value, const arithmetic_format& f, char* out,
 	if (v < 0)
 		out[k++] = '-';
 	if (f.base != 0 && !f.bare) {
-		if (f.c_bases && base == 16)
-			k += static_cast<size_t>(std::snprintf(out + k, capacity - k, "0x"));
-		else if (f.c_bases && base == 8 && f.octal_zeroes)
-			k += static_cast<size_t>(std::snprintf(out + k, capacity - k, "0"));
-		else
-			k += static_cast<size_t>(std::snprintf(out + k, capacity - k, "%u#", base));
+		if (f.c_bases && base == 16) {
+			out[k++] = '0';
+			out[k++] = 'x';
+		} else if (f.c_bases && base == 8 && f.octal_zeroes) {
+			out[k++] = '0';
+		} else {
+			if (base >= 10)
+				out[k++] = static_cast<char>('0' + base / 10);
+			out[k++] = static_cast<char>('0' + base % 10);
+			out[k++] = '#';
+		}
 	}
 	const std::string_view text{digits + d, sizeof digits - d};
 	if (f.group != 0)

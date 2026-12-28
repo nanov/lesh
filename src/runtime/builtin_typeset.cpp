@@ -13,8 +13,7 @@
 //
 // THE LETTERS LESH HAS NO MODEL FOR ARE REFUSED, NOT HALF-DONE: -A (Maps are
 // not built), -h, -H, -t and -f each say they are not supported, status 2,
-// and nothing changes. So is a base after -i other than 10: lesh prints no
-// variable in another base. -E and -F are floating point.
+// and nothing changes. -E and -F are floating point.
 //
 // -T TIES A SCALAR TO AN ARRAY (#367): `typeset -T VAR var [sep]`, see
 // shell_state::tie. `+T` is refused as zsh refuses it: unset either side.
@@ -102,7 +101,7 @@ struct typeset_opts {
 	bool numeric = false;
 	char numeric_kind = 0;
 	uint8_t precision = 0;
-	uint8_t base = 0;  // -i N, 0 when no N was given
+	int8_t base = 0;  // -i N, 0 when no N was given
 	uint8_t show = 0;  // -H, -t, -h: display_flags to set, and to clear
 	uint8_t show_off = 0;
 	// Any letter that changes a variable, as opposed to one that lists.
@@ -203,13 +202,15 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					flip(attr::attr_integer);
 					o.numeric = minus;
 					o.numeric_kind = 0;
-					const uint32_t base = minus ? letter_number(letter, word) : 0;
-					if (base != 0 && (base < 2 || base > 36)) {
-						complain(state, who, "invalid base: %u", base);
-						status = 2;
+					const char* const at = letter;
+					char** const in = word;
+					const uint32_t base = letter_number(letter, word);
+					if ((base < 2 || base > 36) && (letter != at || word != in)) {
+						complain(state, who, "invalid base (must be 2 to 36 inclusive): %u", base);
+						status = 1;
 						return nullptr;
 					}
-					o.base = static_cast<uint8_t>(base);
+					o.base = static_cast<int8_t>(minus ? base : 0);
 					break;
 				}
 				case 'l':
@@ -407,7 +408,7 @@ struct described {
 	uint8_t attrs = 0;
 	uint32_t width = 0;
 	char numeric_kind = 0;  // -E or -F
-	uint8_t base = 10;      // an integer's, -i N
+	int8_t base = 0;        // an integer's (shell_state::numeric_base)
 	uint32_t level = 0;
 	std::string_view value;     // as assigned, for a scalar
 	tl::string float_text;      // a float's value in its form, which value views
@@ -681,7 +682,7 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 		out.put("typeset");
 	// The letters in zsh's order (params.c, pmtypes); a width closes its group.
 	bool open = false;
-	const auto letter = [&](char c, uint32_t number) {
+	const auto letter = [&](char c, int64_t number) {
 		if (!open) {
 			out.put(" -");
 			open = true;
@@ -694,7 +695,7 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 	};
 	if ((d.attrs & attr::attr_integer) != 0)
 		letter(d.numeric_kind == 'e' ? 'E' : d.numeric_kind == 'f' ? 'F' : 'i',
-		       d.numeric_kind == 0 && d.base != 10 ? d.base : 0);
+		       d.numeric_kind == 0 ? d.base : 0);
 	if (d.is_hash)
 		letter('A', 0);
 	else if (d.is_array)
@@ -759,7 +760,7 @@ void put_attribute_words(output_sink& out, const described& d) {
 	};
 	if ((d.attrs & attr::attr_integer) != 0) {
 		word(d.numeric_kind != 0 ? "float" : "integer");
-		if (d.numeric_kind == 0 && d.base != 10)
+		if (d.numeric_kind == 0 && d.base != 0)
 			word(tl::decimal{d.base});
 	}
 	if (d.is_hash)
@@ -2205,6 +2206,7 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 		return option_change::unknown;
 	const auto index = static_cast<size_t>(row);
 	state.set_zsh_option(index, enable);
+	state.note_base_options();
 	return option_change::applied;
 }
 
