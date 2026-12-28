@@ -5465,6 +5465,13 @@ int tree_walking_executor::left_loop(int status) const noexcept {
 	return _aborting && _state.like_zsh() ? 1 : status;
 }
 
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::run_round_traps(int& status) {
+	_state.set_last_status(status);
+	run_pending_traps();
+	if (_exit_requested || _flow != control_flow::normal)
+		status = _state.last_status();
+}
+
 int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 	const node& self = t[n];
 	if (self.children_count < 2)
@@ -5509,7 +5516,7 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 		}
 
 		status = run_node(t, t.child_of(self, 1));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {
@@ -5639,7 +5646,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, word_count));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {
@@ -5688,7 +5695,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 			}
 		}
 		status = run_node(t, t.child_of(self, self.children_count - 1));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {
@@ -5817,7 +5824,7 @@ byte_read read_select_line(shell_state& state, tl::string& line) {
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, self.children_count - 1));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {
@@ -6071,7 +6078,7 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 		if (cond != 0)
 			break;
 		status = run_node(t, t.child_of(self, 0));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {
@@ -6116,7 +6123,7 @@ int tree_walking_executor::run_repeat(const tree& t, node_index n) {
 	int status = 0;
 	for (int64_t i = 0; i < count; ++i) {
 		status = run_node(t, t.child_of(self, 1));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {

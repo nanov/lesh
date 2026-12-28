@@ -3528,10 +3528,13 @@ TEST(UiPtyExecution, ControlCRightBehindEnterAlwaysBringsThePromptBackInBothMode
 
 TEST(UiPtyExecution, ControlCInAShellOwnCommandPaintsOneCaretCAndOnePromptInBothModes) {
 	for (const char* execution : kExecutionModes) {
-		// The third is a body in a layer whose `sleep` is spawned under #434's
+		// The last is a body in a layer whose `sleep` is spawned under #434's
 		// signal window: the terminal's SIGINT is an outsider's, re-delivered.
 		for (const std::string& line :
 		     {std::string{kSayUp} + "while :; do :; done; echo $((1 + 1))-ran-anyway",
+		      // No list in the body, so the loop itself has to look (#504).
+		      std::string{kSayUp} + "repeat 1000000000 :; echo $((1 + 1))-ran-anyway",
+		      std::string{kSayUp} + "for ((;;)) { }; echo $((1 + 1))-ran-anyway",
 		      "x=$(" + announced("sleep 30") + "); echo $((1 + 1))-ran-anyway",
 		      "x=$(:; " + announced("sleep 30") + "); echo $((1 + 1))-ran-anyway"}) {
 			const scratch_home home{kRc};

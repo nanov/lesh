@@ -179,3 +179,6 @@ unsetopt shortloops shortrepeat
 ( eval 'for f in a b;' )
 ( eval 'for ((;;)) print x' )
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
+
+--- a trap runs after each round of a body that is one command (#504)
+trap 'echo "t$?"' USR1; repeat 2 kill -USR1 $$; echo $?; for i (a b) kill -USR1 $$; echo $i; trap 'exit 3' USR1; repeat 1000000000 kill -USR1 $$; echo no

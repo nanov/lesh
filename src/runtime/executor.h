@@ -1270,9 +1270,15 @@ private:
 		// started end with it (#400). A body that is one command - `repeat 200
 		// cat <(x)`, `for i (a b) cat <(x)` - is no list, so no list element
 		// finishes them, and without this every iteration left a child unreaped.
-		void end_iteration(const syntax::tree& t) const noexcept {
+		//
+		// For the same reason the signals are looked at here: a list does it after
+		// each command, and Ctrl-C in `repeat 1000000000 :` or `for ((;;)) { }`
+		// would wait for the last round (#504). `status` is the round's.
+		void end_iteration(const syntax::tree& t, int& status) const {
 			if (t.has_process_subs() && _owner.process_subs_since(_process_subs_mark)) [[unlikely]]
 				_owner.finish_process_subs(_process_subs_mark);
+			if (_owner._state.signals().any_pending()) [[unlikely]]
+				_owner.run_round_traps(status);
 		}
 	private:
 		tree_walking_executor& _owner;
@@ -1280,6 +1286,7 @@ private:
 		const tl::fresh_room _room;  // for the body, after the word list
 	};
 	void run_pending_traps();
+	void run_round_traps(int& status);
 	[[nodiscard]] int run_traps_of_the_line();
 	void abandon_line(int status);
 	// Runs the EXIT trap. True when the BODY itself called `exit`, in which case
