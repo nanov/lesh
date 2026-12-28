@@ -11872,6 +11872,20 @@ TEST(UiPtyGitMarks, ALateMarkOnTheRight) {
 	}
 }
 
+// Nothing else is on that side, so the settings for it are first wanted with the mark.
+TEST(UiPtyGitMarks, ALateMarkOnTheRightStandsAsFarInAsTheUserSays) {
+	const lesh::testing::working_directory_guard back;
+	const marked_repository in{"ZLE_RPROMPT_INDENT=3\n"};
+	in.home.write_config("init.lua", "lesh.prompt.set('lesh-test>{right}{git_dirty::MARK}{git_clean::CLEAN}')\n");
+	shell_on_a_pty shell{in.home, "xterm-256color", nullptr, kRightColumns, kRightRows};
+	ASSERT_TRUE(shell.wait_until_editing());
+	shell.type("cd ~/repo\r");
+	ASSERT_TRUE(in.wait_until_asked(shell, 1)) << shell.seen();
+	in.open_the_gate();
+	const std::string one_in = to_the_edge(kPrompt, "CLEAN");
+	EXPECT_TRUE(right_row(shell, 1, std::string{one_in}.erase(kPrompt.size(), 2)));
+}
+
 // A prompt of two lines on the screen's last row: the second line has a row of its own.
 TEST(UiPtyExecution, ATwoLinePromptAtTheBottomKeepsItsFirstLineInBothModes) {
 	for (const char* execution : kExecutionModes) {

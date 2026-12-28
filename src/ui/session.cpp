@@ -1605,6 +1605,7 @@ void session::take_git(const lua::run_outcome* outcome) {
 	if (!_prompt_engine.render_late(_prompt_facts.view(), ui::prompt::need_git))
 		return;
 	show_prompt();
+	settle_right_prompt();  // it may have had nothing on it till now
 	_loop.prompt_changed();
 	reconcile_prompt_timer();
 }
