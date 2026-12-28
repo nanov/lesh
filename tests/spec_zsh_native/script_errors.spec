@@ -93,3 +93,8 @@ print -r -- $'print one\nprint two; fi\nprint three' >s; "$TESTEE" ./s 2>/dev/nu
 "$TESTEE" -c $'trap "print bye" EXIT\nprint one\n/bin/echo two'; print st $?
 "$TESTEE" -c $'false\n# only a comment\n'; print st $?; "$TESTEE" -c $'\n\n'; print st $?
 "$TESTEE" -c $'print *.none\nprint two' 2>/dev/null; print st $?; "$TESTEE" -c $'return 4\nprint two'; print st $?
+
+--- an interrupt at the prompt of -i -c ends the whole string
+"$TESTEE" -i +m -c $'kill -INT $$\nprint spared' 2>/dev/null; print st $?
+"$TESTEE" -i +m -c $'while true; do kill -INT $$; done\nprint spared' 2>/dev/null; print st $?
+"$TESTEE" -i +m -c $'trap "print T" INT\nkill -INT $$\nprint spared' 2>/dev/null; print st $?
