@@ -128,7 +128,7 @@ TEST(LeshperSemanticMarks, ARepaintWritesEachMarkBeforeItsCell) {
 	lesh::tl::small_string out;
 	blit.paint_into(made.screen, out, &made.prompt_marks);
 	EXPECT_EQ(text_of(out),
-	          "\x1b]133;P;k=i\a\x1b]133;A;redraw=last;cl=line\a$ \x1b]133;B\als\x1b[K\r\x1b[1B"
+	          "\x1b]133;P;k=i\a\x1b]133;A;redraw=last;cl=line\a$ \x1b]133;B\als\x1b[K\r\n"
 	          "\x1b]133;P;k=s\a> \x1b]133;B\ax\x1b[K");
 }
 

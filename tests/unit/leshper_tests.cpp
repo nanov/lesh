@@ -2552,7 +2552,7 @@ TEST(LeshperBlitter, PaintWritesEveryRowAndClearsTheRest) {
 	surface painted{4, 2};
 	painted.write(pool, 0, 0, "hi", style{});
 
-	EXPECT_EQ(blitter{pool}.paint(painted), "hi\x1b[K\r\x1b[1B\x1b[K\x1b[1A");
+	EXPECT_EQ(blitter{pool}.paint(painted), "hi\x1b[K\r\n\x1b[K\x1b[1A");
 }
 
 // ---------------------------------------------------------------------------
@@ -2590,7 +2590,7 @@ TEST(LeshperBlitter, ARowAfterAHardNewlineIsStillPositionedTo) {
 	painted.cursor() = cursor_placement{1, 2, true};
 	ASSERT_TRUE(painted.row_starts_hard_line(1)) << "hard is the default";
 
-	EXPECT_EQ(blitter{pool}.paint(painted), "abcd\r\x1b[1Bef\x1b[K");
+	EXPECT_EQ(blitter{pool}.paint(painted), "abcd\r\nef\x1b[K");
 }
 
 TEST(LeshperBlitter, AMixedFrameUsesEachWhereItIsDue) {
@@ -2604,7 +2604,7 @@ TEST(LeshperBlitter, AMixedFrameUsesEachWhereItIsDue) {
 	painted.set_row_starts_hard_line(1, false);
 	painted.cursor() = cursor_placement{2, 2, true};
 
-	EXPECT_EQ(blitter{pool}.paint(painted), "abcdef\x1b[K\r\x1b[1Bgh\x1b[K");
+	EXPECT_EQ(blitter{pool}.paint(painted), "abcdef\x1b[K\r\ngh\x1b[K");
 }
 
 TEST(LeshperBlitter, TheBlankAWideClusterLeftAtTheEdgeIsWrittenThrough) {
@@ -2715,7 +2715,11 @@ TEST(LeshperBlitter, PaintFromWalksUpToTheFramesTopAndErasesWhatWasBelowIt) {
 	cluster_pool pool;
 	surface painted{4, 2};
 	painted.write(pool, 0, 0, "hi", style{});
-	const std::string body = blitter{pool}.paint(painted);
+	std::string body{blitter{pool}.paint(painted)};
+	// But for the move to the second row: only a first paint has to make it (#516).
+	const std::size_t made = body.find('\n');
+	ASSERT_NE(made, std::string::npos);
+	body.replace(made, 1, "\x1b[1B");
 
 	std::string out;
 	blitter{pool}.paint_from(cursor_placement{0, 0}, painted, out);
@@ -2834,7 +2838,7 @@ TEST(LeshperBlitter, TheIntoFormAppendsSoTheLoopCanReuseOneBuffer) {
 	EXPECT_EQ(out, "keep:x\r");
 }
 
-TEST(LeshperBlitter, NeverEmitsAControlByteOtherThanEscapeOrCarriageReturn) {
+TEST(LeshperBlitter, EmitsNoControlByteOfTheText) {
 	cluster_pool pool;
 	surface painted{8, 2};
 	painted.write(pool, 0, 0, std::string("a\tb\n").append(CJK_MIDDLE), style{});
@@ -2842,11 +2846,27 @@ TEST(LeshperBlitter, NeverEmitsAControlByteOtherThanEscapeOrCarriageReturn) {
 	              style{color::of_rgb(1, 2, 3), color::of_index(9),
 	                    attribute::bold | attribute::undercurl});
 
-	for (const char byte : blitter{pool}.paint(painted)) {
+	// The one `\r\n` between the two rows is the blitter's own.
+	std::string bytes{blitter{pool}.paint(painted)};
+	const std::size_t made = bytes.find("\r\n");
+	ASSERT_NE(made, std::string::npos);
+	bytes.erase(made, 2);
+	for (const char byte : bytes) {
 		const auto value = static_cast<unsigned char>(byte);
 		if (value < 0x20)
 			EXPECT_TRUE(value == 0x1B || value == '\r') << "control byte " << int(value);
 	}
+}
+
+// ON THE SCREEN'S LAST ROW THE SECOND ROW HAS TO BE MADE (#516): ESC[B stays there,
+// and the prompt's second line would stand on its first.
+TEST(LeshperBlitter, AFirstPaintMakesTheRowsBelowItsFirst) {
+	cluster_pool pool;
+	surface painted{4, 3};
+	painted.write(pool, 0, 0, "a", style{});
+	painted.write(pool, 1, 0, "b", style{});
+	painted.write(pool, 2, 0, "c", style{});
+	EXPECT_EQ(blitter{pool}.paint(painted), "a\x1b[K\r\nb\x1b[K\r\nc\x1b[K\r\x1b[2A");
 }
 
 // ---------------------------------------------------------------------------

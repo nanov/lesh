@@ -683,18 +683,15 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 	// WHICH ROWS THE SCREEN ALREADY SHOWS (#231), the bound between the two
 	// down-moves. Replacing a frame: its rows and no more - the cursor's own row
 	// as the floor, because a caller could not have put the cursor on a row that
-	// is not there. Every other entry keeps the contract it always had - `update`
-	// shows exactly `previous`, whose height is `desired`'s, and `paint` starts
-	// at the origin of a frame nothing has contradicted - so their bytes do not
-	// move. The one growth this cannot see is `paint` of a multi-row FIRST frame
-	// on the screen's last row; that frame is a prompt the shell has just pushed
-	// a newline out for, not a widget growing over live input, and widening
-	// `paint`'s contract is not this ticket's to decide.
+	// is not there. `update` shows exactly `previous`, whose height is `desired`'s.
+	// A FIRST PAINT KNOWS ITS OWN ROW ALONE (#516): a prompt of two lines on the
+	// screen's last row has to scroll for the second one, where ESC[B would stay and
+	// write it over the first.
 	const std::uint16_t established =
 		from != nullptr
 			? std::max(from->row,
 			           static_cast<std::uint16_t>(frame_rows > 0 ? frame_rows - 1 : 0))
-			: static_cast<std::uint16_t>(desired.rows() > 0 ? desired.rows() - 1 : 0);
+			: static_cast<std::uint16_t>(!repaint && desired.rows() > 0 ? desired.rows() - 1 : 0);
 	emitter terminal{out, *_pool, _caps, start, desired.columns(), established};
 	if (from != nullptr) {
 		terminal.move_to_frame_top(from->row);
