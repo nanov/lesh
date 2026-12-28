@@ -6200,6 +6200,16 @@ int tree_walking_executor::run_case_dialect(const tree& t, const node& self, exp
 	return run_case_items<true>(t, self, ex, text, last);
 }
 
+// zsh ends the line at a bad pattern as at any error, and still answers 0: the
+// `case` had no status yet.
+[[gnu::cold]] int tree_walking_executor::case_pattern_failed(const expander& ex) {
+	if (!ex.refused_pattern())
+		return kExpansionError;
+	_expansion_error = false;
+	_state.set_last_status(0);
+	return 0;
+}
+
 template <bool Dialect>
 inline int tree_walking_executor::run_case_items(const tree& t, const node& self, expander& ex,
                                           std::string_view text, bool last) {
@@ -6231,7 +6241,7 @@ inline int tree_walking_executor::run_case_items(const tree& t, const node& self
 			// A pattern that could not be expanded stops the construct, as the
 			// subject does.
 			if (expansion_failed(ex)) [[unlikely]]
-				return kExpansionError;
+				return case_pattern_failed(ex);
 			if (pattern_match(pattern[0], text, /*period_is_special=*/false)) {
 				matched = true;
 				break;
@@ -6239,7 +6249,7 @@ inline int tree_walking_executor::run_case_items(const tree& t, const node& self
 		}
 		if constexpr (Dialect)
 			if (expansion_failed(ex)) [[unlikely]]
-				return kExpansionError;
+				return case_pattern_failed(ex);
 		if (!matched)
 			continue;
 
@@ -6915,8 +6925,9 @@ int tree_walking_executor::run_eval_builtin(std::string_view source) {
 	// In bash the `eval` is a command that failed, beside the one inside it.
 	if (shell == emulation::bash)
 		_status_tested = 0;
-	// zsh's error abort stops here: the eval returns 1 (abort_to_eval).
-	return contain_abort() ? _state.last_status() : status;
+	// zsh's error abort stops here: the eval returns 1 (abort_to_eval), also for
+	// a `case` that answered 0 (case_pattern_failed).
+	return contain_abort() ? std::max(_state.last_status(), 1) : status;
 }
 
 namespace {
@@ -8488,6 +8499,16 @@ bool literal_subscripts(std::string_view text, size_t& i) noexcept {
 // idea where a word ends. Conservative by construction: a `$` inside single
 // quotes or after a backslash is judged as if it expanded, which can only send
 // a command to the fork it would have taken anyway.
+bool opens_too_often(std::string_view pattern) noexcept {
+	int brackets = 0;
+	int groups = 0;
+	for (const char c : pattern) {
+		brackets += c == '[' ? 1 : c == ']' ? -1 : 0;
+		groups += c == '(' ? 1 : c == ')' ? -1 : 0;
+	}
+	return brackets > 0 || groups > 0;
+}
+
 bool expands_without_effects(std::string_view text, bool nounset) noexcept {
 	const auto take_name = [&](size_t& k) {
 		const size_t start = k;
@@ -8554,6 +8575,10 @@ bool expands_without_effects(std::string_view text, bool nounset) noexcept {
 				++i;
 				if (i < text.size() && text[i] == text[i - 1])
 					++i;
+				// zsh's bad pattern, `${v#[a}` (#511). A `[` too many for the
+				// brackets that close before the next `}` may be one.
+				if (opens_too_often(text.substr(i, text.find('}', i) - i))) [[unlikely]]
+					return false;
 				break;
 			default:
 				return false;
@@ -10127,6 +10152,13 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 	}
 	if (append)
 		++eq;
+	if ((self.aux & syntax::extended_subscript) != 0 && subscript.empty() && _state.like_zsh())
+		[[unlikely]] {
+		report_zsh({}, "not an identifier: %.*s[]", static_cast<int>(name.size()), name.data());
+		_expansion_error = true;
+		zsh_expansion_failed(false);
+		return true;
+	}
 	expander ex = make_expander();
 	if ((self.aux & syntax::extended_subscript) != 0)
 		return apply_element_assignment(t, n, head, name, subscript, eq, ex, blocks, traced);

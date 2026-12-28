@@ -1377,7 +1377,7 @@ private:
 			advance();
 
 		while (peek().kind == token_kind::word) {
-			_scratch.push(word_node(advance(), node_kind::word, word_role::pattern));
+			_scratch.push(pattern_node(advance()));
 			++patterns;
 			if (peek().kind != token_kind::pipe)
 				break;
@@ -1423,7 +1423,7 @@ private:
 				_lex_mode = lex_mode::case_pattern;
 			}
 			if (peek().kind == token_kind::word) {
-				_scratch.push(word_node(advance(), node_kind::word, word_role::pattern));
+				_scratch.push(pattern_node(advance()));
 			} else if (peek().kind == token_kind::pipe || peek().kind == token_kind::rparen ||
 			           peek().kind == token_kind::or_if) {
 				_scratch.push(word_node(pattern_token(peek().offset, 0), node_kind::word,
@@ -1496,8 +1496,7 @@ private:
 				++from;
 			while (to > from && is_pattern_blank(text[to - 1]))
 				--to;
-			_scratch.push(word_node(pattern_token(whole.offset + from, to - from),
-			                        node_kind::word, word_role::pattern));
+			_scratch.push(pattern_node(pattern_token(whole.offset + from, to - from)));
 			++patterns;
 			piece = i + 1;
 		}
@@ -1856,7 +1855,9 @@ private:
 			const word_role role = binary == cond_op::str_eq || binary == cond_op::str_ne
 				? word_role::cond_pattern
 				: binary == cond_op::regex ? word_role::cond_regex : word_role::cond_operand;
-			_scratch.push(word_node(advance_as(lex_mode::conditional), node_kind::word, role));
+			const uint32_t right = advance_as(lex_mode::conditional);
+			_scratch.push(role == word_role::cond_pattern ? pattern_node(right, role)
+			                                              : word_node(right, node_kind::word, role));
 			return cond_node(node_kind::cond_binary, first, binary, mark);
 		}
 		if (dash_word && !_bash_grammar) {
@@ -3787,6 +3788,16 @@ private:
 	//
 	// The kind is a parameter because an assignment prefix is the same token with
 	// the same defect: `x="abc` is as unterminated as `echo "abc`.
+	// A word read as a pattern. A `[` alone is a bad one there, where the lexer
+	// marks it as nothing but the command `[`.
+	[[nodiscard]] node_index pattern_node(uint32_t at, word_role role = word_role::pattern) noexcept {
+		if (_tree.token_at(at).length == 1 && text_of_token(at) == "[") [[unlikely]] {
+			token bracket = _tree.token_at(at);
+			bracket.flags |= flag_open_bracket;
+			_tree.set_token(at, bracket);
+		}
+		return word_node(at, node_kind::word, role);
+	}
 	[[nodiscard]] node_index word_node(uint32_t at, node_kind kind,
 	                                   word_role role = word_role::ordinary) noexcept {
 		node w;

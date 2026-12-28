@@ -2668,6 +2668,8 @@ TEST_F(ExecutorTest, AnEmptyBracketIsASetWhereZshExpands) {
 		state.install_emulation({e, true});
 		EXPECT_EQ(capture(probe), "none\nnone\nset\nabc\n");
 		EXPECT_EQ(capture("echo a[]"), "a[]\n");
+		// Nor is a set nothing closes a bad pattern there, as it is in zsh (#511).
+		EXPECT_EQ(capture("case '[a' in [a) echo y;; esac; v='[ab'; echo ${v#[a}"), "y\nb\n");
 	}
 }
 

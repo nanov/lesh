@@ -1063,6 +1063,32 @@ void expander::append_value(std::string_view bytes, expand_context ctx) noexcept
 	append(bytes);
 }
 
+namespace {
+// Whether a `[` or `(` of the text may have no other half in it. A plain set and
+// a group of plain text are closed at a glance; is_unbalanced reads the rest.
+bool may_be_open(std::string_view text) noexcept {
+	int depth = 0;
+	for (size_t i = 0; i < text.size(); ++i) {
+		const char c = text[i];
+		if (c == '(') {
+			++depth;
+		} else if (c == ')') {
+			depth -= depth > 0 ? 1 : 0;  // a `)` too many is text
+		} else if (c == '[') {
+			i += i + 1 < text.size() && (text[i + 1] == '!' || text[i + 1] == '^') ? 2 : 1;
+			if (i >= text.size() || text[i] == ']' || text[i] == '[' || text[i] == '\\')
+				return true;
+			while (++i < text.size() && text[i] != ']')
+				if (text[i] == '[' || text[i] == '\\')
+					return true;
+			if (i == text.size())
+				return true;
+		}
+	}
+	return depth != 0;
+}
+} // namespace
+
 inline void expander::note_alternatives(std::string_view value, expand_context ctx) noexcept {
 	if (ctx.pattern) [[unlikely]]
 		note_pattern_value(value);
@@ -1083,6 +1109,12 @@ inline void expander::note_alternatives(std::string_view value, expand_context c
 	if ((seen & value_alternatives) != 0 && !_options.on(zsh_opt::opt::shglob) && has_alternatives(value))
 		_value_notes |= value_alternatives;
 	if ((seen & value_brackets) != 0 && _options.on(zsh_opt::opt::zshdiagnostics))
+		_value_notes |= value_brackets;
+}
+
+// The same of the pattern's own text: `${v#[a}` is a bad pattern (#511).
+void expander::note_pattern_text(std::string_view text) noexcept {
+	if (may_be_open(text) && _options.on(zsh_opt::opt::zshexpansion))
 		_value_notes |= value_brackets;
 }
 
@@ -3327,6 +3359,14 @@ std::string_view expander::equals_value(std::string_view text) noexcept {
 // first, and so does build_argv.
 int expander::literal_word_globs(const syntax::node& n, std::string_view text,
                                  uint8_t flags) noexcept {
+	// A pattern of `[[ == ]]` or `case`, which the option is not asked about (#511).
+	if ((flags & syntax::flag_open_bracket) != 0 && n.kind == syntax::node_kind::word &&
+	    (static_cast<syntax::word_role>(n.aux) == syntax::word_role::cond_pattern ||
+	     static_cast<syntax::word_role>(n.aux) == syntax::word_role::pattern) &&
+	    _options.on(zsh_opt::opt::zshexpansion) && zsh_opt::patterns_off == 0) {
+		refuse_pattern(text);
+		return _refused ? -1 : 0;
+	}
 	if (!_glob_enabled || n.kind != syntax::node_kind::word ||
 	    (static_cast<syntax::word_role>(n.aux) != syntax::word_role::ordinary &&
 	     static_cast<syntax::word_role>(n.aux) != syntax::word_role::command_name))
@@ -4343,6 +4383,9 @@ std::string_view expander::substitute_captured(std::string_view value,
 		                                          .pattern = true,
 		                                          .literal_values = !_options.on(zsh_opt::opt::globsubst),
 		                                          .mode = lex_mode::word_interior});
+	if (pat.data() == pattern.data() && may_be_open(pat) &&
+	    _options.on(zsh_opt::opt::zshexpansion) && is_unbalanced(pat)) [[unlikely]]
+		refuse_pattern(pat);
 	// bash's empty pattern matches only where it is anchored.
 	if (pat.empty() && (kind == replace_kind::all || kind == replace_kind::first) &&
 	    _options.on(zsh_opt::opt::basharrays)) [[unlikely]]
@@ -5255,7 +5298,9 @@ void expander::refuse_pattern(std::string_view pattern) noexcept {
 	if (_grouped && pattern.size() > 2)
 		pattern = pattern.substr(1, pattern.size() - 2);
 	_refused = true;
-	fail("bad pattern: %.*s", static_cast<int>(pattern.size()), pattern.data());
+	// Written without the escapes a quoted byte has.
+	char* const plain = _blocks.take(pattern.size() + 1, 1);
+	fail("bad pattern: %.*s", static_cast<int>(remove_pattern_escapes(pattern, plain)), plain);
 }
 
 void expander::check_pattern(std::string_view pattern, uint8_t dialect) noexcept {
@@ -8607,8 +8652,12 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// expression can open in one and close in another - `[a$x` with x=`]`
 				// globs - so the segment test stays generous on purpose and
 				// expand_pathnames decides on the assembled word (#204).
-				if (ctx.split && has_pattern_characters(body, glob_characters()))
-					_field_globbable = true;
+				if (ctx.split) {
+					if (has_pattern_characters(body, glob_characters()))
+						_field_globbable = true;
+				} else if (ctx.pattern) {
+					note_pattern_text(body);
+				}
 				// Backslash removal is part of quote removal, and which bytes a
 				// backslash escapes depends on the context - see
 				// expand_context::escapes, where the three sets live.
@@ -9132,9 +9181,13 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							break;
 						}
 						if (!found) {
-							if (report_unset(p.name))
+							if (report_unset(p.name)) {
 								status = expansion_status::parameter_unset;
-							break;
+								break;
+							}
+							if (!may_be_open(p.argument) || !_options.on(zsh_opt::opt::zshexpansion))
+								break;
+							value = {};  // zsh looks at the pattern all the same (#511)
 						}
 						// Before the pattern, which may assign this variable.
 						value = pin_value(value, p.argument);

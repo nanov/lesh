@@ -729,6 +729,7 @@ private:
 	[[gnu::noinline, gnu::cold]] int run_case_dialect(const syntax::tree& t,
 	                                                  const syntax::node& self, expander& ex,
 	                                                  std::string_view text, bool last);
+	int case_pattern_failed(const expander& ex);
 	template <bool Dialect>
 	[[gnu::always_inline]] int run_case_items(const syntax::tree& t, const syntax::node& self,
 	                                          expander& ex,

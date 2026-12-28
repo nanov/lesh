@@ -840,6 +840,7 @@ private:
 	static constexpr uint8_t value_alternatives = 1, value_brackets = 2;
 	void note_pattern_value(std::string_view value) noexcept;
 	void settle_pattern(tl::arena_array<char>& pattern) noexcept;
+	void note_pattern_text(std::string_view text) noexcept;
 	[[nodiscard]] bool is_unbalanced(std::string_view pattern) const noexcept;
 	[[nodiscard]] std::string_view append_value_tilde(std::string_view value,
 	                                                  expand_context ctx) noexcept;

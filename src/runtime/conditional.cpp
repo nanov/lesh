@@ -201,7 +201,8 @@ bool tree_walking_executor::condition_operand(const tree& t, node_index word, ex
 	else
 		(void)ex.expand_word(t, word, scratch);
 	if (expansion_failed(ex)) {
-		if (ex.refused_pattern())
+		if (ex.refused_pattern() &&
+		    static_cast<syntax::word_role>(t[word].aux) == syntax::word_role::cond_pattern)
 			_expansion_error = false;  // the condition's 2, not 1
 		return false;
 	}
