@@ -37,7 +37,7 @@ enum class complete_case : std::uint8_t {
 // What an ambiguous Tab opens.
 enum class complete_menu : std::uint8_t {
 	select = 0,  // a navigable menu, the first entry selected (zsh `menu select`)
-	cycle = 1,   // each Tab writes the next entry into the line (zsh `menu_complete`)
+	cycle = 1,   // the same: every list but the next writes its entry into the line
 	list = 2,    // the list only, nothing selected; the next key closes it (bash)
 	// A small float at the word being completed, nvim-cmp's and blink's look
 	// (#381, ADR-0023 step 3). The three above are the menu BELOW the line, so
@@ -49,7 +49,7 @@ enum class complete_menu : std::uint8_t {
 enum class complete_enter : std::uint8_t {
 	moved = 0,   // inserts the row a key opened it on or moved to, else runs the line
 	accept = 1,  // inserts the highlighted row if any, else runs the line
-	line = 2,    // always closes the popup and runs the line as typed
+	line = 2,    // always closes the popup and runs the line as it stands
 };
 
 // What paints a file-shaped candidate's name.
@@ -143,7 +143,7 @@ struct completion_settings {
 	// says Tab opens. Off costs `step` one branch.
 	bool auto_open = false;
 	complete_colors colors = complete_colors::ls;
-	// The popup opens with its first row highlighted (nvim-cmp `select`).
+	// The popup opens on its first row, with that name in the line.
 	bool preselect = true;
 	complete_enter enter = complete_enter::moved;
 	// A header row per kind (commands, builtins, directories, files ...),

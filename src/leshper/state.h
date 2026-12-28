@@ -555,8 +555,8 @@ struct pager_state {
 	bool open = false;
 
 	// OPEN WITH NOTHING SELECTED (#371, #381): a `list` menu, a `popup` with
-	// `preselect = false`, and a `cycle` menu re-listed after typing, until a
-	// move picks an entry.
+	// `preselect = false`, what a folder holds, and a list typed at, until a move
+	// picks an entry.
 	bool unselected = false;
 
 	// THE POPUP'S ENTER RULE (#381, ADR-0023 B6): set by the first move, and by
@@ -580,6 +580,20 @@ struct pager_state {
 	bool by_key = false;
 	// Opened by this very event, whose edit is not the word moving on.
 	bool opening = false;
+
+	// THE ROW IT IS ON STANDS IN THE LINE, as in zsh's menu and in fish: a
+	// completion's list, where a move writes the row over the last one. False for
+	// a `list` menu and for every other client.
+	bool writes = false;
+	// It does now, over `[replace_from, replace_to)`, and the line was `line`
+	// when it was written.
+	bool written = false;
+	generation line{};
+	// All of that is ONE undo step, the last one: a swap replaces it, Escape takes
+	// it back. False where the row is what was typed, and nothing changed.
+	bool stepped = false;
+	// It lists what the folder lesh has just put into the line holds, on no row.
+	bool folder = false;
 
 	// An automatic popup whose word has moved on from its list, where the list
 	// could not follow at once (#457): it is the last word's until the pause ends
@@ -644,6 +658,11 @@ struct pager_state {
 		automatic = false;
 		by_key = false;
 		opening = false;
+		writes = false;
+		written = false;
+		line = generation{};
+		stepped = false;
+		folder = false;
 		stale = false;
 		held.clear();
 		rows.clear();

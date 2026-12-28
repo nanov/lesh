@@ -709,6 +709,9 @@ int32_t complete_as(lesh_editor* editor, bool as_popup) {
 		return status;
 	if (as_popup)
 		(void)lesh_pager_force_menu(editor, LESH_PAGER_MENU_POPUP);
+	// What was asked for is in the line, so the folder's list is on no row: Enter
+	// runs `cd src/`, and the next Tab writes the first name in it.
+	(void)lesh_pager_preselect(editor, 0);
 	offered = 0;
 	status = offer_completion(editor, completion_action(as_popup), &outcome, false, &offered);
 	if (status == LESH_OK)

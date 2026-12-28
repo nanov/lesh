@@ -1000,6 +1000,8 @@ void fill_vi_replace_char(keymap& into) {
 // reference shells agree on (fish inserts and re-runs; zsh's `menu-select`
 // ends menu selection on a self-insert). Opaque STAYS: the floor would type
 // the character but nothing would re-run the completer.
+// Behind a name that stands in the line (`pager_state::written`) a character
+// keeps it and closes the list, as in both.
 //
 // EVERY OTHER KEY ENDS THE LIST (#492, `yields`) and does what it does without
 // one, as in zsh and fish: Ctrl-U clears the line, Ctrl-X Ctrl-E edits it, and a
@@ -1051,13 +1053,15 @@ void fill_pager(keymap& into) {
 //
 // NOT OPAQUE, which is the whole difference. The user is typing a line and
 // has asked for nothing, so Enter, Up, Right and every printable must mean
-// what they mean with no popup on the screen. These four enter it or close
-// it; entering swaps this layer for `pager` above.
+// what they mean with no popup on the screen. The first four enter it or close
+// it; entering swaps this layer for `pager` above. The slash is typed as ever,
+// but for one behind a folder whose slash lesh has just written.
 void fill_pager_auto(keymap& into) {
 	bind_notation(into, "<Tab>", "pager_next");
 	bind_notation(into, "<S-Tab>", "pager_previous");
 	bind_notation(into, "<Down>", "pager_next_row");
 	bind_notation(into, "<Esc>", "popup_dismiss");
+	bind_notation(into, "/", "pager_self_insert");
 }
 
 // --- picker: Ctrl-R's list (#251) -----------------------------------------

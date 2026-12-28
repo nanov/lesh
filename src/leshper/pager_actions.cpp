@@ -51,6 +51,9 @@ int32_t give_the_key_back(lesh_editor* editor, const lesh_invocation* how) {
 	return lesh_push_input(editor, how->keys, how->keys_length);
 }
 
+int32_t list_the_folder(lesh_editor* editor, bool as_popup);
+bool is_popup(lesh_editor* editor);
+
 int32_t move_by(lesh_editor* editor, const lesh_invocation* how, int64_t by, uint32_t axis) {
 	// INTO AN AUTOMATIC POPUP WHOSE WORD HAS MOVED ON (#453): the list is the
 	// last word's, so it is filled again first. Nothing left to walk is the key
@@ -61,7 +64,19 @@ int32_t move_by(lesh_editor* editor, const lesh_invocation* how, int64_t by, uin
 		if (lesh_pager_auto_state(editor, nullptr) != LESH_OK)
 			return give_the_key_back(editor, how);
 	}
+	size_t count = 0;
+	size_t selected = 0;
+	const bool only = lesh_pager_status(editor, nullptr, &count, &selected) == LESH_OK
+	                  && count == 1 && selected == SIZE_MAX;
 	const int32_t status = lesh_pager_move(editor, by, axis);
+	// INTO A LIST OF ONE: there is nothing to swap it for, so it is completed, as
+	// Tab with no list open completes the only match.
+	uint32_t trailer = 0;
+	if (only && status == LESH_OK && lesh_pager_written(editor, &trailer) == LESH_OK) {
+		const bool popup = is_popup(editor);
+		const int32_t accepted = lesh_pager_accept(editor);
+		return accepted == LESH_OK && trailer == '/' ? list_the_folder(editor, popup) : accepted;
+	}
 	// A move with no pager is not an error: a key bound in the pager's map can
 	// only arrive while it is pushed, and a user who bound one elsewhere gets
 	// nothing rather than a beep.
@@ -138,11 +153,10 @@ int32_t pager_confirm(lesh_editor* editor, const lesh_invocation*, void*) {
 	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
 }
 
+// Escape: the line is what was typed again, and a popup stays closed for this
+// word (#453).
 int32_t pager_close(lesh_editor* editor, const lesh_invocation*, void*) {
-	// One that opened by itself stays closed for this word (#453).
-	if (lesh_pager_auto_dismiss(editor) == LESH_OK)
-		return LESH_OK;
-	return lesh_pager_close(editor);
+	return lesh_pager_cancel(editor);
 }
 
 // --- Typing (#230, which retired F-29's filter) -----------------------------
@@ -253,6 +267,37 @@ int32_t relist_completions(lesh_editor* editor) {
 	return lesh_pager_show(editor);
 }
 
+// What the folder just named in the line holds, on no row.
+int32_t list_the_folder(lesh_editor* editor, bool as_popup) {
+	(void)lesh_pager_preselect(editor, 0);
+	if (as_popup)
+		(void)lesh_pager_force_menu(editor, LESH_PAGER_MENU_POPUP);
+	(void)lesh_pager_auto_ask(editor);   // refused where the list is not the popup
+	return relist_completions(editor);
+}
+
+// A CHARACTER TYPED BEHIND A NAME FROM THE LIST keeps the name and closes the
+// list, as in zsh and in fish: it is the next word's, or the next part of the
+// path. The byte lesh added behind the name gives way as zsh's does: `/` and a
+// space are not doubled, and `;`, `&` and `|` take the space's place. `/` behind
+// a folder lists what is in it.
+int32_t type_behind_the_name(lesh_editor* editor, const lesh_invocation* how, uint32_t trailer) {
+	const char one = how->keys_length == 1 ? how->keys[0] : '\0';
+	const bool popup = is_popup(editor);
+	int32_t status = lesh_pager_accept(editor);
+	if (status != LESH_OK)
+		return status;
+	if (one == '/' && trailer == '/')
+		return list_the_folder(editor, popup);
+	if (one == ' ' && trailer == ' ')
+		return LESH_OK;
+	size_t cursor = 0;
+	if (trailer == ' ' && (one == ';' || one == '&' || one == '|')
+	    && lesh_cursor_get(editor, &cursor) == LESH_OK && cursor > 0)
+		status = lesh_buffer_replace(editor, cursor - 1, cursor, nullptr, 0);
+	return status != LESH_OK ? status : lesh_action_invoke(editor, "self_insert", how);
+}
+
 // The keymap's DEFAULT ACTION (#230). #117 decision 4 built the per-keymap
 // default for exactly this dispatch shape; what changed is what it DOES: the
 // key edits the buffer through the ordinary `self_insert` - composed by name,
@@ -267,6 +312,13 @@ int32_t pager_self_insert(lesh_editor* editor, const lesh_invocation* how, void*
 	const unsigned char first = static_cast<unsigned char>(how->keys[0]);
 	if (how->keys_length == 1 && (first < 0x20 || first == 0x7F))
 		return LESH_OK;
+	uint32_t trailer = 0;
+	if (lesh_pager_written(editor, &trailer) == LESH_OK)
+		return type_behind_the_name(editor, how, trailer);
+	if (first == '/' && lesh_pager_slash(editor) == LESH_OK)
+		return LESH_OK;
+	if (lesh_pager_auto_state(editor, nullptr) == LESH_OK)
+		return lesh_action_invoke(editor, "self_insert", how);   // `pager_auto`'s slash
 	// An automatic popup is filtered after the step (`follow_typing`, #457),
 	// entered or not, and a typed character is the line's again: nothing stays selected.
 	const bool waits = lesh_pager_auto_leave(editor) == LESH_OK;
@@ -308,6 +360,13 @@ int32_t popup_dismiss(lesh_editor* editor, const lesh_invocation*, void*) {
 
 int32_t pager_backspace(lesh_editor* editor, const lesh_invocation* how, void*) {
 	lesh_invocation none{};
+	// Behind a name from the list it is the line's Backspace, as in zsh and fish.
+	if (lesh_pager_written(editor, nullptr) == LESH_OK) {
+		const int32_t kept = lesh_pager_accept(editor);
+		return kept != LESH_OK
+		           ? kept
+		           : lesh_action_invoke(editor, "delete_backward_char", how != nullptr ? how : &none);
+	}
 	const bool waits = lesh_pager_auto_leave(editor) == LESH_OK;
 	const int32_t status =
 		lesh_action_invoke(editor, "delete_backward_char", how != nullptr ? how : &none);

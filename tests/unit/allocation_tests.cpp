@@ -1407,6 +1407,53 @@ TEST_F(AllocationTest, TypingWithTheAutomaticPopupOnOrOffCostsNoHeap) {
 	}
 }
 
+// Tab held down in an open list: each press swaps the name in the line, and that
+// is one undo step however long it is held.
+TEST_F(AllocationTest, SwappingTheNameInTheLineCostsNoHeap) {
+	using namespace lesh::leshper;
+	log::shutdown();
+	const lesh::testing::temp_path scratch;
+	for (int i = 0; i < 300; ++i)
+		std::ofstream{scratch.file((i % 2 == 0 ? "name-" : "name-longer-than-it-has-inline-")
+		                           + std::to_string(i))} << "x";
+	lesh::ui::directory_cache cache;
+	lesh::ui::shell_completer completer{nullptr, cache};
+	lesh::ui::editor_host host{nullptr, &completer, &cache};
+	state s;
+	s.columns = 80;
+	s.rows = 24;
+	registry& reg = context_of(s).actions();
+	reg.host = &host;
+	reg.completion.menu = complete_menu::popup;
+	std::string tab;
+	ASSERT_TRUE(parse_key_notation("<Tab>", tab));
+	context_of(s).keymaps().find(keymap_registry::emacs)->bind(tab, "complete_word");
+	apply_edit(s, position{}, position{}, "cat " + scratch.dir() + "/n");
+	s.cursor = s.buffer.end_position();
+	const std::string typed{s.buffer.text()};
+	cluster_pool pool;
+	layout reused;
+	const auto press = [&] {
+		(void)step(s, key_event::of(U'\t'));
+		layout_input in = input_for(s, "$ ");
+		lay_out(pool, in, reused);
+	};
+	press();
+	ASSERT_TRUE(s.pager.written);
+	const std::size_t steps = s.undo.step_count();
+	for (int i = 0; i < 310; ++i)
+		press();
+	const std::size_t reads = cache.reads();
+	EXPECT_EQ(mallocs_during([&] {
+		for (int i = 0; i < 600; ++i)
+			press();
+	}), 0u);
+	EXPECT_EQ(cache.reads(), reads);
+	EXPECT_EQ(s.undo.step_count(), steps);
+	(void)step(s, key_event::of(U'\x1b'));
+	EXPECT_EQ(s.buffer.text(), typed);
+}
+
 // #457: a letter and a Backspace in the open automatic popup filter the list in
 // the key's turn - the real host and completer over a real directory, and the
 // frame laid out and drawn after it.

@@ -5893,11 +5893,18 @@ TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 		shell.type("\r");
 		ran("content-of-album");
 
-		// After another letter Enter runs the line as typed.
+		// Escape gives back what was typed, and Enter runs that.
+		open_popup();
+		shell.type("\x1b[27u");
+		shell.type("\r");
+		ran("al: No such file");
+
+		// A letter keeps the name and is the next word's: Enter runs both.
 		open_popup();
 		shell.type("p");
 		shell.type("\r");
-		ran("alp: No such file");
+		++expected_counts["content-of-album"];
+		ran("p: No such file");
 
 		// `album.txt` opens highlighted; Down moves to `alpha.txt`, Enter
 		// takes it and the second Enter runs it.
@@ -5914,11 +5921,10 @@ TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
 		shell.type("\x15" "cat al\r");
 		ran("al: No such file");
 
-		// Typing narrows it to one, Tab moves onto it (it does not take it),
-		// and Ctrl-Y takes it.
+		// Tab goes on, Shift-Tab goes back, and Ctrl-Y keeps what is there.
 		open_popup();
-		shell.type("b");
 		shell.type("\t");
+		shell.type("\x1b[Z");
 		shell.type("\x19");
 		shell.type("\r");
 		ran("content-of-album");
@@ -6181,62 +6187,33 @@ void make_al_files(const scratch_home& home) {
 
 } // namespace
 
-TEST(UiPtyCompletion, TypingOverTheMenuEditsTheBufferAndNarrowsTheMenu) {
+TEST(UiPtyCompletion, ALetterBehindTheNameKeepsItAndClosesTheMenu) {
 	const scratch_home home{kRc};
 	make_al_files(home);
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(menu_is_open(shell)) << "saw: " << shell.seen();
 
-	// The reported keystroke, then the report's own confirmation: a forced
-	// full repaint, which paints the input line contiguously. The resize waits
-	// for the keystroke's own paint (#358): see `type_then_repaint`.
-	ASSERT_TRUE(type_then_repaint(shell, "p", "pha.txt", 100)) << "saw: " << shell.seen();
-	ASSERT_TRUE(shell.wait_for_uncoloured("cat alp"))
-		<< "the keystroke never reached the input line; saw: " << shell.seen();
-
-	// The narrowed menu, on everything from that repaint onwards: the frame
-	// paints top to bottom, so the menu follows the line - `alpha.txt` alone.
+	ASSERT_TRUE(type_then_repaint(shell, "p", "p", 100)) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for_uncoloured("cat album.txt p")) << "saw: " << shell.seen();
 	const std::string plain = shell.uncoloured();
-	const std::string_view tail =
-		std::string_view{plain}.substr(plain.find("cat alp"));
-	EXPECT_NE(tail.find("alpha.txt"), std::string_view::npos)
-		<< "the narrowed menu did not paint; saw: " << shell.seen();
-	EXPECT_EQ(tail.find("album.txt"), std::string_view::npos)
-		<< "the menu did not narrow to the grown token; saw: " << shell.seen();
+	EXPECT_EQ(plain.find("alpha.txt", plain.rfind("cat album.txt p")), std::string::npos)
+		<< "the menu stayed; saw: " << shell.seen();
 
-	// And the BUFFER is `cat alp` - Ctrl-G closes the menu, Enter runs the
-	// line, and only execution reads the buffer itself.
-	shell.type("\x07\r");
-	EXPECT_TRUE(shell.wait_for_uncoloured("alp: No such file"))
-		<< "the buffer did not hold `cat alp`; saw: " << shell.seen();
+	// The list is gone, so Enter is the line's.
+	shell.type("\r");
+	EXPECT_TRUE(shell.wait_for_uncoloured("cat: p: No such file")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for(kPrompt, 3)) << "no prompt after the run; saw: " << shell.seen();
 }
 
-TEST(UiPtyCompletion, BackspaceOverTheMenuWidensItAndShortensTheBuffer) {
+TEST(UiPtyCompletion, BackspaceBehindTheNameTakesItsSpaceAndClosesTheMenu) {
 	const scratch_home home{kRc};
 	make_al_files(home);
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(menu_is_open(shell)) << "saw: " << shell.seen();
-
-	ASSERT_TRUE(type_then_repaint(shell, "p", "pha.txt", 100)) << "saw: " << shell.seen();
-	ASSERT_TRUE(shell.wait_for_uncoloured("cat alp")) << "saw: " << shell.seen();
-	const std::size_t album_paints = shell.count_of_uncoloured("album.txt");
-
-	// Backspace: an ordinary buffer edit, and the wider menu comes back -
-	// `album.txt` painted again, which it never is while the token is `alp`.
-	// The same full-repaint trick as above: the widening diff writes only
-	// `bum.txt` after the shared `al` the narrow menu already showed, so the
-	// name is made contiguous by one more resize - sent only once that diff
-	// is on the wire (#358).
-	ASSERT_TRUE(type_then_repaint(shell, "\x7f", "bum.txt", 110)) << "saw: " << shell.seen();
-	EXPECT_TRUE(shell.wait_for_uncoloured("album.txt", album_paints + 1))
-		<< "the wider menu never returned; saw: " << shell.seen();
-
-	// The buffer shortened with it: the line that runs is `cat al`.
-	shell.type("\x07\r");
-	EXPECT_TRUE(shell.wait_for_uncoloured("cat: al: No such file"))
-		<< "the buffer did not hold `cat al`; saw: " << shell.seen();
+	shell.type("\x7fx\r");
+	EXPECT_TRUE(shell.wait_for_uncoloured("cat: album.txtx: No such file")) << "saw: " << shell.seen();
 }
 
 // #492: a key the list does not bind closes it and does what it does without one,
@@ -6284,24 +6261,6 @@ TEST(UiPtyCompletion, AKeyTheListDoesNotBindClosesItAndDoesItsOwnWork) {
 					ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << "saw: " << shell.seen();
 				}
 			}
-}
-
-TEST(UiPtyCompletion, APrintableMatchingNothingKeepsTheCharacterAndClosesTheMenu) {
-	const scratch_home home{kRc};
-	make_al_files(home);
-	shell_on_a_pty shell{home};
-	ASSERT_TRUE(shell.alive());
-	ASSERT_TRUE(menu_is_open(shell)) << "saw: " << shell.seen();
-
-	// `alz` matches nothing: the character stays, the menu CLOSES - so Enter,
-	// with no Ctrl-G first, must accept the LINE rather than a candidate. A
-	// pager left open (even empty) would swallow the Enter and nothing would
-	// run.
-	shell.type("z\r");
-	EXPECT_TRUE(shell.wait_for_uncoloured("alz: No such file"))
-		<< "the menu did not close, or the character never reached the buffer; saw: "
-		<< shell.seen();
-	EXPECT_TRUE(shell.wait_for(kPrompt, 3)) << "no prompt after the run; saw: " << shell.seen();
 }
 
 // ---------------------------------------------------------------------------
@@ -6652,9 +6611,9 @@ TEST(UiPtyCompletion, AMenuOpeningOnTheScreensLastRowScrollsInsteadOfClimbing) {
 	// Tab. The frame grows by one row at the bottom of the screen.
 	shell.type("\t");
 	const auto menu_below_the_line = [](const replayed_screen& screen) {
-		return screen.row_holding("lesh-test>cat al") == 4
-		    && screen.row_holding("album.txt") == 5 && screen.row_holding("alpha.txt") == 5
-		    && screen.cursor_row() == 4 && screen.cursor_column() == 16;
+		return screen.row(4) == "lesh-test>cat album.txt"
+		    && screen.row(5) == "album.txt  alpha.txt"
+		    && screen.cursor_row() == 4 && screen.cursor_column() == 24;
 	};
 	EXPECT_TRUE(screen_reaches(shell, 40, 6, menu_below_the_line))
 		<< "the input line did not survive the menu opening on the last row; screen: "
@@ -6664,17 +6623,23 @@ TEST(UiPtyCompletion, AMenuOpeningOnTheScreensLastRowScrollsInsteadOfClimbing) {
 	EXPECT_EQ((replayed_screen{shell.seen(), 40, 6}.row_holding("f7")), 3)
 		<< "screen: " << replayed_screen{shell.seen(), 40, 6}.dump();
 
-	// THE FOLLOWING REPAINT TARGETS THE RIGHT ROW: narrow the menu with a
-	// keystroke. The diff is computed against the scrolled frame, so the edit
-	// lands on the input line and the menu narrows in place - a stale origin
-	// would put either one a row too high.
-	shell.type("p");
-	const auto narrowed_in_place = [](const replayed_screen& screen) {
-		return screen.row(4).find("lesh-test>cat alp") != std::string::npos
-		    && screen.row_holding("alpha.txt") == 5 && screen.row_holding("album.txt") == -1
-		    && screen.cursor_row() == 4 && screen.cursor_column() == 17;
+	// THE FOLLOWING REPAINT TARGETS THE RIGHT ROW: swap the name, then close the
+	// menu with a letter. The diff is computed against the scrolled frame, so the
+	// edits land on the input line - a stale origin would put them a row too high.
+	shell.type("\t");
+	const auto swapped_in_place = [](const replayed_screen& screen) {
+		return screen.row(4) == "lesh-test>cat alpha.txt"
+		    && screen.row(5) == "album.txt  alpha.txt"
+		    && screen.cursor_row() == 4 && screen.cursor_column() == 24;
 	};
-	EXPECT_TRUE(screen_reaches(shell, 40, 6, narrowed_in_place))
+	EXPECT_TRUE(screen_reaches(shell, 40, 6, swapped_in_place))
+		<< "screen: " << replayed_screen{shell.seen(), 40, 6}.dump();
+	shell.type("p");
+	const auto closed_in_place = [](const replayed_screen& screen) {
+		return screen.row(4) == "lesh-test>cat alpha.txt p" && screen.row(5).empty()
+		    && screen.cursor_row() == 4 && screen.cursor_column() == 25;
+	};
+	EXPECT_TRUE(screen_reaches(shell, 40, 6, closed_in_place))
 		<< "the repaint after the scroll missed its row; screen: "
 		<< replayed_screen{shell.seen(), 40, 6}.dump();
 }
@@ -10443,7 +10408,7 @@ TEST(UiPtyExecution, ACompletionFunctionLeavesTheLineAndTheScreenAloneInBothMode
 			"s() { lg waits; sleep 20; COMPREPLY=(alpha); }; complete -F s s\n"
 			"m() { lg asked; COMPREPLY=($(compgen -W 'red1 red2 rows' -- \"$2\")); }; complete -F m m\n"
 			"ask() { lg \"<$READLINE_LINE> $READLINE_POINT\"; }; bind -x '\"\\C-g\": ask'\n"};
-		home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+		home.write_config("init.lua", "lesh.complete{ menu = 'popup', preselect = false }\n");
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
@@ -10467,7 +10432,7 @@ TEST(UiPtyExecution, ACompletionFunctionLeavesTheLineAndTheScreenAloneInBothMode
 		ASSERT_TRUE(shell.wait_until_editing()) << mode_name(execution);
 		shell.type("\x15m r\t");
 		EXPECT_TRUE(shell.wait_for_uncoloured("rows")) << mode_name(execution) << ": saw: " << shell.seen();
-		shell.type("o\t\r\x07");
+		shell.type("o\t\x07");
 		const std::string log = log_until(shell, home, "<m ro");
 		EXPECT_NE(log.find("asked\n<m rows > 7\n"), std::string::npos) << mode_name(execution) << ": " << log;
 	}
@@ -12540,6 +12505,7 @@ TEST(UiPtyAutoPopup, UpIsHistoryUntilThePopupIsEntered) {
 
 // Ctrl-E ends the list and takes the suggestion, but not one the popup lies on:
 // then the first Ctrl-E only closes it, and the second takes what is now to see.
+// Behind a name the next Tab swaps no suggestion is drawn, so it is the same there.
 TEST(UiPtyAutoPopup, CtrlETakesTheSuggestionOnlyWhenTheListLeftItOnTheScreen) {
 	struct look {
 		const char* init;
@@ -12547,7 +12513,7 @@ TEST(UiPtyAutoPopup, CtrlETakesTheSuggestionOnlyWhenTheListLeftItOnTheScreen) {
 		bool hides;
 	};
 	constexpr const char* kPopup = "lesh.complete{ menu = 'popup' }\n";
-	for (const look& one : std::initializer_list<look>{{"", "\t", false},
+	for (const look& one : std::initializer_list<look>{{"", "\t", true},
 	                                                   {kPopup, "\t", true},
 	                                                   {auto_popup_shell::kAuto, "", true},
 	                                                   {auto_popup_shell::kAuto, "\t", true}}) {
@@ -12556,7 +12522,8 @@ TEST(UiPtyAutoPopup, CtrlETakesTheSuggestionOnlyWhenTheListLeftItOnTheScreen) {
 			t.run("cat album.txt alpha.txt other.txt");
 			t.run("clear");
 			const std::string tail = columns == 80 ? "cat album.txt alpha.txt other.txt" : "txt other.txt";
-			const bool hides = one.hides && columns == 30;
+			const bool written = !std::string_view{one.opens}.empty();
+			const bool hides = one.hides && (written || columns == 30);
 			// The row the suggestion ends on, and the names' rows are gone.
 			const auto plain = [&](std::string_view after) {
 				return t.until([&](const replayed_screen& s) {
@@ -12576,7 +12543,7 @@ TEST(UiPtyAutoPopup, CtrlETakesTheSuggestionOnlyWhenTheListLeftItOnTheScreen) {
 					ASSERT_TRUE(plain("")) << t.dump();
 				t.shell.type(one.opens);
 				ASSERT_TRUE(t.until([&](const replayed_screen& s) {
-					return s.row_holding("alpha.txt") >= 0 && !s.row(columns == 80 ? 1 : 2).empty();
+					return s.row(0) == "lesh-test>cat album.txt" && !s.row(1).empty();
 				})) << t.dump();
 				t.shell.drain_for(std::chrono::milliseconds{50});
 			}
@@ -12707,8 +12674,7 @@ TEST(UiPtyAutoPopup, TheKeyFromTheDocsTurnsItOnAndOff) {
 	EXPECT_TRUE(t.line("cat alb")) << t.dump();
 }
 
-// #457: one Tab fills in what the names have in common and opens the popup on
-// them, on no row. The keys after it come as fast as they like.
+// #457: one Tab opens the popup and writes its first name. The keys after it come as fast as they like.
 TEST(UiPtyAutoPopup, OneTabFillsInAndOpensThePopup) {
 	const auto names_up = [](const replayed_screen& s) {
 		return s.row_holding("f leshper.txt") >= 0 && s.row_holding("f leshnici.txt") >= 0;
@@ -12717,11 +12683,11 @@ TEST(UiPtyAutoPopup, OneTabFillsInAndOpensThePopup) {
 		auto_popup_shell t{init};
 		t.run("echo in-leshper > leshper.txt; echo in-leshnici > leshnici.txt; clear");
 		t.shell.type("cat le\t");
-		ASSERT_TRUE(t.line("cat lesh")) << init << t.dump();
-		ASSERT_TRUE(t.until(names_up)) << init << t.dump();
-		t.shell.type("\r");   // it is in the first row
 		ASSERT_TRUE(t.line("cat leshnici.txt")) << init << t.dump();
-		EXPECT_FALSE(names_up(t.screen())) << init << t.dump();
+		ASSERT_TRUE(t.until(names_up)) << init << t.dump();
+		t.shell.type("\r");   // keeps the name and closes the list
+		ASSERT_TRUE(t.until([&](const replayed_screen& s) { return !names_up(s); })) << init << t.dump();
+		ASSERT_TRUE(t.line("cat leshnici.txt")) << init << t.dump();
 		t.run("");
 		EXPECT_TRUE(t.shell.wait_for("in-leshnici")) << init << t.dump();
 		// Closed for the word by Escape, and Tab all the same. Another command, so
@@ -12737,7 +12703,6 @@ TEST(UiPtyAutoPopup, OneTabFillsInAndOpensThePopup) {
 		ASSERT_TRUE(t.line("wc les")) << init << t.dump();
 		t.shell.type("\t");
 		ASSERT_TRUE(t.until(names_up)) << init << t.dump();
-		ASSERT_TRUE(t.line("wc lesh")) << init << t.dump();
 		t.shell.type("\r");
 		EXPECT_TRUE(t.line("wc leshnici.txt")) << init << t.dump();
 		t.shell.type("\x05\x15");
@@ -12755,6 +12720,96 @@ TEST(UiPtyAutoPopup, OneTabFillsInAndOpensThePopup) {
 	t.shell.type("\t");
 	EXPECT_TRUE(t.until([](const replayed_screen& s) { return s.row_holding("leshper.txt") >= 0; }))
 		<< t.dump();
+}
+
+// The name the list is on stands in the line, and every key does with it what it
+// does in zsh's menu and in fish.
+TEST(UiPtyAutoPopup, TheNameTheListIsOnStandsInTheLine) {
+	const auto grey = [](const replayed_screen& s) { return s.row_holding("GREY") >= 0; };
+	for (const char* execution : kExecutionModes)
+		for (const char* init : {"lesh.complete{ auto = true }\n", "lesh.complete{ menu = 'popup' }\n"}) {
+			SCOPED_TRACE(std::string{mode_name(execution)} + init);
+			auto_popup_shell t{init, execution};
+			t.run("mkdir dir; : > dir/inner; : > dir/outer; : > 'al pine.txt'; clear");
+			t.run("echo album.txt GREY-ONE");
+			t.run("clear");
+			const bool automatic = std::string_view{init}.find("auto") != std::string_view::npos;
+			const auto typed = [&](std::string_view what) {
+				t.shell.type(what);
+				if (automatic)
+					ASSERT_TRUE(t.popup(2)) << t.dump();
+				else
+					ASSERT_TRUE(t.until([&](const replayed_screen& s) {
+						return s.row(s.cursor_row()).starts_with(std::string{kPrompt} + std::string{what});
+					})) << t.dump();
+			};
+			typed("echo al");
+			t.shell.type("\t");
+			EXPECT_TRUE(t.line("echo al\\ pine.txt")) << t.dump();
+			EXPECT_TRUE(t.popup(2)) << t.dump();
+			t.shell.type("\t");
+			EXPECT_TRUE(t.line("echo album.txt")) << "with nothing offered behind it: " << t.dump();
+			EXPECT_FALSE(t.until(grey, std::chrono::milliseconds{150})) << t.dump();
+			t.shell.type("\t");
+			EXPECT_TRUE(t.line("echo alpha.txt")) << t.dump();
+			t.shell.type("\x1b[Z");
+			EXPECT_TRUE(t.line("echo album.txt")) << t.dump();
+			// Enter keeps the name and closes the list, and the suggestion is back.
+			t.shell.type("\r");
+			EXPECT_TRUE(t.line("echo album.txt GREY-ONE")) << t.dump();
+			EXPECT_TRUE(t.popup(0)) << t.dump();
+			// One undo takes back the whole of it.
+			t.shell.type("\x1f");
+			ASSERT_TRUE(t.until([](const replayed_screen& s) {
+				return s.cursor_column() == kPrompt.size() + 7;
+			})) << t.dump();
+			t.shell.type("\x05\x15");
+			// Escape gives back what was typed.
+			typed("cat al");
+			t.shell.type("\t\t");
+			ASSERT_TRUE(t.line("cat album.txt")) << t.dump();
+			t.shell.type("\x1b");
+			EXPECT_TRUE(t.line("cat al")) << t.dump();
+			EXPECT_TRUE(t.popup(0)) << t.dump();
+			t.shell.type("\x15");
+			// The slash of a folder is there once, and what it holds is listed.
+			t.shell.type("ls di\t/");
+			ASSERT_TRUE(t.line("ls dir/")) << t.dump();
+			EXPECT_TRUE(t.until([](const replayed_screen& s) { return s.row_holding("inner") > 0; })) << t.dump();
+			t.shell.type("\t");
+			EXPECT_TRUE(t.line("ls dir/inner")) << t.dump();
+		}
+}
+
+// The names of a bash function and of a Lua provider go into the line the same
+// way, and neither is asked again for a swap; vi's insert mode and a line of
+// two rows are the same too.
+TEST(UiPtyAutoPopup, TheNamesOfACompleterAreSwappedWithoutAskingItAgain) {
+	for (const char* execution : kExecutionModes)
+		for (const char* keymap : {"-e", "-v"}) {
+			SCOPED_TRACE(std::string{mode_name(execution)} + keymap);
+			auto_popup_shell t{"lesh.complete{ menu = 'popup' }\n"
+			                   "local asked = 0\n"
+			                   "lesh.complete.provider('lu', function() asked = asked + 1\n"
+			                   "  return { 'red' .. asked, 'row' .. asked, 'rum' .. asked } end)\n",
+			                   execution};
+			t.run("emulate bash");
+			t.run("f() { let N+=1; COMPREPLY=(red$N row$N rum$N); }; complete -F f ba");
+			t.run(std::string{keymap} == "-v" ? "set -o vi" : "set -o emacs");
+			t.run("clear");
+			for (const std::string_view command : {"ba", "lu"}) {
+				t.shell.type("echo 'one\r'; " + std::string{command} + " r\t");
+				ASSERT_TRUE(t.until([&](const replayed_screen& s) {
+					return s.row(s.cursor_row()).ends_with(std::string{command} + " red1");
+				})) << t.dump();
+				t.shell.type("\t\t\x1b[Z");
+				EXPECT_TRUE(t.until([&](const replayed_screen& s) {
+					return s.row(s.cursor_row()).ends_with(std::string{command} + " row1");
+				})) << t.dump();
+				t.run("\x03");
+				t.run("clear");
+			}
+		}
 }
 
 // #457: the popup stands still while the word is typed - the same column and the
@@ -12996,11 +13051,11 @@ TEST(UiPty, WhatFollowsALineStartsBelowAllOfItAndNothingElseOfItsFrameStays) {
 	shell.type("cat al\t");
 	ASSERT_TRUE(shows("alpha.txt"));
 	shell.type("\x03");
-	ASSERT_TRUE(stands({"lesh-test>cat al^C"}, "lesh-test>"));
+	ASSERT_TRUE(stands({"lesh-test>cat album.txt ^C"}, "lesh-test>"));
 
 	shell.type("\x04");
 	EXPECT_TRUE(shell.reap().has_value());
-	EXPECT_TRUE(stands({"lesh-test>cat al^C", "lesh-test>"}, ""));
+	EXPECT_TRUE(stands({"lesh-test>cat album.txt ^C", "lesh-test>"}, ""));
 
 	// The command starts, mark C, directly after the newline under it.
 	std::size_t starts = 0;

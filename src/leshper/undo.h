@@ -153,6 +153,21 @@ public:
 	[[nodiscard]] bool can_redo() const noexcept { return _done < _step_begin.size(); }
 	[[nodiscard]] size_t step_count() const noexcept { return _done; }
 
+	// What undoing the last step would put back, when that step is one edit.
+	struct last_edit {
+		position at;
+		std::string_view removed;   // into the arena: good until the next edit
+		std::size_t inserted_size = 0;
+		position cursor;
+	};
+	[[nodiscard]] bool peek(last_edit& out) const noexcept {
+		if (_done == 0 || _open_count > 0 || step_end(_done - 1) != _step_begin[_done - 1] + 1)
+			return false;
+		const record& edit = _records[_step_begin[_done - 1]];
+		out = {edit.at, removed_of(edit), edit.inserted_size, edit.before.cursor};
+		return true;
+	}
+
 	// Undoes one step: restores the text, the cursor and the selection (F-4,
 	// spec §6.3). Answers false when there is nothing to undo, so the editor can
 	// leave the generation alone - and while a group holds records of its own,

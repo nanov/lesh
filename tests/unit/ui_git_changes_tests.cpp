@@ -687,7 +687,7 @@ TEST(UiGitChangesLate, TheListOpensWhenTheAnswerComes) {
 	t.open_the_gate();
 	ASSERT_TRUE(t.turn_until([&] { return t.loop.editor().pager.open; }));
 	EXPECT_EQ(t.rows(), (strings{".", "one", "two"}));
-	EXPECT_EQ(t.line(), "git add ");
+	EXPECT_EQ(t.line(), "git add . ");
 }
 
 TEST(UiGitChangesLate, TheSpaceAsksAndTheTabFindsTheAnswer) {

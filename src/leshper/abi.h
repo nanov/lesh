@@ -1565,9 +1565,10 @@ int32_t lesh_pager_add(lesh_editor* editor, const char* bytes, size_t length,
  * completer with no candidates should do and is not an error. */
 int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out);
 
-/* Stages the selected candidate over the span the pager was opened on and
- * closes it (A-12). LESH_ERR_NOTFOUND when nothing is selected, which is the
- * answer for a closed pager rather than an error. */
+/* Stages the selected candidate over the span the pager was opened on, unless it
+ * stands there already (`lesh_pager_written`), and closes it (A-12).
+ * LESH_ERR_NOTFOUND when nothing is selected, which is the answer for a closed
+ * pager rather than an error. */
 int32_t lesh_pager_accept(lesh_editor* editor);
 
 /* Closes it: the keymap it pushed is popped and the candidates are dropped.
@@ -1680,6 +1681,29 @@ int32_t lesh_pager_auto_ask(lesh_editor* editor);
 int32_t lesh_pager_auto_state(lesh_editor* editor, int32_t* stale_out);
 int32_t lesh_pager_auto_leave(lesh_editor* editor);
 int32_t lesh_pager_auto_dismiss(lesh_editor* editor);
+
+/* THE ROW IN THE LINE. In a completion's list every row the user is on is
+ * written into the line, with its trailer, over the last one: by the commit that
+ * opens the list on a row and by `lesh_pager_move`. The whole of it is one undo
+ * step. `lesh_pager_accept` then only closes the list, and `lesh_pager_close`
+ * keeps the line too.
+ *
+ * `written` is LESH_OK while a row stands in the line, with `*trailer_out` (NULL
+ * allowed) the byte its kind added behind the name: ' ', '/' or 0.
+ * LESH_ERR_NOTFOUND otherwise.
+ *
+ * `cancel` closes the list and gives the line back as it was typed. A popup
+ * stays closed for that word. LESH_OK with no list open too.
+ *
+ * `preselect` with 0 has the lists this action opens open on no row, whatever
+ * the setting says: nobody asked for a name yet. They are of the folder this
+ * action has put into the line, and `slash` is LESH_OK for a '/' typed right
+ * behind it: the slash is there already, and the list stays. LESH_ERR_NOTFOUND
+ * for any other '/'. */
+int32_t lesh_pager_written(lesh_editor* editor, uint32_t* trailer_out);
+int32_t lesh_pager_cancel(lesh_editor* editor);
+int32_t lesh_pager_slash(lesh_editor* editor);
+int32_t lesh_pager_preselect(lesh_editor* editor, int32_t on);
 
 /* RETIRED (#230, with F-29): the filter these two verbs fed no longer exists -
  * a printable typed over an open pager edits the BUFFER through the ordinary
