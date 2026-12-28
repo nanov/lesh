@@ -944,6 +944,9 @@ add_library(lesh_ui STATIC
 	src/ui/prompt/prompt.cpp
 	src/ui/prompt/prompt.h
 	src/ui/prompt/themes.h
+	src/ui/prompt_facts.h
+	src/ui/prompt_themes.cpp
+	src/ui/prompt_themes.h
 	src/ui/prompt/module.h
 	src/ui/prompt/module_char.h
 	src/ui/prompt/module_duration.h

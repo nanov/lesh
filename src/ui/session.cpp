@@ -25,6 +25,7 @@
 #include "ui/loop.h"
 #include "ui/lua_check.h"
 #include "ui/prompt/prompt.h"
+#include "ui/prompt_facts.h"
 #include "ui/reactors.h"
 #include "ui/shell_side.h"
 #include "ui/shell_state_knowledge.h"
@@ -183,7 +184,8 @@ namespace {
 
 class prompt_console_impl final : public runtime::prompt_console {
 public:
-	explicit prompt_console_impl(ui::prompt::engine& engine) noexcept : _engine(&engine) {}
+	prompt_console_impl(ui::prompt::engine& engine, const prompt_source* zsh) noexcept
+		: _engine(&engine), _zsh(zsh) {}
 
 	void module_names(tl::vector<tl::small_string>& into) const override {
 		_engine->module_names(into);
@@ -215,6 +217,20 @@ public:
 		out.assign(_engine->template_text(surface_of(which)));
 	}
 
+	// The default is `lesh` however it came to be there: nothing configured, unless
+	// zsh's variables have the prompt (ADR-0021), or its text set again.
+	bool theme(tl::small_string& name, bool& own) const override {
+		name.assign(_engine->theme());
+		own = _engine->own_theme();
+		if (!name.empty())
+			return true;
+		own = false;
+		name.assign("lesh");
+		return _engine->configured()
+			? _engine->template_text(ui::prompt::surface_id::left) == ui::prompt::kDefaultLeftTemplate
+			: _zsh == nullptr || !_zsh->chosen();
+	}
+
 private:
 	// TWO ENUMS, TRANSLATED HERE. The runtime's `surface` cannot BE the engine's
 	// `surface_id` without the runtime including a `ui/` header, which is the
@@ -226,6 +242,7 @@ private:
 	}
 
 	ui::prompt::engine* _engine;
+	const prompt_source* _zsh;
 };
 
 // ---------------------------------------------------------------------------
@@ -475,82 +492,6 @@ private:
 	editor_host* _host = nullptr;
 	tl::small_string _query;
 };
-
-// ---------------------------------------------------------------------------
-// The facts a prompt is a function of
-// ---------------------------------------------------------------------------
-
-// `prompt::state` is a bundle of VIEWS, and the tick path re-reads it
-// milliseconds or minutes after the shell side filled it in - so the bytes
-// behind those views cannot be a temporary, a `shell_state` lookup's return, or
-// anything else with a lifetime shorter than the session. This struct is where
-// they live. It is the session's own member, filled at the boundary, inside the
-// window where the shell owns its state, and read from a turn between prompts.
-struct prompt_facts {
-	tl::small_string pwd;
-	tl::small_string home;
-
-	int status = 0;
-	std::size_t jobs = 0;
-	std::uint64_t duration_ms = 0;
-	std::uint64_t tick = 0;
-	std::uint8_t hours = 0;
-	std::uint8_t minutes = 0;
-	std::uint8_t seconds = 0;
-
-	// The variable door, filled with the shell's at the boundary and NULLED on the
-	// tick path - see `session::prompt_tick`, which is where the reasoning is.
-	bool (*getvar)(const void*, std::string_view, std::string_view&) = nullptr;
-	const void* getvar_ctx = nullptr;
-
-	[[nodiscard]] ui::prompt::state view() const noexcept {
-		ui::prompt::state facts;
-		facts.pwd = pwd;
-		facts.home = home;
-		// EMPTY, and deliberately: the vi-mode indicator's context tweak is v2's
-		// (§6.10, recorded on #156). A `mode` module placed today renders nothing
-		// rather than rendering a guess.
-		facts.mode = std::string_view{};
-		facts.status = status;
-		facts.jobs = jobs;
-		facts.duration_ms = duration_ms;
-		facts.tick = tick;
-		facts.hours = hours;
-		facts.minutes = minutes;
-		facts.seconds = seconds;
-		// A REAL PROMPT MAY TOUCH THE FILESYSTEM. §6.10's floor is kept by the
-		// budget inside the module, not by refusing it here: `fs_allowed` false is
-		// for the `constexpr` default table, whose whole evaluation has to be a
-		// constant expression. This is a running shell.
-		facts.fs_allowed = true;
-		facts.getvar = getvar;
-		facts.getvar_ctx = getvar_ctx;
-		return facts;
-	}
-};
-
-// §6.10's virtual clock is `ui/virtual_clock.h`'s `tick_now`, shared with the
-// reactors' reruns (#424).
-
-// And the wall clock, which IS what the `time` module shows. `localtime_r`
-// rather than `localtime`: the tick path calls this too, and the non-`_r` form
-// hands back a pointer into storage the next caller would reuse.
-//
-// ONLY WHEN SOMETHING SHOWS IT (#356). The first `localtime_r` in a process
-// loads the time zone, ~0.23 ms of the first prompt, and `time` is the one
-// module that reads these three fields - so a prompt without it never asks, and
-// the zone loads the first time a prompt with a clock is drawn.
-void fill_wall_clock(prompt_facts& into, const ui::prompt::engine& engine) noexcept {
-	if (!engine.places(&ui::prompt::kModuleTime))
-		return;
-	const std::time_t now = std::time(nullptr);
-	std::tm parts{};
-	if (::localtime_r(&now, &parts) == nullptr)
-		return;
-	into.hours = static_cast<std::uint8_t>(parts.tm_hour);
-	into.minutes = static_cast<std::uint8_t>(parts.tm_min);
-	into.seconds = static_cast<std::uint8_t>(parts.tm_sec);
-}
 
 // ---------------------------------------------------------------------------
 // The session
@@ -1096,7 +1037,7 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	// as long as this session lives (#118, #134).
 	_state.set_binding_console(&*_console);
 
-	_prompt_console.emplace(_prompt_engine);
+	_prompt_console.emplace(_prompt_engine, _providers.prompt);
 	// And the prompt's console, which `prompt` reaches through and by no other
 	// route (#157) - see the class above.
 	_state.set_prompt_console(&*_prompt_console);

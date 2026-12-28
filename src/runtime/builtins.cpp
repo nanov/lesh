@@ -6705,10 +6705,37 @@ builtin_result leshper_convert(shell_state& state, char** operands) {
 	return {0};
 }
 
+// `leshper prompt [THEME]` (#514): the prompt themes, or one of them as it looks
+// here. It sets nothing; `lesh.prompt.preset` in init.lua does.
+builtin_result leshper_prompt(shell_state& state, char** operands) {
+	if (operands[0] != nullptr && operands[1] != nullptr) {
+		report("leshper: prompt: too many operands");
+		return {2};
+	}
+	lua_console* const lua = state.lua();
+	if (lua == nullptr) {
+		report("leshper: prompt: no Lua in this shell");
+		return operational_failure();
+	}
+	tl::small_string out;
+	if (operands[0] == nullptr) {
+		lua->themes(out);
+	} else {
+		tl::small_string error;
+		if (lua->show_theme(operands[0], out, error) != 0) {
+			report("leshper: prompt: %s", error.c_str());
+			return operational_failure();
+		}
+	}
+	std::fwrite(out.data(), 1, out.size(), stdout);
+	return {0};
+}
+
 // A row stands after the one it is under. One without `run` is an editor's verb,
 // or an option its command reads.
 constexpr leshper_command kLeshperCommands[] = {
 	{"", "accept-line", "run the line when the bound function ends", "", nullptr, "accept_line"},
+	{"", "prompt", "list the prompt themes, or show one", "THEME", &leshper_prompt},
 	{"", "reset-prompt", "draw the prompt again when the bound function ends"},
 	{"", "convert", "turn a .zshrc into an init.lua", "FILE", &leshper_convert},
 	{"convert", "--stdout", "print the files and write none"},
@@ -6744,7 +6771,7 @@ builtin_result builtin_leshper(shell_state& state, char** argv) {
 	// THE COMMAND LINE FIRST, `bind`'s order: a wrong command line is wrong in
 	// every shell, editing or not.
 	if (at[0] == nullptr) {
-		report("leshper: missing verb (accept-line, convert, reset-prompt, import or lua)");
+		report("leshper: missing verb (accept-line, convert, prompt, reset-prompt, import or lua)");
 		return {2};
 	}
 	const std::string_view verb{at[0]};

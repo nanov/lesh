@@ -361,7 +361,7 @@ inline constexpr std::array<builtin_descriptor, 116> kBuiltinTable = {{
 	// key is bound to with `bind -x`. Reported by name for `bind`'s reason, and
 	// described by its synopsis because its verbs are operands, not options.
 	{"leshper", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "leshper accept-line|convert [file] [--stdout] [-o dir]|reset-prompt|import atuin|zoxide [path]|lua check [file]|lua reload|lua types [--luarc]"},
+	 "leshper accept-line|convert [file] [--stdout] [-o dir]|prompt [theme]|reset-prompt|import atuin|zoxide [path]|lua check [file]|lua reload|lua types [--luarc]"},
 	// `print` (#294) is zsh's, and every zsh test corpus writes with it. Reported
 	// by name: there is no `/usr/bin/print` it could stand in for. A new name, so
 	// no sh script can have meant anything else by it.
@@ -871,6 +871,14 @@ public:
 	// a surface assembled placement by placement, which has no template string at
 	// all; that prints as an empty line rather than as an error.
 	virtual void text(surface which, tl::small_string& out) const = 0;
+
+	// The theme the left prompt is (#514), and whether it is a file of the user's
+	// (`own`); false when it is none, or another prompt than the engine's shows.
+	[[nodiscard]] virtual bool theme(tl::small_string& name, bool& own) const {
+		(void)name;
+		(void)own;
+		return false;
+	}
 
 protected:
 	prompt_console() = default;
@@ -1508,6 +1516,12 @@ public:
 	virtual int convert(std::string_view file, std::string_view directory, bool to_stdout,
 	                    tl::small_string& out, tl::small_string& report,
 	                    tl::small_string& error) = 0;
+
+	// `leshper prompt` (#514): the prompt themes there are, a line each, into `out`.
+	virtual void themes(tl::small_string& out) = 0;
+	// `leshper prompt NAME`: what the theme `name` draws in the current folder. The
+	// prompt of this shell stays as it is. 0, or 1 with the reason in `error`.
+	virtual int show_theme(std::string_view name, tl::small_string& out, tl::small_string& error) = 0;
 
 protected:
 	lua_console() = default;

@@ -15,6 +15,7 @@
 #include "ui/convert.h"
 #include "ui/lua_prompt_verbs.h"
 #include "ui/lua_types.h"
+#include "ui/prompt_themes.h"
 #include "ui/prompt/prompt.h"
 #include "leshtl/small_string.h"
 
@@ -120,6 +121,15 @@ int lua_check_console::convert(std::string_view file, std::string_view directory
 	           ? 0 : 1;
 }
 
+void lua_check_console::themes(tl::small_string& out) {
+	list_prompt_themes(_live, _where.config, out);
+}
+
+int lua_check_console::show_theme(std::string_view name, tl::small_string& out,
+                                  tl::small_string& error) {
+	return show_prompt_theme(_live, _where, _install, name, out, error) ? 0 : 1;
+}
+
 lua_reload_console::lua_reload_console(runtime::shell_state& state, lua::runtime& live) noexcept
 	: _state(state), _inner(state.lua()), _live(live) {
 	_state.set_lua_console(this);
@@ -154,6 +164,20 @@ int lua_reload_console::convert(std::string_view file, std::string_view director
 		return 1;
 	}
 	return _inner->convert(file, directory, to_stdout, out, report, error);
+}
+
+void lua_reload_console::themes(tl::small_string& out) {
+	if (_inner != nullptr)
+		_inner->themes(out);
+}
+
+int lua_reload_console::show_theme(std::string_view name, tl::small_string& out,
+                                   tl::small_string& error) {
+	if (_inner == nullptr) {
+		error = "no themes in this shell";
+		return 1;
+	}
+	return _inner->show_theme(name, out, error);
 }
 
 int lua_reload_console::reload() {

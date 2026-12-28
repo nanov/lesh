@@ -48,6 +48,8 @@ public:
 	int types(bool luarc, tl::small_string& out, tl::small_string& error) override;
 	int convert(std::string_view file, std::string_view directory, bool to_stdout,
 	            tl::small_string& out, tl::small_string& report, tl::small_string& error) override;
+	void themes(tl::small_string& out) override;
+	int show_theme(std::string_view name, tl::small_string& out, tl::small_string& error) override;
 
 private:
 	const runtime::shell_state& _live;
@@ -69,6 +71,8 @@ public:
 	int types(bool luarc, tl::small_string& out, tl::small_string& error) override;
 	int convert(std::string_view file, std::string_view directory, bool to_stdout,
 	            tl::small_string& out, tl::small_string& report, tl::small_string& error) override;
+	void themes(tl::small_string& out) override;
+	int show_theme(std::string_view name, tl::small_string& out, tl::small_string& error) override;
 
 private:
 	runtime::shell_state& _state;
