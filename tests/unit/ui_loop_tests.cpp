@@ -4155,7 +4155,8 @@ public:
 		loop->await_readable(read_fd);
 		waited_ms = std::chrono::duration<double, std::milli>(
 			std::chrono::steady_clock::now() - began).count();
-		(void)::kill(sender, SIGKILL);
+		if (sender > 0)  // -1 would be every process of the user
+			(void)::kill(sender, SIGKILL);
 		int ignored = 0;
 		(void)::waitpid(sender, &ignored, 0);
 		return 0;

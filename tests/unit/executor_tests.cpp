@@ -776,17 +776,22 @@ int run_at_the_process_limit(const std::string& errors, int room_after_ms, Shell
 		if (err == -1 || ::dup2(err, STDERR_FILENO) == -1 || ::getrlimit(RLIMIT_NPROC, &was) != 0)
 			::_exit(100);
 		const rlimit full{2, was.rlim_max};
-		// macOS lowers the hard limit as well, to what it allows a user.
-		if (::setrlimit(RLIMIT_NPROC, &full) != 0 || ::getrlimit(RLIMIT_NPROC, &was) != 0)
-			::_exit(100);
-		was.rlim_cur = was.rlim_max;
+		std::atomic<bool> is_full{false};
+		// Started before the limit: Linux counts a thread as a process.
 		std::thread later{[&] {
+			is_full.wait(false);
 			::usleep(static_cast<useconds_t>(room_after_ms) * 1000);
 			if (signo != 0)
 				(void)::kill(::getpid(), signo);
 			else
 				(void)::setrlimit(RLIMIT_NPROC, &was);
 		}};
+		// macOS lowers the hard limit as well, to what it allows a user.
+		if (::setrlimit(RLIMIT_NPROC, &full) != 0 || ::getrlimit(RLIMIT_NPROC, &was) != 0)
+			::_exit(100);
+		was.rlim_cur = was.rlim_max;
+		is_full = true;
+		is_full.notify_one();
 		const int status = shell();
 		std::fflush(nullptr);
 		later.detach();
