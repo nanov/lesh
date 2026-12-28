@@ -18,6 +18,7 @@
 
 #include "runtime/diagnostic.h"
 #include "runtime/modifiers.h"
+#include "runtime/signals.h"
 
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
@@ -98,10 +99,6 @@ void complain(zsh_opt::option_flags options, const char* message, char bad) noex
 		report("%s", message);
 	}
 }
-
-// The bound on `:f`: a modifier that never reaches a fixed point - `:fs/a/aa/`
-// - would otherwise loop forever, as it does in zsh.
-constexpr int kMaxFixedPointRounds = 4096;
 
 } // namespace
 
@@ -310,19 +307,69 @@ expansion_status expander::modify_values(const modifier_step& step,
 		if (s != expansion_status::ok)
 			return s;
 	}
+	if (step.fixed_point || step.has_repeat)
+		return modify_repeatedly(step, step.fixed_point ? -1 : rounds, left, right, values);
+	for (auto& value : values)
+		value = modify_word(step, value, left, right);
+	if (tl::memory_limit::passed()) [[unlikely]] {
+		too_large("expansion");
+		return expansion_status::expansion_error;
+	}
+	return expansion_status::ok;
+}
+
+// `:f` and `:F:n:`. -1 rounds is until nothing changes, which `:fs/a/aa/` never
+// comes to: a Ctrl-C ends it, and so does the memory limit (#505). zsh has only
+// the second, the kernel's.
+[[gnu::noinline]] expansion_status expander::modify_repeatedly(
+	const modifier_step& step, int64_t rounds, std::string_view left, std::string_view right,
+	tl::arena_array<std::string_view>& values) noexcept {
+	const bool replaces =
+		(step.letter == 's' || step.letter == '&') && !step.words &&
+		!_params.option_flipped(static_cast<size_t>(zsh_opt::row("histsubstpattern")));
+	// Two buffers in turn: `:fs/aa/a/` has as many rounds as the value has bytes,
+	// and a field for each round would be the square of that.
+	tl::arena_array<char> buffers[2] = {tl::arena_array<char>{_pool, 0}, tl::arena_array<char>{_pool, 0}};
+	constexpr size_t kAsk = size_t{1} << 20;
+	size_t taken = 0;  // by the other letters
 	for (auto& value : values) {
-		if (step.fixed_point) {
-			for (int i = 0; i < kMaxFixedPointRounds; ++i) {
-				const std::string_view next = modify_word(step, value, left, right);
-				const bool same = next == value;
-				value = next;
-				if (same)
-					break;
+		int into = 0;
+		bool in_buffer = false;
+		for (int64_t i = 0; i != rounds; ++i) {
+			if (g_pending[SIGINT] != 0) [[unlikely]] {
+				fail("expansion: interrupted");
+				return expansion_status::expansion_error;
 			}
-		} else {
-			for (int64_t i = 0; i < rounds; ++i)
-				value = modify_word(step, value, left, right);
+			std::string_view next = value;
+			if (replaces) {
+				buffers[into].truncate(0);
+				if (modifier::substitute(value, left, right, step.global, buffers[into])) {
+					next = {buffers[into].data(), buffers[into].size()};
+					into ^= 1;
+					in_buffer = true;
+				}
+			} else {
+				next = modify_word(step, value, left, right);
+				// Short blocks never ask about the limit themselves. This is more
+				// than a round takes; only how often it is asked hangs on it.
+				taken += 512 + 32 * next.size();
+				if (taken >= kAsk) {
+					taken = 0;
+					if (!tl::memory_limit::has_room(kAsk))
+						tl::memory_limit::pass();
+				}
+			}
+			if (tl::memory_limit::passed()) [[unlikely]] {
+				too_large("expansion");
+				return expansion_status::expansion_error;
+			}
+			const bool same = next == value;
+			value = next;
+			if (same)
+				break;
 		}
+		if (in_buffer)
+			value = own_field(value);
 	}
 	return expansion_status::ok;
 }

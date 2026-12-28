@@ -6,6 +6,7 @@
 #include "substrate/unicode_ctype.h"
 #include "syntax/lexer.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -277,12 +278,26 @@ bool substitute(std::string_view value, std::string_view left, std::string_view 
 	size_t at = value.find(left);
 	if (at == std::string_view::npos)
 		return false;
+	// Each match can be replaced by something many times as long. The caller
+	// says that the limit was passed (#505).
+	const auto room_for = [&out](size_t more) {
+		const size_t wanted = out.size() + more;
+		if (wanted < tl::memory_limit::kCounted || wanted <= out.capacity() ||
+		    tl::memory_limit::has_room(std::max(wanted, out.capacity() * 2))) [[likely]]
+			return true;
+		tl::memory_limit::pass();
+		return false;
+	};
 	size_t from = 0;
 	while (at != std::string_view::npos) {
+		if (!room_for(at - from + right.size()))
+			return true;
 		put(out, value.substr(from, at - from));
 		for (size_t i = 0; i < right.size(); ++i) {
 			if (right[i] == '\\' && i + 1 < right.size())
 				out.push(right[++i]);
+			else if (right[i] == '&' && !room_for(left.size()))
+				return true;
 			else if (right[i] == '&')
 				put(out, left);
 			else
