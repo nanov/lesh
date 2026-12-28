@@ -160,6 +160,10 @@ void encoded_keys_as_text(std::string_view encoded, Into& into) {
 // `lesh_invocation::key` (#259). 0 for an empty or malformed sequence.
 [[nodiscard]] std::uint32_t last_key_code(std::string_view encoded) noexcept;
 
+// Appends the record a key code is bound as, `lesh_keymap_bind`'s. False for a
+// code that is no key.
+[[nodiscard]] bool encode_key_code(std::uint32_t code, tl::small_string& into);
+
 // True when EVERY key in the sequence contributes text - which is the same as
 // saying that pushing `encoded_keys_as_text` of it back through F-7's input
 // stack would re-type the sequence exactly.

@@ -347,13 +347,16 @@ TEST(UiCompleteProviders, LeshperOffersEveryVerbItHas) {
 		EXPECT_EQ(fixture::texts(f.run(before)), names) << before;
 	}
 	EXPECT_EQ(fixture::texts(f.run("leshper ")),
-	          (std::vector<std::string>{"accept-line", "import", "lua", "reset-prompt"}));
+	          (std::vector<std::string>{"accept-line", "convert", "import", "lua", "reset-prompt"}));
 }
 
 TEST(UiCompleteProviders, LeshperOffersFilesOnlyWhereItTakesOne) {
 	fixture f;
 	EXPECT_EQ(fixture::texts(f.run("leshper lua check no")), (std::vector<std::string>{"notes.md"}));
 	EXPECT_EQ(fixture::texts(f.run("leshper import atuin no")), (std::vector<std::string>{"notes.md"}));
+	EXPECT_EQ(fixture::texts(f.run("leshper convert no")), (std::vector<std::string>{"notes.md"}));
+	EXPECT_EQ(fixture::texts(f.run("leshper convert -")), (std::vector<std::string>{"--stdout", "-o"}));
+	EXPECT_TRUE(fixture::texts(f.run("leshper convert -o no")).empty()) << "a directory";
 	EXPECT_EQ(fixture::texts(f.run("leshper lua types -")), (std::vector<std::string>{"--luarc"}));
 	for (const char* line : {"leshper lua check notes.md ", "leshper lua reload ", "leshper lua types ",
 	                         "leshper accept-line ", "leshper nosuch "})

@@ -124,6 +124,10 @@ void meta_as_escape(std::string_view bytes, tl::small_string& out) {
 
 } // namespace
 
+bool encode_key_bytes(std::string_view bytes, tl::small_string& encoded) {
+	return decode_bytes(bytes, encoded);
+}
+
 leshper_binding_console::leshper_binding_console(leshper::editing_context& context) noexcept
 	: _context(&context) {}
 
@@ -602,6 +606,13 @@ void leshper_binding_console::take_keys(const user_widget& widget) {
 				bind_to_widget(one);
 }
 
+bool widget_is_its_action(std::string_view keymap, std::string_view widget,
+                          std::string_view action) noexcept {
+	const runtime::zle::key_widget names = runtime::zle::key_widget_of(action);
+	return widget == (keymap.starts_with("vi_") ? names.vi : names.plain) &&
+	       !stands_elsewhere(action);
+}
+
 void leshper_binding_console::bound_by_name(std::string_view keymap, std::string_view bytes,
                                             std::string_view name) {
 	const auto was = std::find_if(_named_keys.begin(), _named_keys.end(), [&](const named_key& one) {
@@ -610,10 +621,7 @@ void leshper_binding_console::bound_by_name(std::string_view keymap, std::string
 	if (was != _named_keys.end())
 		_named_keys.erase(was);
 	const std::string_view action = runtime::zle::widget(name, runtime::zle::family::line).action;
-	if (action.empty() || name.starts_with('.'))
-		return;
-	const runtime::zle::key_widget names = runtime::zle::key_widget_of(action);
-	if (name == (keymap.starts_with("vi_") ? names.vi : names.plain) && !stands_elsewhere(action))
+	if (action.empty() || name.starts_with('.') || widget_is_its_action(keymap, name, action))
 		return;
 	named_key& added = _named_keys.emplace_back(
 		named_key{tl::small_string{keymap}, tl::small_string{bytes}, tl::small_string{name}});

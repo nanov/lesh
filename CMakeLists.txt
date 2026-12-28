@@ -962,6 +962,16 @@ add_library(lesh_ui STATIC
 # `lesh_substrate` is now named by the host. PUBLIC because `ui/loop.h` includes
 # `fiber/scheduler.h` and every consumer of the loop compiles it.
 target_link_libraries(lesh_ui PUBLIC lesh_leshper lesh_runtime lesh_fiber lesh_lua)
+# `leshper convert` (#412) is a library of its own so that its strings, which no
+# start reads, come behind the editor's and Lua's in the link. Inside lesh_ui they
+# lay between strings a start does read and spread those over one page more. It
+# names no library to link, or CMake would move it.
+add_library(lesh_convert STATIC src/ui/convert.cpp src/ui/convert.h)
+target_compile_features(lesh_convert PRIVATE cxx_std_23)
+target_include_directories(lesh_convert PRIVATE $<TARGET_PROPERTY:lesh_ui,INCLUDE_DIRECTORIES>)
+target_compile_definitions(lesh_convert PRIVATE $<TARGET_PROPERTY:lesh_ui,COMPILE_DEFINITIONS>)
+target_compile_options(lesh_convert PRIVATE $<TARGET_PROPERTY:lesh_ui,COMPILE_OPTIONS>)
+target_link_libraries(lesh_ui PUBLIC lesh_convert)
 # The vendored FlatBuffers runtime (#191, ADR-0010): Tier 1 of the history is
 # one mmap'd FlatBuffer, and `src/ui/history/blob.cpp` plus the committed
 # `history_generated.h` are the only files in the tree that include it.
@@ -1139,6 +1149,7 @@ add_executable(lesh_tests
 	tests/unit/terminal_signals_tests.cpp
 	tests/unit/ui_pty_tests.cpp
 	tests/unit/ui_session_tests.cpp
+	tests/unit/ui_convert_tests.cpp
 	tests/unit/leshper_replay_tests.cpp
 	tests/unit/log_tests.cpp
 	tests/unit/lua_tests.cpp

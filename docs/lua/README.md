@@ -60,6 +60,65 @@ its zsh branch. A line only lesh should run can test `$LESH_VERSION`:
 [ -n "$LESH_VERSION" ] && alias reload='leshper lua reload'
 ```
 
+### Turning a .zshrc into Lua
+
+`leshper convert` does it for one file. It reads the file and runs none of it:
+
+```
+leshper convert [FILE] [--stdout] [-o DIR]
+```
+
+Without `FILE` it reads `~/.zshrc` and says so. It writes `init.lua`, and
+`init.zsh` for longer shell code, into lesh's config directory or into `DIR`.
+`--stdout` prints the files instead and writes none; the report then goes to
+standard error.
+
+Aliases, exports and plain variables, `PATH` edits, options, key bindings and
+prompts become Lua. A line becomes Lua only where the Lua does exactly the same.
+Functions, `if` and loops, `source`, `eval`, plugin managers, global and suffix
+aliases, `zstyle`, and values the shell works out (`$(...)`, `${x:-y}`) stay as
+they are.
+
+The order of the file is kept, because a line may depend on the one before it.
+Up to five lines of shell code stand in `init.lua` itself, in `lesh.cmd`. Longer
+runs, and those with a function, go into a shell file that `init.lua` runs in
+their place; there can be several:
+
+```lua
+lesh.env.EDITOR = "vim"
+lesh.cmd [[
+zstyle ':completion:*' menu select
+alias -g G='| grep'
+]]
+
+-- ~/.zshrc, lines 4-9
+if not lesh.source("~/.config/lesh/init.1.zsh") then return end
+
+lesh.alias.ll = "ls -la"
+```
+
+An error such as a pattern without a match ends a `.zshrc`. `lesh.source` tells
+`init.lua` about it and `lesh.cmd` does not, so a short run that could have such
+an error goes into a file too, unless it is the last one.
+
+After a line that can end the file early (`return`) or that changes how later
+lines are read (`emulate sh`, `setopt rcquotes`), all the rest goes into one
+shell file.
+
+The report has a line for each command of the original: converted, passed
+through or dropped, and why. It names variables, aliases and options and never
+prints a value. The new files are readable by you alone.
+
+No file is written over. If you have an `init.lua`, the conversion is called
+`converted.lua`; to use it, replace the line that sources your `.zshrc` with
+`dofile("/path/to/converted.lua")`, as the report tells you.
+
+It refuses a file it cannot parse, and one that asks for its own name or line at
+the top level (`$0`, `${(%):-%x}`, `$LINENO`), because a converted file has another
+name. It takes for granted that the files yours sources do not redefine `alias`,
+`export`, `setopt`, `bindkey` or another builtin, do not change `IFS`, and do not
+make a variable readonly or an array that yours then sets as plain text.
+
 ## Errors
 
 lesh sorts failures by their cause.

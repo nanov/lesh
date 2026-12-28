@@ -12,6 +12,7 @@
 #include "runtime/shell_state.h"
 #include "leshtl/arena.h"
 #include "ui/consoles.h"
+#include "ui/convert.h"
 #include "ui/lua_prompt_verbs.h"
 #include "ui/lua_types.h"
 #include "ui/prompt/prompt.h"
@@ -111,6 +112,14 @@ int lua_check_console::types(bool luarc, tl::small_string& out, tl::small_string
 	return install_lua_types(_live, _where.config, _install, luarc, out, error) ? 0 : 1;
 }
 
+int lua_check_console::convert(std::string_view file, std::string_view directory, bool to_stdout,
+                               tl::small_string& out, tl::small_string& report,
+                               tl::small_string& error) {
+	return convert_config_file(_live, file, directory.empty() ? _where.config.view() : directory,
+	                           to_stdout, out, report, error)
+	           ? 0 : 1;
+}
+
 lua_reload_console::lua_reload_console(runtime::shell_state& state, lua::runtime& live) noexcept
 	: _state(state), _inner(state.lua()), _live(live) {
 	_state.set_lua_console(this);
@@ -135,6 +144,16 @@ int lua_reload_console::types(bool luarc, tl::small_string& out, tl::small_strin
 		return 1;
 	}
 	return _inner->types(luarc, out, error);
+}
+
+int lua_reload_console::convert(std::string_view file, std::string_view directory, bool to_stdout,
+                                tl::small_string& out, tl::small_string& report,
+                                tl::small_string& error) {
+	if (_inner == nullptr) {
+		error = "no convert in this shell";
+		return 1;
+	}
+	return _inner->convert(file, directory, to_stdout, out, report, error);
 }
 
 int lua_reload_console::reload() {

@@ -204,7 +204,10 @@ tl::unique<spec::command_spec> build_leshper() {
 		}
 		if (is_option(one.name)) {
 			made.push_back(parent);
-			b.option(parent, {one.name}, one.description);
+			if (one.operand.empty())
+				b.option(parent, {one.name}, one.description);
+			else
+				b.option(parent, {one.name}, one.description, b.value(spec::directory, one.operand));
 			continue;
 		}
 		const spec::index node = b.subcommand(parent, one.name, one.description);
