@@ -72,3 +72,6 @@ ln -s "$TESTEE" sh; printf 'echo a \0 b\necho \0c | od -c\n' >s
 cat s | ./sh 2>/dev/null; echo $?
 ./sh <s 2>/dev/null; echo $?
 ./sh s 2>/dev/null; echo $?
+
+--- a / ends the component also in a set
+mkdir -p a 'q['; : >a/a; : >'q[/a]x'; for p in 'a/[a/b]' '[a/]/a' 'q[/a]*' 'a/[!/b]'; do eval "echo $p"; done

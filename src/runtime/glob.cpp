@@ -609,6 +609,30 @@ bool numeric_before(std::string_view a, std::string_view b) noexcept {
 	return a.size() - i < b.size() - j;
 }
 
+// Where the component at `at` ends: its `/`, or npos for the last one. Under
+// `whole_sets` a `/` in a `[...]` ends nothing (glob_whole_sets).
+size_t component_end(std::string_view pattern, size_t at, bool whole_sets) noexcept {
+	const size_t slash = pattern.find('/', at);
+	if (!whole_sets || slash == std::string_view::npos) [[likely]]
+		return slash;
+	size_t i = pattern.find('[', at);
+	if (i >= slash) [[likely]]
+		return slash;
+	for (i = at; i < pattern.size(); ++i) {
+		if (pattern[i] == '/')
+			return i;
+		if (pattern[i] == '\\' && pattern.substr(i + 1, 1) != "/") {
+			++i;
+		} else if (pattern[i] == '[') {
+			size_t past = i;
+			bool well_formed = true;
+			std::ignore = pattern_detail::bracket(pattern, past, 0, well_formed);
+			i = well_formed ? past - 1 : i;
+		}
+	}
+	return std::string_view::npos;
+}
+
 // zsh's `(name/)#` and `(name/)##`, where a component begins: that directory any
 // number of times, one below the other, and `##` at least once. `end` is npos
 // when there is none at `at`. One name, and no `~` in it: anything else with a
@@ -622,7 +646,7 @@ repeated_directory repeated_at(std::string_view pattern, size_t at) noexcept {
 	repeated_directory none;
 	if (at >= pattern.size() || pattern[at] != '(') [[likely]]
 		return none;
-	const size_t slash = pattern.find('/', at);
+	const size_t slash = component_end(pattern, at, true);
 	if (slash == std::string_view::npos || slash == at + 1 || pattern.substr(slash + 1, 2) != ")#")
 		return none;
 	int depth = 0;
@@ -650,7 +674,8 @@ repeated_directory repeated_at(std::string_view pattern, size_t at) noexcept {
 // `(#i)/USR/BIN`: zsh's case flags and `(#aN)` hold for the rest of the word, and
 // the walk matches one component at a time, so each later one gets them as its own
 // (#486). A component of flags alone names nothing and goes.
-std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view pattern) {
+std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view pattern,
+                                 bool whole_sets) {
 	tl::small_string word;
 	char flag = 0;
 	std::string_view errors;
@@ -699,7 +724,7 @@ std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view patt
 			at = r.end;
 			continue;
 		}
-		size_t end = pattern.find('/', at);
+		size_t end = component_end(pattern, at, whole_sets);
 		end = end == std::string_view::npos ? pattern.size() : end;
 		// `(#i)(name/)#`: the flags are a component of their own.
 		bool cut = false;
@@ -739,20 +764,22 @@ std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view patt
 // The errors of `(#aN)` are counted over the whole pathname, where the walk allows
 // them to each component. What a `**` or a `(name/)#` stands for has none.
 [[gnu::cold]] bool within_errors(std::string_view pattern, std::string_view path,
-                                 uint8_t dialect) noexcept {
+                                 uint8_t dialect, bool whole_sets) noexcept {
 	uint32_t errors = 0;
-	const auto take = [](std::string_view& from, bool last) {
+	const auto take = [](std::string_view& from, bool last, bool sets) {
 		if (last) {
 			while (from.ends_with('/'))
 				from.remove_suffix(1);
-			const size_t slash = from.rfind('/');
-			const std::string_view one = from.substr(slash == std::string_view::npos ? 0 : slash + 1);
+			size_t start = 0;
+			for (size_t slash; (slash = component_end(from, start, sets)) != std::string_view::npos;)
+				start = slash + 1;
+			const std::string_view one = from.substr(start);
 			from.remove_suffix(one.size());
 			return one;
 		}
 		while (from.starts_with('/'))
 			from.remove_prefix(1);
-		const std::string_view one = from.substr(0, from.find('/'));
+		const std::string_view one = from.substr(0, component_end(from, 0, sets));
 		from.remove_prefix(one.size());
 		return one;
 	};
@@ -760,7 +787,7 @@ std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view patt
 		if (!last && repeated_at(pattern, pattern.starts_with('/') ? 1 : 0).end !=
 		                 std::string_view::npos)
 			last = true;
-		std::string_view component = take(pattern, last);
+		std::string_view component = take(pattern, last, whole_sets);
 		const bool repeats = component.starts_with(")#");  // the end of a `(name/)#`
 		if (repeats)
 			component.remove_prefix(component.starts_with(")##") ? 3 : 2);
@@ -772,7 +799,7 @@ std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view patt
 			last = true;
 			continue;
 		}
-		const std::string_view name = take(path, last);
+		const std::string_view name = take(path, last, false);
 		if (needs_extended(component, dialect))
 			if (const extended_pattern* const e = extended_cached(component, dialect);
 			    e != nullptr && !e->counts_errors(name, errors))
@@ -805,12 +832,13 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	if (pattern.empty()) [[unlikely]]
 		return q != nullptr;  // `(N)` alone: no file has no name
 
+	const bool whole_sets = (flags & glob_whole_sets) != 0;
 	bool approximate = false;
 	if ((dialect & pattern_extended) != 0) {
 		const size_t flag = pattern.find("(#");
 		if (flag != std::string_view::npos && pattern.find('/', flag) != std::string_view::npos)
 			[[unlikely]] {
-			pattern = carry_case_flag(blocks, pattern);
+			pattern = carry_case_flag(blocks, pattern, whole_sets);
 			approximate = pattern.find("(#a", flag) != std::string_view::npos;
 		}
 	}
@@ -851,7 +879,8 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	};
 	// Whether the rest of the word is one component that a directory is read for.
 	const auto only_last = [&](size_t from) {
-		return from < pattern.size() && pattern.find('/', from) == std::string_view::npos
+		return from < pattern.size() &&
+		       component_end(pattern, from, whole_sets) == std::string_view::npos
 		       && is_scanned(pattern.substr(from));
 	};
 
@@ -901,7 +930,7 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 				continue;
 			}
 		}
-		const size_t slash = pattern.find('/', at);
+		const size_t slash = component_end(pattern, at, whole_sets);
 		const std::string_view component = pattern.substr(
 			at, slash == std::string_view::npos ? std::string_view::npos : slash - at);
 		const bool is_last = slash == std::string_view::npos;
@@ -919,8 +948,8 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 			next->truncate(0);
 
 		// The same question again, per component: `[a/b]` holds a `[` and a
-		// `]`, but a bracket expression cannot span a `/`, so neither component
-		// is a pattern and neither is scanned.
+		// `]`, but in POSIX a bracket expression cannot span a `/`, so neither
+		// component is a pattern and neither is scanned.
 		const bool scanned = is_scanned(component);
 		// zsh's recursive step: `**/` or `***/` names every directory below.
 		if ((flags & glob_recursive) != 0 && !is_last &&
@@ -1051,7 +1080,7 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	if (approximate) [[unlikely]] {
 		size_t kept = base;
 		for (size_t i = base; i < out.size(); ++i)
-			if (within_errors(pattern, out[i], dialect))
+			if (within_errors(pattern, out[i], dialect, whole_sets))
 				out[kept++] = out[i];
 		out.truncate(kept);
 	}
@@ -1184,26 +1213,7 @@ bool glob_pattern_bad(std::string_view pattern, uint8_t dialect) noexcept {
 }
 
 bool glob_refuses(std::string_view pattern, uint8_t dialect) noexcept {
-	const size_t first = pattern.find_first_of("([)");
-	if (first == std::string_view::npos) [[likely]]
-		return false;
-	if (pattern.find('/', first) != std::string_view::npos) {
-		for (size_t i = first; i < pattern.size(); ++i) {
-			if (pattern[i] == '\\') {
-				++i;
-			} else if (pattern[i] == '[') {
-				size_t past = i;
-				bool well_formed = true;
-				std::ignore = pattern_detail::bracket(pattern, past, 0, well_formed);
-				if (!well_formed)
-					break;
-				if (pattern.substr(i, past - i).find('/') != std::string_view::npos)
-					return true;
-				i = past - 1;
-			}
-		}
-	}
-	return pattern.find_first_of("()", first) != std::string_view::npos &&
+	return pattern.find_first_of("([)") != std::string_view::npos &&
 	       glob_pattern_bad(pattern, dialect);
 }
 

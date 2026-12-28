@@ -74,3 +74,6 @@ cat s | ./bash 2>/dev/null; echo $?
 ln -s "$TESTEE" bash; printf 'ec\0ho a\0; read x\nli\0ne\necho "[$x]"\n' >s
 cat s | ./bash 2>/dev/null; echo $?
 ./bash <s 2>/dev/null; echo $?
+
+--- a / ends the component also in a set
+mkdir -p a 'q['; : >a/a; : >'q[/a]x'; for p in 'a/[a/b]' '[a/]/a' 'q[/a]*' 'a/[!/b]'; do eval "echo $p"; done

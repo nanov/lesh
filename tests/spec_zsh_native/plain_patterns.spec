@@ -40,3 +40,12 @@ set -f; print -r -- d/(e x
 
 --- a group in a file's name after > is a glob
 mkdir d; touch d/a; print one >d/(a|b); print two >>d/a(.); print three >d/<5-6>x 2>/dev/null
+
+--- a / in a set is one of the set, and cuts nothing
+mkdir -p a/d b d f; touch a/a a/b a/c b/a d/x 'd/(x' f/z a/d/a
+for p in 'a/[a/b]' '[a/b]' 'a/[/a]' 'a/[!/a]' 'a/[^/]' '[a/]/a' '[ab/]/[a/]' '*/[a/x]' 'a/[[:alpha:]/]' 'a/[]/a]' 'd/[(/]x' 'a[/]a' 'a/[/a](.)' '**/[a/]' 'a/[/d]/a' 'a/([a/]|b)' './[/f]/*' '[/a' 'a/[/a'; do
+print -r -- "$p"; eval "print -r -- $p" 2>/dev/null; print st $?; done
+setopt extendedglob
+for p in '([a/]/)#[a/b]' '([/d]/)##x' '(#i)A/[a/]' '(#a1)a/[x/]' '(#a1)**/[x/]' 'a/^[a/]' 'a/[a/]#' 'a/[a/b]~*/[b/]'; do
+print -r -- "$p"; eval "print -r -- $p" 2>/dev/null; print st $?; done
+[[ -n a/[/a](#qN) ]] && print found; setopt shglob nobareglobqual noextendedglob; print -r -- a/[/a]
