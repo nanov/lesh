@@ -155,6 +155,9 @@ def start(own: int = 0) -> None:
     global _watcher, _owner
     if _watcher is not None:
         return
+    # A plain lesh reads ~/.config/lesh/env, a script and `-c` too (#355). No tool
+    # may measure or test with the developer's: every tool starts here.
+    os.environ["XDG_CONFIG_HOME"] = "/var/empty"
     one, together = limits()
     _owner = os.getpid()
     _watcher = subprocess.Popen(

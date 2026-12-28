@@ -502,6 +502,7 @@ TEST_F(UiPopupRefilter, AQuoteOpenedInTheWordClosesNothingAtOnceAndEverythingOnT
 // The popup one Tab opens on what it filled in follows the keys as well, in
 // quotes too, where no popup opens by itself (#457).
 TEST_F(UiPopupRefilter, ThePopupTabOpenedFollowsTheKeysToo) {
+	settings().preselect = false;   // behind a name in the line a key is the next word's
 	// Tab may read a directory, which `press` forbids a key.
 	const auto tab = [&] {
 		pause.reset();
@@ -519,7 +520,7 @@ TEST_F(UiPopupRefilter, ThePopupTabOpenedFollowsTheKeysToo) {
 			tab();
 			ASSERT_EQ(line(), head.empty() ? filled : head + "beta") << ::testing::PrintToString(shown().rows);
 			ASSERT_TRUE(s.pager.showing()) << line() << automatic;
-			EXPECT_FALSE(s.pager.unselected) << "Tab is in the first row";
+			EXPECT_TRUE(s.pager.unselected);
 			ASSERT_EQ(shown(), fresh()) << line();
 			type(then);
 			EXPECT_FALSE(s.pager.stale) << line();
@@ -547,12 +548,15 @@ TEST_F(UiPopupRefilter, TabAfterFilteringTakesTheRowOnTheScreen) {
 	ASSERT_TRUE(open_at("cat " + files(), "a"));
 	type("lb");
 	const std::string first = shown().rows.at(0).text;
+	const std::string typed = line();
 	press(U'\t');
 	press(U'\t');
-	backspace();   // and typing on after moving into it: the line's again
-	EXPECT_TRUE(s.pager.unselected);
-	EXPECT_EQ(shown(), fresh());
-	type("b");
+	press(U'\x1b');   // the line as it was typed, and the list from the start
+	EXPECT_EQ(line(), typed);
+	EXPECT_FALSE(s.pager.open);
+	clear_line();
+	ASSERT_TRUE(open_at("cat " + files(), "a"));
+	type("lb");
 	give_automatic_popup_its_keys(s);
 	take(step(s, key_event::of(named_key::down)));
 	ASSERT_FALSE(s.pager.unselected);

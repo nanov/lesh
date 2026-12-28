@@ -523,6 +523,15 @@ struct lesh_editor {
 	bool automatic = false;
 	// And it is a key's (#457, `lesh_pager_auto_ask`).
 	bool by_key = false;
+	// A list this call opens is on no row (`lesh_pager_preselect`).
+	bool no_row = false;
+	// This call wrote a row of the list into `staged`.
+	bool placed = false;
+	// `staged` is the line without the list's row, for a question about what was
+	// typed. Unless a row is written over it, the commit forgets it.
+	bool as_typed = false;
+	// This call put a name in front of a blank that was there (`state::on_blank`).
+	bool on_blank = false;
 
 	// `lesh_history_move` staged a history entry or the draft this call (#253).
 	// The commit reads it to stamp `state::walk.landed` with the generation the

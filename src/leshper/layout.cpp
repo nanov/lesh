@@ -279,6 +279,10 @@ private:
 		// is the right answer for a decoration the editor has moved past.
 		if (_text_at >= texts.size() || texts[_text_at].at > offset)
 			return;
+		// NOT BEHIND A NAME THE NEXT TAB SWAPS: every name has another suggestion,
+		// and each would come a frame after its name.
+		if (_in.pager != nullptr && _in.pager->written)
+			return;
 
 		if (cursor_at != no_cursor && cursor_at <= offset && !_cursor_placed)
 			record_cursor();
@@ -2245,7 +2249,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 						return true;
 			return false;
 		};
-		made.rest_hidden = content.content_rows - top > shown
+		made.rest_hidden = in.pager->written || content.content_rows - top > shown
 		                   || (!made.popup_over && lies_over_text(made.popup_rect))
 		                   || lies_over_text(made.doc_rect);
 	}

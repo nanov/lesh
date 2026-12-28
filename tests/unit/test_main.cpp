@@ -69,6 +69,9 @@ int main(int argc, char** argv) {
 	// run owns and removes. A test about the variable sets it itself.
 	const lesh::testing::temp_path cache;
 	::setenv("XDG_CACHE_HOME", cache.dir().c_str(), 1);
+	// NOR READS THE OWNER'S CONFIGURATION: every lesh a test starts, a script and
+	// `-c` too, would read `~/.config/lesh/env` (#355).
+	::setenv("XDG_CONFIG_HOME", cache.file("config").c_str(), 1);
 	::testing::InitGoogleTest(&argc, argv);
 	// Appended, so it runs BEFORE the default printer at the end of a case: see
 	// the note on the class.

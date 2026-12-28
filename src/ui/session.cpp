@@ -2597,11 +2597,11 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	_state.signals().set_catches_hangup();
 	_loop.start_job_control();
 	_state.set_shell_modes(&_loop.tty().command_modes());
-	// INIT.LUA, THEN THE RC (#258, ADR-0012): both run when both exist, Lua
-	// first, so a `.leshrc` that is being migrated keeps the last word. Same
-	// place and same stack as the rc - the host's, before the loop - and the
-	// same terms: an error is one line and the shell comes up regardless. No
-	// init.lua costs one `stat` and creates no `lua_State`.
+	// THE RC, THEN INIT.LUA (#355, ADR-0027): both run when both exist, and
+	// init.lua has the last word. Same stack - the host's, before the loop - and
+	// the same terms: an error is one line and the shell comes up regardless. No
+	// init.lua costs one `stat` and creates no `lua_State`. What init.lua writes
+	// to is there before the rc, which may ask for it too.
 	if (lua != nullptr) {
 		_lua.emplace(_state, _executor, *lua);
 		// THE EDITOR'S REGISTRY AND THE LOOP AS THE HOST (#259), before init.lua
@@ -2615,10 +2615,11 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 		_lua->attach_terminal(&_loop.options().terminal);
 		_loop.attach_lua(&*_lua);
 		_lua_console.emplace(_state, *_lua);
-		if (_lua->run_init())
-			refresh_prompt();
 	}
 	source_rc(rc_path);
+	// An `exit` in the rc leaves, and nothing more is read.
+	if (_lua && !_executor.exit_requested() && _lua->run_init())
+		refresh_prompt();
 	// THE HISTORY IS SETTLED NOW (#262), after init.lua and the rc, as zsh reads
 	// its history after its startup files: a `$LESH_HISTDIR` or `$SAVEHIST`
 	// either set is the one it opens with. The open itself is the idle work's

@@ -5473,6 +5473,13 @@ int tree_walking_executor::left_loop(int status) const noexcept {
 	return _aborting && _state.like_zsh() ? 1 : status;
 }
 
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::run_round_traps(int& status) {
+	_state.set_last_status(status);
+	run_pending_traps();
+	if (_exit_requested || _flow != control_flow::normal)
+		status = _state.last_status();
+}
+
 int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 	const node& self = t[n];
 	if (self.children_count < 2)
@@ -5482,9 +5489,7 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 	// leaves the loop in dash, so the condition is inside it.
 	const loop_scope inside{*this};
 	int status = 0;
-	// A guard against a runaway loop taking the machine down, which is exactly
-	// what an unbounded `while true` in a test harness would do.
-	for (uint64_t iteration = 0; iteration < kMaxLoopIterations; ++iteration) {
+	for (;;) {
 		// The CONDITION is tested, so `set -e` is suppressed there. The BODY is not:
 		// `set -e; while true; do false; done` must exit the shell, and breaking out
 		// of the body's list without exiting is what made it loop forever.
@@ -5519,7 +5524,7 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 		}
 
 		status = run_node(t, t.child_of(self, 1));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {
@@ -5649,7 +5654,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, word_count));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {
@@ -5698,7 +5703,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 			}
 		}
 		status = run_node(t, t.child_of(self, self.children_count - 1));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {
@@ -5827,7 +5832,7 @@ byte_read read_select_line(shell_state& state, tl::string& line) {
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, self.children_count - 1));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {
@@ -6069,7 +6074,7 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 		return 2;
 	const loop_scope inside{*this};
 	int status = 0;
-	for (uint64_t iteration = 0; iteration < kMaxLoopIterations; ++iteration) {
+	for (;;) {
 		if (traced(test)) {
 			if (stopped())
 				return _state.last_status();
@@ -6081,7 +6086,7 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 		if (cond != 0)
 			break;
 		status = run_node(t, t.child_of(self, 0));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {
@@ -6124,9 +6129,9 @@ int tree_walking_executor::run_repeat(const tree& t, node_index n) {
 		return 1;
 	const loop_scope inside{*this};
 	int status = 0;
-	for (int64_t i = 0; i < count && static_cast<uint64_t>(i) < kMaxLoopIterations; ++i) {
+	for (int64_t i = 0; i < count; ++i) {
 		status = run_node(t, t.child_of(self, 1));
-		inside.end_iteration(t);
+		inside.end_iteration(t, status);
 		if (_exit_requested)
 			return left_loop(status);
 		if (_flow != control_flow::normal) {
@@ -6415,6 +6420,116 @@ private:
 	out.resize(have);
 	::close(fd);
 	return !tl::memory_limit::passed();
+}
+
+namespace {
+
+// How deep the env files being read around this shell are (#355). It is in the
+// environment only while one is read, so only what the file itself starts has it.
+constexpr std::string_view kEnvFileDepth{"LESH_ENV_DEPTH"};
+
+// Every nested lesh reads the env file again, and `PATH=~/bin:$PATH` in it would
+// add the folder each time. The first of two equal entries stays, an empty one,
+// which is the current folder, like any other.
+void drop_path_repeats(shell_state& state) {
+	std::string_view path;
+	if (state.is_readonly("PATH") || !state.lookup("PATH", path))
+		return;
+	tl::string kept;
+	bool first = true;
+	for (size_t at = 0; at <= path.size();) {
+		const size_t end = std::min(path.find(':', at), path.size());
+		const std::string_view entry = path.substr(at, end - at);
+		bool seen = false;
+		for (size_t back = 0; back < at && !seen;) {
+			const size_t stop = path.find(':', back);
+			seen = path.substr(back, stop - back) == entry;
+			back = stop + 1;
+		}
+		if (!seen) {
+			if (!first)
+				kept.push_back(':');
+			kept.append(entry);
+			first = false;
+		}
+		at = end + 1;
+	}
+	// `:` is the current folder and nothing else; an empty $PATH is not.
+	if (kept.size() != path.size() && !kept.empty())
+		(void)state.set("PATH", kept);
+}
+
+} // namespace
+
+[[gnu::cold]] std::optional<int> tree_walking_executor::run_env_file(int fd, const char* path) {
+	// A folder, a device and a FIFO, which nobody may ever write to, count as no
+	// file. Nor does a shell with another user's rights run this one's.
+	struct stat info {};
+	if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || ::getuid() != ::geteuid() ||
+	    ::getgid() != ::getegid()) {
+		::close(fd);
+		return std::nullopt;
+	}
+	// A file that starts lesh starts itself. The second round is let through: a
+	// tmux server the file started has the count too, and its shells are not in
+	// the file any more.
+	std::string_view inherited;
+	const bool nested = _state.lookup(kEnvFileDepth, inherited);
+	if (nested && inherited != "1") {
+		::close(fd);
+		(void)_state.unset(kEnvFileDepth);
+		std::fprintf(stderr, "lesh: %s: starts lesh, which reads it again; stopped (use `lesh -f' there)\n",
+		             path);
+		return std::nullopt;
+	}
+	tl::string source;
+	if (!read_whole(fd, &info, source)) [[unlikely]] {
+		(void)tl::memory_limit::take();
+		std::fprintf(stderr, "lesh: %s: too large: the shell may hold %llu MiB of memory\n", path,
+		             tl::memory_limit::mebibytes());
+		return std::nullopt;
+	}
+	note_value(source);
+	(void)_state.set_exported(kEnvFileDepth, nested ? "2" : "1");
+
+	const shell_state::status_snapshot statuses = _state.save_statuses();
+	const int status = _state.last_status();
+	const std::string_view zero = _state.argzero_now();
+	const bool errexit = _state.opts().exit_on_error;
+	const bool noexec = _state.opts().no_exec;
+	const size_t last_argument = _prefix_saves.size();
+	_prefix_saves.push_back(_state.save_value("_"));
+	{
+		tl::vector<std::string_view> arguments;
+		for (size_t i = 1; i <= _state.positional_count(); ++i)
+			if (std::string_view one; _state.positional_at(i, one))
+				arguments.push_back(one);
+		_state.push_positional(std::span<const std::string_view>{arguments.data(), arguments.size()});
+	}
+	{
+		const shell_state::command_origin nowhere = _state.command_origin_now();
+		const call_frame_guard frame{_state, shell_state::call_frame::kind::file, path, nowhere};
+		// zsh's rule for its startup files: neither errexit nor ZERR looks.
+		const errexit_suppression quiet{*this};
+		++_state.dot_depth();
+		(void)run_source(source, /*echo_as_read=*/true, path);
+		--_state.dot_depth();
+	}
+	_state.pop_positional();
+	(void)_state.unset(kEnvFileDepth);
+	// An `exit` leaves with the file's own `$?`. `${x?}` and a refused write only
+	// ended the file.
+	if (_exit_requested && _exit_called)
+		return _state.last_status();
+	_exit_requested = _aborting = false;
+	restore_prefix(last_argument);
+	_state.set_argzero(zero);
+	_state.mutable_opts().exit_on_error = errexit;
+	_state.mutable_opts().no_exec = noexec;
+	_state.restore_statuses(statuses);
+	_state.set_last_status(status);
+	drop_path_repeats(_state);
+	return std::nullopt;
 }
 
 static bool read_function_file(const char* file, tl::string& text) {

@@ -789,6 +789,7 @@ struct line_before {
 	position cursor;
 	std::size_t length;
 	bool waiting_popup;   // one that opened by itself, with its keys and nobody in it
+	bool written;         // a row of the open list stood in the line
 };
 
 // THE AUTOMATIC POPUP'S TURN (#453), after everything the event did. Two jobs:
@@ -824,7 +825,7 @@ void follow_typing(state& current, const event& incoming, const line_before& bef
 	else if ((edited || at != was) && (!(typed || erased) || start != reg.popup_returns))
 		reg.popup_returns = lesh_registry::no_word;
 
-	// Tab's own turn: its edit is the common part, and the list is for what it made.
+	// The list's own turn: its edit is a row, or the common part it was opened on.
 	if (std::exchange(pager.opening, false))
 		return;
 
@@ -929,7 +930,8 @@ effects step(state& current, const event& incoming,
 	log_event(incoming);   // #109's `event` category, and N-3's replay file
 	effects out;
 	const line_before before{current.gen, current.cursor, current.buffer.text().size(),
-	                         current.pager.automatic && current.keymaps.layers.back() == keymap_registry::pager_auto};
+	                         current.pager.automatic && current.keymaps.layers.back() == keymap_registry::pager_auto,
+	                         current.pager.written};
 
 	if (const auto* key = std::get_if<key_event>(&incoming)) {
 		handle_key(current, *key, now, out);
@@ -1043,8 +1045,9 @@ effects step(state& current, const event& incoming,
 	// function that injects text sees it take effect within the turn that
 	// injected it rather than on the next keystroke.
 	drain_pending(current, out);
-	// A word begins (#475), whether or not the popup opens by itself.
-	if (!(current.gen == before.gen)) {
+	// A word begins (#475), whether or not the popup opens by itself. Behind a name
+	// that can still be swapped it does not, until the list closes.
+	if (!current.pager.written && (!(current.gen == before.gen) || before.written)) {
 		const std::string_view text = current.buffer.text();
 		const std::size_t at = current.cursor.byte_offset();
 		leshper::host* const host = context_of(current).actions().host;

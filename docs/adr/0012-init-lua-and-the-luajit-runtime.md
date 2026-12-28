@@ -62,7 +62,8 @@ interactive shells only (`main.cpp` computes it beside the rc). An
 `$XDG_*_HOME` counts only when absolute, the rule the history's data directory
 already follows. **If init.lua and the shell rc (`$ENV` or `~/.leshrc`) both
 exist, both run: init.lua first, then the rc**, so a half-migrated `.leshrc`
-keeps the last word. Both run on the host stack, after the terminal is taken and
+keeps the last word. (Amended by [ADR-0027](0027-env-file.md): the rc first, then
+init.lua.) Both run on the host stack, after the terminal is taken and
 before the signal hub's first take and the loop.
 
 **`require`** searches `<config>/lua/?.lua` and then `<config>/lua/?/init.lua`,

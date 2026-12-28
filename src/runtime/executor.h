@@ -262,6 +262,12 @@ public:
 	// A STARTUP FILE (#469): `.` on `path`, saying nothing when it is not
 	// there. The caller asks exit_requested() before it goes on.
 	void run_startup_file(std::string_view path);
+	// THE ENV FILE (#355), open at `fd`, which this closes; `path` is its name in
+	// messages. Read as zsh reads .zshenv: an error ends the file and not the
+	// shell, and `set -e` ends nothing. What runs next finds `$?`, `$_`, `$0`, the
+	// positional parameters, errexit and noexec as if there were no file, and a
+	// $PATH without repeats. The shell's status when the file called `exit`.
+	[[nodiscard]] std::optional<int> run_env_file(int fd, const char* path);
 	// Lua's `lesh.source` (#486): `.` on exactly the file `path` names, which the
 	// caller found readable, with no search of $PATH. False when an error ended
 	// it early, which was reported.
@@ -1264,9 +1270,15 @@ private:
 		// started end with it (#400). A body that is one command - `repeat 200
 		// cat <(x)`, `for i (a b) cat <(x)` - is no list, so no list element
 		// finishes them, and without this every iteration left a child unreaped.
-		void end_iteration(const syntax::tree& t) const noexcept {
+		//
+		// For the same reason the signals are looked at here: a list does it after
+		// each command, and Ctrl-C in `repeat 1000000000 :` or `for ((;;)) { }`
+		// would wait for the last round (#504). `status` is the round's.
+		void end_iteration(const syntax::tree& t, int& status) const {
 			if (t.has_process_subs() && _owner.process_subs_since(_process_subs_mark)) [[unlikely]]
 				_owner.finish_process_subs(_process_subs_mark);
+			if (_owner._state.signals().any_pending()) [[unlikely]]
+				_owner.run_round_traps(status);
 		}
 	private:
 		tree_walking_executor& _owner;
@@ -1274,6 +1286,7 @@ private:
 		const tl::fresh_room _room;  // for the body, after the word list
 	};
 	void run_pending_traps();
+	void run_round_traps(int& status);
 	[[nodiscard]] int run_traps_of_the_line();
 	void abandon_line(int status);
 	// Runs the EXIT trap. True when the BODY itself called `exit`, in which case
@@ -2329,9 +2342,6 @@ private:
 	// The subject of `=~`, NUL-terminated, where regexec has no REG_STARTEND.
 	tl::string _regex_subject;
 
-	// A runaway `while true` would otherwise take the machine down - which is
-	// precisely how a hung test cost this project a pegged core once already.
-	static constexpr uint64_t kMaxLoopIterations = 10'000'000;
 	// zsh's disowned jobs (`&|`, `&!`): no `wait` reaps them, so each new
 	// background job reaps the ones that have finished. Last, so no member
 	// a command reads moves.

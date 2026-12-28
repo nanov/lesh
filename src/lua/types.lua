@@ -543,7 +543,7 @@ function lesh.lazy(spec) end
 ---@field colors? "ls"|"none"
 ---@field groups? boolean A header above each kind.
 ---@field dirs_first? boolean
----@field preselect? boolean Highlight the popup's first row when it opens.
+---@field preselect? boolean Tab opens the popup on its first row, with that name in the line.
 ---@field popup? lesh.PopupSettings
 ---@field enter? "moved"|"accept"|"line" What Enter does in the popup.
 
