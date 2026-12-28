@@ -22,3 +22,6 @@ unsetopt numericglobsort; echo *; rm -r $d
 --- numericglobsort across directories
 d=$(mktemp -d); cd $d; mkdir d2 d10; touch d2/f d10/f; setopt numericglobsort; echo */f
 rm -r $d
+
+--- numbers of the same value in names
+LC_ALL=C; : > 0 > 00 > 000 > 0-0 > 1 > 01 > 001 > 0x > 00x > a0 > a00a > a01b > a1a; print *(n); print *(On); setopt numericglobsort; print *

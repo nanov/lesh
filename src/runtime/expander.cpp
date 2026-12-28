@@ -4662,8 +4662,9 @@ bool is_digit(char c) noexcept {
 }
 
 // zsh's `(n)` order: where both strings have a run of digits at the first
-// difference, the runs compare as numbers, and of two equal numbers the one
-// with more leading zeros sorts first. `signed_numbers` is `(-)`: a `-` before
+// difference, the runs compare as numbers, and equal numbers written
+// differently leave it to the words themselves: `01` before `1`, but `0`
+// before `00`. `signed_numbers` is `(-)`: a `-` before
 // a run makes it negative. Byte order everywhere else, case-folded under (i).
 // `by_number` says that numbers decided it.
 int compare_numeric(std::string_view a, std::string_view b, bool fold,
@@ -4705,10 +4706,13 @@ int compare_numeric(std::string_view a, std::string_view b, bool fold,
 			by_number = true;
 			if (order != 0)
 				return order;
-			// Equal numbers: more leading zeros first.
-			if (za - sa != zb - sb)
-				return za - sa > zb - sb ? -1 : 1;
 			by_number = false;
+			if (za - sa != zb - sb) {
+				// `0-14` and `00`: a negative number meets a digit, and is less.
+				const std::string_view rest = ea - sa < eb - sb ? a.substr(ea) : b.substr(eb);
+				by_number = signed_numbers && rest.size() > 1 && rest[0] == '-' && is_digit(rest[1]);
+				return a.substr(sa).compare(b.substr(sb));
+			}
 			i = ea;
 			j = eb;
 			continue;

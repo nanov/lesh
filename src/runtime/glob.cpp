@@ -536,8 +536,8 @@ void apply_qualifiers(tl::arena_blocks& blocks, const glob_qualifiers& q,
 }
 
 // numericglobsort's order: bytewise, except that two runs of digits met at the
-// same place compare by value - `ngs2` before `ngs10`. Equal values compare
-// by length, so `01` and `1` keep an order.
+// same place compare by value - `ngs2` before `ngs10`. Equal values written
+// differently compare bytewise too, as zsh's: `01` before `1`, `0` before `00`.
 bool numeric_before(std::string_view a, std::string_view b) noexcept {
 	const auto digit = [](char c) { return c >= '0' && c <= '9'; };
 	size_t i = 0, j = 0;
@@ -559,7 +559,7 @@ bool numeric_before(std::string_view a, std::string_view b) noexcept {
 			if (c != 0)
 				return c < 0;
 			if (ia - i != jb - j)
-				return ia - i < jb - j;
+				return a.substr(i) < b.substr(j);
 			i = ia;
 			j = jb;
 			continue;

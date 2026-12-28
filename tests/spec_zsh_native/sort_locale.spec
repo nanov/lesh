@@ -21,3 +21,6 @@ unset LC_ALL; LANG=en_US.UTF-8; x=(B a C b); print -r -- ${(o)x}; LC_COLLATE=C; 
 
 --- print -o, -O and -i
 LC_ALL=en_US.UTF-8; x=(B a C b); print -ro -- $x; print -rO -- $x; print -rio -- $x
+
+--- equal numbers written differently go by the words
+LC_ALL=C; x=(000 0 00 0-0 01 1 001 0x 00x a00 a0 a01b a1a 0b 00a); print -r -- ${(n)x} / ${(On)x} / ${(in)x} / ${(o-)x}; x=(-01 -1 -001 1 01 -0 0 -00); print -r -- ${(n)x} / ${(o-)x} / ${(O-)x}
