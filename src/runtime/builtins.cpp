@@ -3294,7 +3294,7 @@ void print_trap(const shell_state& state, int signo, bool include_default) {
 	// zsh's TRAPxxx: the trap is the function, and zsh lists it as `functions`
 	// would.
 	if (sigs.is_function_trap(signo)) {
-		if (signo == 0 && sigs.hidden_from_zsh(signo) && state.like_zsh())
+		if (signo == kExitTrap && state.like_zsh() && !state.substitution_runs_exit_function())
 			return;
 		tl::string text;
 		write_function_text(text, state, state.trap_function_name(signo).view());
