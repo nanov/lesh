@@ -1142,6 +1142,10 @@ private:
 	// or globs (a pattern byte under globsubst).
 	[[nodiscard]] bool expand_bare_variable(std::string_view text, bool one_value,
 	                                        tl::arena_array<std::string_view>& out) noexcept;
+	// A pattern word that is its own expansion, `*.gz`, or one variable and nothing
+	// else. False, with nothing pushed, when it needs the general path.
+	[[nodiscard, gnu::noinline]] bool expand_bare_pattern(
+		std::string_view text, tl::arena_array<std::string_view>& out) noexcept;
 	// A copy of `bytes` this expander owns, NUL-terminated when the caller asked
 	// for an argv's fields (see terminate_fields).
 	[[nodiscard]] std::string_view own_field(std::string_view bytes) noexcept;
