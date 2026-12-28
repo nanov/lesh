@@ -617,3 +617,26 @@ TEST(ZPattern, ASearchReadsAValueOnceWhateverItsLength) {
 			EXPECT_LE(engine->characters_read() - trimmed, 2 * length + 2) << pattern;
 		}
 }
+
+// What led nowhere in a part of a text may lead to a match in the whole of it,
+// which begins at the same address.
+TEST(ZPattern, WhatLedNowhereIsKnownOfThatTextAlone) {
+	extended_pattern p;
+	ASSERT_TRUE(p.compile("x(*y|)", pattern_extended));
+	std::string text;
+	while (text.size() < 200)
+		text += "xab";
+	const size_t part = text.size();
+	text += "y";
+	const std::string_view whole{text};
+	const auto first = p.search(whole.substr(0, part), 0, part, taking::found_first);
+	EXPECT_EQ(first.begin, 0u);
+	EXPECT_EQ(first.end, 1u);
+	const auto next = p.search(whole, first.end, whole.size(), taking::found_first);
+	EXPECT_EQ(next.begin, 3u);
+	EXPECT_EQ(next.end, whole.size());
+	// And the other way round: a state dead in the whole is looked at anew in a part.
+	const auto shorter = p.search(whole.substr(0, part), 1, part, taking::found_first);
+	EXPECT_EQ(shorter.begin, 3u);
+	EXPECT_EQ(shorter.end, 4u);
+}

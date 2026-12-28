@@ -622,7 +622,7 @@ bool extended_pattern::compile(std::string_view pattern, uint8_t dialect) noexce
 	_nodes.clear();
 	_exclusions.clear();
 	_numbers = 0;
-	_dead_in = nullptr;
+	_dead_in = {};
 	_too_big = false;
 	tl::vector<ast> tree;
 	parser ps{pattern, dialect, tree};
@@ -1160,7 +1160,7 @@ struct extended_pattern::sweep {
 				run.to = std::max(run.to, run.now_to);
 			}
 		}
-		x._dead_in = text.data();
+		x._dead_in = text;
 	}
 
 	// Whether a state of this start, and so of all behind it, is worse than the match.
@@ -1264,9 +1264,9 @@ extended_pattern::span extended_pattern::search(std::string_view text, size_t fr
 		_alive[1].resize(states);
 	}
 	// A search from the start is the first in its text.
-	if (from == 0 || _dead_in != text.data())
-		_dead_in = nullptr;
-	s.any_dead = _dead_in != nullptr;
+	if (from == 0 || _dead_in.data() != text.data() || _dead_in.size() != text.size())
+		_dead_in = {};
+	s.any_dead = !_dead_in.empty();
 	const bool later_first = what == taking::to_end_last || what == taking::last_start;
 	// Whether a start is still to be tried behind a match.
 	const bool all_starts = later_first || what == taking::to_end;

@@ -113,6 +113,8 @@ public:
 
 	// Every start in text[from, last] at once, in one pass over the text (#503):
 	// asked start by start, as match_end is, a value of n characters takes n walks.
+	// A search with `from` above 0 may use what the one before found in the same text,
+	// which must not have changed since; one from 0 starts anew.
 	// Which match is taken:
 	enum class taking : uint8_t {
 		found_first,    // of the leftmost start, the end match_end takes
@@ -220,7 +222,9 @@ private:
 		uint64_t since = 0;                 // the match before `now`, by its step
 	};
 	mutable tl::vector<dead_run> _dead;
-	mutable const char* _dead_in = nullptr;  // the text, while a run is known
+	// The text while a run is known, by its address and its size: a state dead in a
+	// part of a text may be alive in the whole.
+	mutable std::string_view _dead_in;
 	mutable size_t _slots[2 * pattern_captures::kMax] = {};
 };
 
