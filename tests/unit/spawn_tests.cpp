@@ -442,11 +442,18 @@ TEST_F(ExecutorSpawnEquivalence, ASubstitutedPipelinesSignalIsTheSubshells) {
 	// #438: `$( )` of a pipeline on the pipeline lane has the shell as its
 	// stages' parent, where the forked one had a subshell whose trap was reset.
 	// A one-command body was exec'd in place there, so the shell's trap runs.
-	EXPECT_EQ(run("exec 2>/dev/null\ntrap 'echo trapped' INT\n"
+	//
+	// The first stage waits for the second (5 seconds at most). The trap gives the
+	// body a real subshell, and one that dies of the signal between its two forks
+	// never starts `cat`: nobody reads the text, and the value is empty, in zsh,
+	// bash and dash as well.
+	EXPECT_EQ(run("exec 2>/dev/null\nrm -f reads\ntrap 'echo trapped' INT\n"
 	              // Exits once the shell took the signal: asleep again, or dead (#445).
-	              "x=$(/bin/sh -c 'echo a; kill -s INT $PPID; echo b;"
+	              "x=$(/bin/sh -c 'echo a; i=0;"
+	              " while [ ! -e reads ] && [ $i -lt 500 ]; do sleep .01; i=$((i + 1)); done;"
+	              " kill -s INT $PPID; echo b;"
 	              " while case $(ps -o state= -p $PPID) in R*|U*) ;; *) false;; esac; do :; done'"
-	              " | cat); echo \"$? [$x]\"\n"
+	              " | /bin/sh -c ': >reads; exec cat'); echo \"$? [$x]\"\n"
 	              "x=$(/bin/sh -c 'kill -s INT $PPID'); echo \"$? [$x]\"\n")
 	              .out,
 	          "130 [a\nb]\ntrapped\n0 []\n");
