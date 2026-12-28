@@ -2673,8 +2673,9 @@ public:
 	}
 	// THE BUILTIN ABOUT TO RUN HAS FD 0 FOR ITSELF (#388): it is a stage of a
 	// pipeline and nothing else, so nobody reads the pipe after it. Said by the
-	// executor around the call, and taken by the one builtin it is said to: what
-	// that one runs in turn shares the pipe with it.
+	// executor around the call, and taken by the one builtin it is said to, an
+	// extension's or `read` (#508): what that one runs in turn shares the pipe
+	// with it.
 	void set_private_input(bool on) noexcept { _private_input = on; }
 	[[nodiscard]] bool take_private_input() noexcept {
 		return std::exchange(_private_input, false);

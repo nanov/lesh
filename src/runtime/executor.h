@@ -671,6 +671,8 @@ private:
 	}
 	[[nodiscard]] stage_place last_stage_place(const syntax::tree& t, syntax::node_index stage) const;
 	[[nodiscard]] bool reads_only_the_pipe(const syntax::tree& t, syntax::node_index n) const;
+	void say_private_input(const builtin_lookup& builtin, const char* name, const syntax::tree& t,
+	                       syntax::node_index n);
 	int run_last_stage_in_shell(const syntax::tree& t, syntax::node_index stage, int input_fd,
 	                            stage_place place);
 	int run_stage_in_layer(const syntax::tree& t, syntax::node_index stage);

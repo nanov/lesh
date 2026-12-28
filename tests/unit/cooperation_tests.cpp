@@ -524,6 +524,34 @@ TEST_F(CooperationTest, EachByteOfEachIterationOfAWhileReadIsAnAwait) {
 	EXPECT_EQ(awaits("while read l; do :; done\n", "ab\ncd\n").size(), 7u);
 }
 
+// #508: a pipeline's `read` has its pipe for itself, so it takes blocks. A byte at
+// a time a long line cost up to a context switch per byte: 2 MB took nine seconds
+// beside busy processors. One wait is one read(2) here, whatever the time it takes.
+TEST_F(CooperationTest, AReadWithAPipeOfItsOwnTakesBlocks) {
+	state.set_cooperation(host);
+	(void)run("v=0123456789abcdef; v=$v$v$v$v$v; v=$v$v$v$v$v; v=$v$v$v$v$v$v$v$v$v$v; "
+	          "echo $v$v$v$v$v$v$v$v | read x");
+	EXPECT_GE(host.awaits, 1u);
+	EXPECT_LE(host.awaits, 200u);  // of 32001 bytes
+}
+
+// What follows the line is another's wherever there is one: the next command of a
+// group, a loop's next turn, a trap that runs while `read` waits.
+TEST_F(CooperationTest, AReadThatSharesItsPipeTakesNoMoreThanItsLine) {
+	state.set_cooperation(host);
+	for (const char* line :
+	     {"echo 'ab\ncd' | { read x; read y; test $x$y = abcd; }",
+	      "f() { read x; read y; test $x$y = abcd; }; echo 'ab\ncd' | f",
+	      "echo 'ab\ncd' | eval 'read x; read y; test $x$y = abcd'",
+	      "n=; echo 'ab\ncd' | while read x; do n=$n$x; done; test $n = abcd"}) {
+		SCOPED_TRACE(line);
+		EXPECT_EQ(run(line), 0);
+	}
+	host.awaits = 0;
+	(void)run("trap : USR1; echo abcdef | read x; trap - USR1");
+	EXPECT_EQ(host.awaits, 7u);
+}
+
 // The seam moves NOTHING, and this is the assertion that says so: the same
 // snippet through a host that counts and through the no-op leaves the same
 // variables with the same values and the same status. `read` is a builtin with
