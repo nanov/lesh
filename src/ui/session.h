@@ -156,6 +156,8 @@ public:
 	// The right prompt (#370), drawn at the right edge of the line the input
 	// starts on. Empty - the default - is none.
 	virtual void right(tl::small_string& into) const { into.clear(); }
+	// The same for the lines behind the first (#516).
+	virtual void right_continuation(tl::small_string& into) const { into.clear(); }
 	// Whether the user chose THIS prompt over the native engine's (ADR-0021).
 	// Asked before `left` is rendered, so a prompt that is not going to be
 	// shown never runs its `$( )`. A fixed pair is always a choice.
@@ -170,7 +172,7 @@ public:
 inline constexpr std::string_view kPosixPrompt = "$ ";
 inline constexpr std::string_view kPosixContinuation = "> ";
 
-// zsh's `PROMPT`/`PS1`, `PROMPT2`/`PS2` and `RPROMPT`/`RPS1`, through zsh's
+// zsh's `PROMPT`/`PS1`, `PROMPT2`/`PS2`, `RPROMPT`/`RPS1` and `RPROMPT2`/`RPS2`, through zsh's
 // prompt expansion (#370, runtime/prompt_escapes.h): `%` escapes, and
 // PROMPT_SUBST, PROMPT_PERCENT and PROMPT_BANG as the shell's options say.
 //
@@ -183,7 +185,7 @@ inline constexpr std::string_view kPosixContinuation = "> ";
 //
 // TWO NAMES, ONE PROMPT. zsh's `PROMPT` and `PS1` are one parameter; lesh's are
 // two variables, and this reads `PROMPT` when it is set and `PS1` when not -
-// the same for `PROMPT2`/`PS2` and `RPROMPT`/`RPS1`. The difference shows only
+// the same for the other three pairs. The difference shows only
 // to a user who sets both to different values.
 class shell_prompt_source final : public prompt_source {
 public:
@@ -193,6 +195,7 @@ public:
 	void left(tl::small_string& into) const override;
 	void continuation(tl::small_string& into) const override;
 	void right(tl::small_string& into) const override;
+	void right_continuation(tl::small_string& into) const override;
 	[[nodiscard]] bool chosen() const override;
 
 private:

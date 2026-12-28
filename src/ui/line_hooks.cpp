@@ -776,6 +776,7 @@ runtime::editor_console::edited event_loop::edit_value(tl::small_string& text,
 	_options.prompt.assign(prompt);
 	_options.right_prompt.assign(right_prompt);
 	_options.continuation.clear();
+	const std::uint8_t hidden = std::exchange(_right_hidden, std::uint8_t{2});
 	_message.clear();
 	take_walk_tail(_typeahead);
 	erase_frame();
@@ -811,6 +812,7 @@ runtime::editor_console::edited event_loop::edit_value(tl::small_string& text,
 
 	_options.prompt = std::move(saved_prompt);
 	_options.right_prompt = std::move(saved_right);
+	_right_hidden = hidden;
 	_options.continuation = std::move(saved_continuation);
 	_message = std::move(saved_message);
 	_state = std::move(saved);

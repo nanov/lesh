@@ -55,6 +55,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <iterator>
@@ -124,6 +125,10 @@ void shell_prompt_source::continuation(tl::small_string& into) const {
 
 void shell_prompt_source::right(tl::small_string& into) const {
 	expand("RPROMPT", "RPS1", into);
+}
+
+void shell_prompt_source::right_continuation(tl::small_string& into) const {
+	expand("RPROMPT2", "RPS2", into);
 }
 
 bool shell_prompt_source::chosen() const {
@@ -577,6 +582,8 @@ private:
 	// Its two halves: what every way out of a command settles, and the prompts.
 	void command_boundary();
 	void render_prompt() override;
+	void show_prompt();
+	void settle_right_prompt();
 	void fill_prompt_facts();
 	void reconcile_prompt_timer();
 	// The prompt's question to git (#515): the next run of it, what a run said, and
@@ -806,13 +813,12 @@ private:
 	// Scratch for the accept action, and scratch for the prompt. Members so
 	// neither path allocates once the session is warm.
 	//
-	// TWO PROMPT SCRATCHES AND NOT ONE, since #157: the precedence rule compares
-	// the stub's two surfaces against the POSIX defaults in the same breath, so
-	// both sets of bytes have to be in hand at once.
+	// One for each of zsh's four prompts: `show_prompt` copies them all.
 	tl::small_string _accept_scratch;
 	tl::small_string _prompt_left_scratch;
 	tl::small_string _prompt_continuation_scratch;
 	tl::small_string _prompt_right_scratch;
+	tl::small_string _prompt_right_continuation_scratch;
 
 	// Whether the engine is the surface the loop is showing - the precedence rule's
 	// answer, cached rather than re-asked. `refresh_prompt` is the only writer and
@@ -827,6 +833,8 @@ private:
 	// TRUE TO BEGIN WITH, and the constructor's `refresh_prompt` settles it before
 	// the loop starts.
 	bool _engine_owns_prompt = true;
+	// And the right side: only a prompt that was set has one (ADR-0021).
+	bool _engine_owns_right = false;
 
 	// How long the last command took, measured around `run_input` in `execute`
 	// and read by the next `fill_prompt_facts`. The `duration` module's fact, and
@@ -1497,27 +1505,65 @@ void session::render_prompt() {
 	if (_engine_owns_prompt) {
 		fill_prompt_facts();
 		_prompt_engine.render_full(_prompt_facts.view());
-		_loop.options().prompt = _prompt_engine.output(ui::prompt::surface_id::left);
-		_loop.options().continuation = _prompt_engine.output(ui::prompt::surface_id::continuation);
 	} else {
 		_providers.prompt->left(_prompt_left_scratch);
 		_providers.prompt->continuation(_prompt_continuation_scratch);
-		_loop.options().prompt = _prompt_left_scratch;
-		_loop.options().continuation = _prompt_continuation_scratch;
 	}
 
-	// THE RIGHT PROMPT IS ITS OWN SURFACE: the engine has none (#156's), so a
-	// `RPROMPT` shows beside whichever left prompt won. TRANSIENT_RPROMPT takes
-	// it off a line once the line is accepted.
-	if (_providers.prompt != nullptr)
+	// THE RIGHT SIDE (#516): a prompt that was set in lesh's language brings its own or
+	// has none; beside a zsh prompt, and beside the built-in default that nobody chose,
+	// it is RPROMPT's.
+	_engine_owns_right = _engine_owns_prompt && _prompt_engine.configured();
+	if (!_engine_owns_right && _providers.prompt != nullptr) {
 		_providers.prompt->right(_prompt_right_scratch);
-	else
-		_prompt_right_scratch.clear();
-	_loop.options().right_prompt = _prompt_right_scratch;
-	_loop.options().transient_right_prompt =
-		_state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row("transientrprompt")));
-
+		_providers.prompt->right_continuation(_prompt_right_continuation_scratch);
+	}
+	show_prompt();
+	settle_right_prompt();
 	reconcile_prompt_timer();
+}
+
+// What was rendered last, handed to the loop.
+void session::show_prompt() {
+	using ui::prompt::surface_id;
+	loop_options& shown = _loop.options();
+	if (_engine_owns_prompt) {
+		shown.prompt = _prompt_engine.output(surface_id::left);
+		shown.continuation = _prompt_engine.output(surface_id::continuation);
+	} else {
+		shown.prompt = _prompt_left_scratch;
+		shown.continuation = _prompt_continuation_scratch;
+	}
+	if (_engine_owns_right) {
+		shown.right_prompt = _prompt_engine.right(surface_id::left);
+		shown.right_continuation = _prompt_engine.right(surface_id::continuation);
+	} else {
+		shown.right_prompt = _prompt_right_scratch;
+		shown.right_continuation = _prompt_right_continuation_scratch;
+	}
+}
+
+// TRANSIENT_RPROMPT and ZLE_RPROMPT_INDENT, read only for a prompt with a right side.
+// zsh's indent: 1 when unset, 0 for what is not a number above it.
+void session::settle_right_prompt() {
+	using ui::prompt::surface_id;
+	loop_options& shown = _loop.options();
+	if (shown.right_prompt.empty() && shown.right_continuation.empty()) [[likely]]
+		return;
+	const bool all = _state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row("transientrprompt")));
+	shown.transient_right_prompt =
+		all || (_engine_owns_right && _prompt_engine.right_transient(surface_id::left));
+	shown.transient_right_continuation =
+		all || (_engine_owns_right && _prompt_engine.right_transient(surface_id::continuation));
+	shown.right_indent = 1;
+	if (std::string_view value; _state.lookup("ZLE_RPROMPT_INDENT", value)) {
+		std::uint16_t columns = 0;
+		const char* const end = value.data() + value.size();
+		const auto [stop, why] = std::from_chars(value.data(), end, columns);
+		shown.right_indent = why == std::errc::result_out_of_range && !value.starts_with('-') ? UINT16_MAX
+		                     : why == std::errc{} && stop == end                             ? columns
+		                                                                                     : 0;
+	}
 }
 
 void session::ask_git() {
@@ -1551,8 +1597,7 @@ void session::take_git(const lua::run_outcome* outcome) {
 	_prompt_facts.getvar_ctx = &_state;
 	if (!_prompt_engine.render_late(_prompt_facts.view(), ui::prompt::need_git))
 		return;
-	_loop.options().prompt = _prompt_engine.output(ui::prompt::surface_id::left);
-	_loop.options().continuation = _prompt_engine.output(ui::prompt::surface_id::continuation);
+	show_prompt();
 	_loop.prompt_changed();
 	reconcile_prompt_timer();
 }
@@ -1917,11 +1962,14 @@ bool session::job_news(tl::string& out) {
 				_loop.owe_idle_work();
 		}
 		_prompt_engine.render_full(_prompt_facts.view());
-		_loop.options().prompt = _prompt_engine.output(ui::prompt::surface_id::left);
-	} else if (!_state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row("promptsubst")))) {
-		_providers.prompt->left(_prompt_left_scratch);
-		_loop.options().prompt = _prompt_left_scratch;
 	}
+	if (_providers.prompt != nullptr && !_engine_owns_right
+	    && !_state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row("promptsubst")))) {
+		if (!_engine_owns_prompt)
+			_providers.prompt->left(_prompt_left_scratch);
+		_providers.prompt->right(_prompt_right_scratch);
+	}
+	show_prompt();
 	return true;
 }
 
@@ -2645,9 +2693,7 @@ std::int32_t session::prompt_tick(lesh_editor*, const lesh_invocation*, void* se
 	// `refresh_prompt` decided, and asking it again from a timer expiry is not
 	// available anyway - half the question is about `shell_state`.
 	if (moved && me._engine_owns_prompt) {
-		me._loop.options().prompt = me._prompt_engine.output(ui::prompt::surface_id::left);
-		me._loop.options().continuation =
-			me._prompt_engine.output(ui::prompt::surface_id::continuation);
+		me.show_prompt();
 		// DIRECTLY, and this is the one place an action calls it. The loop is the
 		// caller and is mid-turn with nothing staged, and what changed is
 		// an OPTION rather than editor state - so there is no generation to bump

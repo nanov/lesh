@@ -2101,6 +2101,7 @@ TEST_F(AllocationTest, PaintingAnOverlayAddsNothingToWhatALayoutAlreadyCosts) {
 	plain.cursor = leshper::position::from_byte_offset(4);
 	leshper::layout_input boxed = plain;
 	boxed.overlay.text = kSampleBox;
+	boxed.right_prompt = "\x1b[31m[r]\x1b[0m";
 
 	leshper::layout reused;
 	for (int i = 0; i < 4; ++i) {
@@ -2512,6 +2513,14 @@ TEST_F(AllocationTest, AWarmPromptRenderNeverReachesTheHeap) {
 	EXPECT_EQ(full, 0u) << "a new prompt reached the heap";
 	EXPECT_EQ(tick, 0u) << "a tick reached the heap";
 	EXPECT_EQ(which.output(prompt::surface_id::left), "\x1b[36msrc\x1b[0m\x1b[31m[2]\x1b[0m> ");
+
+	// The same with a right side (#516).
+	ASSERT_TRUE(which.set_template(prompt::surface_id::left, "{path}> {right}{status:red}{path:cyan}", error))
+		<< error;
+	for (int i = 0; i < 4; ++i)
+		which.render_full(facts);
+	EXPECT_EQ(mallocs_during([&] { which.render_full(facts); }), 0u);
+	EXPECT_NE(which.right(prompt::surface_id::left), "");
 
 	// AND A TICK THAT ACTUALLY RECOMPUTES SOMETHING, because the tick above had
 	// nothing due and a loop that does nothing is a poor witness. A clock arms a

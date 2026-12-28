@@ -11656,6 +11656,160 @@ TEST(UiPty, TheStartupRepliesRepaintATwoLinePromptWithARightPromptInPlace) {
 	EXPECT_EQ(screen.row_holding(kPrompt), 1) << screen.dump();
 }
 
+// --- the right prompt (#516) -------------------------------------------------------
+// `tools/right_prompt_diff.py` has the comparison with zsh, in hundreds of cases.
+
+namespace {
+
+constexpr std::uint16_t kRightColumns = 40;
+constexpr std::uint16_t kRightRows = 12;
+
+// A row with `right` one column short of the edge.
+[[nodiscard]] std::string to_the_edge(std::string_view left, std::string_view right) {
+	std::string row{left};
+	row.append(kRightColumns - 1 - left.size() - right.size(), ' ');
+	return row.append(right);
+}
+
+[[nodiscard]] ::testing::AssertionResult right_row(shell_on_a_pty& shell, std::uint16_t row,
+                                                   const std::string& expected) {
+	if (screen_reaches(shell, kRightColumns, kRightRows,
+	                   [&](const replayed_screen& screen) { return screen.row(row) == expected; }))
+		return ::testing::AssertionSuccess();
+	return ::testing::AssertionFailure()
+	       << "row " << row << " is not [" << expected << "]: "
+	       << replayed_screen{shell.seen(), kRightColumns, kRightRows}.dump();
+}
+
+} // namespace
+
+TEST(UiPtyExecution, ARightPromptComesAndGoesWithTheTextInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{"set +o autosuggest\n"};
+		home.write_config("init.lua", "local P = lesh.prompt\n"
+		                              "P.set(P('lesh-test>', P.right(), P.text('[r]'), P.status('red')),\n"
+		                              "      P('more>', P.right(), P.text('[2]')))\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution, kRightColumns, kRightRows};
+		ASSERT_TRUE(shell.wait_until_editing());
+		EXPECT_TRUE(right_row(shell, 0, to_the_edge(kPrompt, "[r]")));
+		// It needs a blank column before it.
+		const std::string text(25, 'x');
+		shell.type(text);
+		EXPECT_TRUE(right_row(shell, 0, to_the_edge(std::string{kPrompt} + text, "[r]")));
+		shell.type("y");
+		EXPECT_TRUE(right_row(shell, 0, std::string{kPrompt} + text + "y"));
+		shell.type("\x7f");
+		EXPECT_TRUE(right_row(shell, 0, to_the_edge(std::string{kPrompt} + text, "[r]")));
+		// It stays on an accepted line, and the next one has what is true then.
+		shell.type("\x01\x0b(exit 3)\r");
+		EXPECT_TRUE(right_row(shell, 0, to_the_edge(std::string{kPrompt} + "(exit 3)", "[r]")));
+		EXPECT_TRUE(right_row(shell, 1, to_the_edge(kPrompt, "[r]3")));
+		shell.type("echo 'a\rb'\r");
+		EXPECT_TRUE(right_row(shell, 1, to_the_edge(std::string{kPrompt} + "echo 'a", "[r]3")));
+		EXPECT_TRUE(right_row(shell, 2, to_the_edge("more>b'", "[2]")));
+		EXPECT_TRUE(right_row(shell, 3, "a"));
+		EXPECT_TRUE(right_row(shell, 5, to_the_edge(kPrompt, "[r]")));
+		// A prompt without one has none.
+		shell.type("prompt 'lesh-test>'\r");
+		EXPECT_TRUE(right_row(shell, 6, std::string{kPrompt}));
+	}
+}
+
+TEST(UiPtyExecution, ATransientRightPromptGoesWithTheLineInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		for (const bool zsh : {false, true}) {
+			SCOPED_TRACE(std::string{mode_name(execution)} + (zsh ? " zsh" : " lesh"));
+			const scratch_home home{zsh ? "PROMPT='lesh-test>'\nRPROMPT='[r]'\nsetopt transientrprompt\n"
+			                            : "prompt 'lesh-test>{right::transient}[r]'\n"};
+			shell_on_a_pty shell{home, "xterm-256color", execution, kRightColumns, kRightRows};
+			ASSERT_TRUE(shell.wait_until_editing());
+			EXPECT_TRUE(right_row(shell, 0, to_the_edge(kPrompt, "[r]")));
+			shell.type("echo a\r");
+			EXPECT_TRUE(right_row(shell, 0, std::string{kPrompt} + "echo a"));
+			EXPECT_TRUE(right_row(shell, 2, to_the_edge(kPrompt, "[r]")));
+			shell.type("b");
+			EXPECT_TRUE(right_row(shell, 2, to_the_edge(std::string{kPrompt} + "b", "[r]")));
+			shell.type("\x03");
+			EXPECT_TRUE(right_row(shell, 2, std::string{kPrompt} + "b^C"));
+			EXPECT_TRUE(right_row(shell, 3, to_the_edge(kPrompt, "[r]")));
+		}
+	}
+}
+
+// ADR-0021: a prompt that was set in lesh's language is the whole prompt.
+TEST(UiPtyExecution, TheRightPromptIsRPROMPTsUntilOneIsSetInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{"RPS1='[z]'\ncd\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution, kRightColumns, kRightRows};
+		ASSERT_TRUE(shell.wait_until_editing());
+		EXPECT_TRUE(right_row(shell, 0, to_the_edge("~>", "[z]")));
+		shell.type("prompt 'mine>'\r");
+		EXPECT_TRUE(right_row(shell, 1, "mine>"));
+		shell.type("prompt 'mine>{right}[m]'\r");
+		EXPECT_TRUE(right_row(shell, 2, to_the_edge("mine>", "[m]")));
+	}
+}
+
+TEST(UiPtyExecution, ARightPromptStandsBesideAListAndUnderAClockInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{"set +o autosuggest\nprompt 'lesh-test>{right}{time::24hs}'\n"};
+		with_al_files(home);
+		shell_on_a_pty shell{home, "xterm-256color", execution, kRightColumns, kRightRows};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd\rcat al\t\t");
+		// The list is open and the clock goes on behind the text.
+		std::string first;
+		ASSERT_TRUE(screen_reaches(shell, kRightColumns, kRightRows, [&](const replayed_screen& screen) {
+			const std::string row = screen.row(1);
+			const bool there = row.starts_with("lesh-test>cat al") && row.size() == kRightColumns - 1u
+			                   && row[row.size() - 3] == ':' && !screen.row(2).empty();
+			if (there)
+				first = row;
+			return there;
+		})) << replayed_screen{shell.seen(), kRightColumns, kRightRows}.dump();
+		EXPECT_TRUE(screen_reaches(shell, kRightColumns, kRightRows, [&](const replayed_screen& screen) {
+			const std::string row = screen.row(1);
+			return row.size() == kRightColumns - 1u && row != first && row[row.size() - 3] == ':'
+			       && row.starts_with("lesh-test>cat al") && !screen.row(2).empty();
+		})) << replayed_screen{shell.seen(), kRightColumns, kRightRows}.dump();
+	}
+}
+
+TEST(UiPtyGitMarks, ALateMarkOnTheRight) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const marked_repository in;
+		in.home.write_config("init.lua", "lesh.prompt.set('lesh-test>{right}{git_dirty::MARK}{git_clean::CLEAN}')\n");
+		shell_on_a_pty shell{in.home, "xterm-256color", execution, kRightColumns, kRightRows};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/repo\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, 1)) << shell.seen();
+		shell.type("typed");
+		EXPECT_TRUE(right_row(shell, 1, std::string{kPrompt} + "typed"));
+		in.open_the_gate();
+		EXPECT_TRUE(right_row(shell, 1, to_the_edge(std::string{kPrompt} + "typed", "CLEAN")));
+	}
+}
+
+// A prompt of two lines on the screen's last row: the second line has a row of its own.
+TEST(UiPtyExecution, ATwoLinePromptAtTheBottomKeepsItsFirstLineInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{"prompt 'top-line\\nlesh-test>{right}[r]'\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution, kRightColumns, 5};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("echo a\recho b\recho c\r");
+		EXPECT_TRUE(screen_reaches(shell, kRightColumns, 5, [](const replayed_screen& screen) {
+			return screen.row(2) == "c" && screen.row(3) == "top-line"
+			       && screen.row(4) == to_the_edge(kPrompt, "[r]");
+		})) << replayed_screen{shell.seen(), kRightColumns, 5}.dump();
+	}
+}
+
 TEST(UiPtyExecution, TheWorkingDirectoryIsReportedAtThePromptAndOnCdInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};

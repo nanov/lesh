@@ -411,12 +411,15 @@ struct loop_options {
 	// caller does, which is the same seam.
 	tl::small_string prompt = "$ ";
 	tl::small_string continuation;
-	// zsh's RPROMPT (#370): drawn at the right edge of the line the input
-	// starts on while the input leaves room for it. Empty is none. With
-	// `transient_right_prompt` (TRANSIENT_RPROMPT) an accepted line's frame is
-	// redrawn without it.
+	// The right prompt (#370, #516): drawn at the right edge, `right_indent` columns
+	// short of it, of the line the input starts on while the input leaves room for it;
+	// `right_continuation` on each later line of the input. Empty is none. A transient
+	// one is not in the last frame of a line.
 	tl::small_string right_prompt;
+	tl::small_string right_continuation;
+	std::uint16_t right_indent = 1;
 	bool transient_right_prompt = false;
+	bool transient_right_continuation = false;
 
 	std::chrono::milliseconds escape_timeout = leshper::default_escape_timeout;
 	leshper::terminal_capabilities capabilities = leshper::terminal_capabilities::floor();
@@ -1022,8 +1025,9 @@ public:
 	// prompt and the final text in the highlighter's answer to that text, and
 	// nothing else - no suggestion, hint, popup, menu, panel or reserve - with the
 	// cursor at the text's end, so what is written next starts below all of it.
-	// `accepted`: under TRANSIENT_RPROMPT (#370) the right prompt goes too.
-	void settle_line(bool accepted);
+	// A transient right prompt goes too (#516), and any that `written_behind`, which
+	// the caller writes at the cursor, would reach.
+	void settle_line(std::string_view written_behind = {});
 	void settle_marks();
 	// Forgets `previous`, so the next render repaints everything.
 	void invalidate() noexcept { _have_previous = false; }
@@ -1629,7 +1633,11 @@ private:
 	bool _repaint_in_place = false;
 	// True for the one repaint `settle_line` makes.
 	bool _last_frame = false;
-	bool _right_prompt_retired = false;
+	// The right prompts that are not to be drawn: bit 0 the first line's, bit 1 the
+	// continuation's.
+	std::uint8_t _right_hidden = 0;
+	// Columns behind the text that the last frame of a line keeps free (`^C`).
+	std::uint8_t _columns_after = 0;
 	// The reserve this line made for the completion popup (#381), handed back
 	// to every layout until the line ends.
 	std::uint16_t _line_reserve = 0;

@@ -1198,7 +1198,7 @@ void event_loop::leave_read() {
 	// Below the WHOLE frame (#462): a hint or a panel may be open under the line,
 	// and it goes first.
 	if (_have_previous)
-		settle_line(false);
+		settle_line();
 	if (_have_previous && _previous.screen.cursor().column != 0 && _fds.output >= 0)
 		write_all(_fds.output, "\r\n");
 	// The terminal's own cursor shape back (#405), for whatever runs next: the
@@ -2533,10 +2533,16 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// `finish_cancelled_line` is how they are asked for - the loop still
 				// does not own exit statuses, it owns the handoff.
 				// The line stays on the screen in front of its `^C` (#462).
-				if (_have_previous)
-					settle_line(false);
-				if (_options.manage_terminal || _fds.output >= 0)
-					write_all(_fds.output, _shell != nullptr && !_shell->given_up_by_ctrl_c() ? "\r\n" : "^C\r\n");
+				{
+					const std::string_view said =
+						_shell != nullptr && !_shell->given_up_by_ctrl_c() ? "" : "^C";
+					if (_have_previous)
+						settle_line(said);
+					if (_options.manage_terminal || _fds.output >= 0) {
+						write_all(_fds.output, said);
+						write_all(_fds.output, "\r\n");
+					}
+				}
 				apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
 				// A line `push-line` set aside comes back now (#374), as zsh
 				// pops its buffer stack at the next prompt.
@@ -3199,8 +3205,12 @@ void event_loop::render() {
 	}
 
 	leshper::layout_input in = input_for(_state, _options.prompt, _options.continuation);
-	if (!_right_prompt_retired)
+	if ((_right_hidden & 1) == 0)
 		in.right_prompt = _options.right_prompt;
+	if ((_right_hidden & 2) == 0)
+		in.right_continuation = _options.right_continuation;
+	in.right_indent = _options.right_indent;
+	in.columns_after = _columns_after;
 	// THE LAST FRAME OF A LINE (#462) is the prompt and the text, whatever else
 	// the state still has open, and the cursor at the text's end: what is
 	// written next starts below all of it.
@@ -3745,6 +3755,9 @@ event_loop::replaced_frame event_loop::frame_top_above_cursor() {
 	// The reserve is rows above the edit line, so the cursor sits that much
 	// lower in the frame (#381).
 	was.reserve_rows = _previous.reserve_rows;
+	// And a row with a right prompt was as long as the old screen was wide (#516).
+	was.right_rows = _previous.right_rows;
+	was.right_ends = _previous.right_ends;
 	was.columns = _state.columns;
 	was.rows = _state.rows;
 	// THE ROW COUNT DELIBERATELY UNDER-COUNTS THE PAGER (#231): `was` carries no
@@ -3895,7 +3908,7 @@ void event_loop::settle_marks() {
 	}
 }
 
-void event_loop::settle_line(bool accepted) {
+void event_loop::settle_line(std::string_view written_behind) {
 	if (_fds.output < 0)
 		return;
 	settle_marks();
@@ -3906,13 +3919,19 @@ void event_loop::settle_line(bool accepted) {
 	// question goes to the terminal: its answer would be the command's.
 	_line_reserve = 0;
 	_ask_position = false;
-	// TRANSIENT_RPROMPT (#370) is about accepted lines. Off - zsh's default - the
-	// right prompt stays in the scrollback.
-	_right_prompt_retired = accepted && _options.transient_right_prompt;
+	// A right prompt that is not transient stays in the scrollback, zsh's default; a
+	// transient one goes from every line that is over, Ctrl-C's too, as in zsh.
+	const std::uint8_t hidden = _right_hidden;
+	if (_options.transient_right_prompt)
+		_right_hidden |= 1;
+	if (_options.transient_right_continuation)
+		_right_hidden |= 2;
+	_columns_after = static_cast<std::uint8_t>(written_behind.size());
 	_last_frame = true;
 	render();
 	_last_frame = false;
-	_right_prompt_retired = false;
+	_columns_after = 0;
+	_right_hidden = hidden;
 }
 
 std::optional<std::int32_t> event_loop::accept_current_line() {
@@ -3934,7 +3953,7 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// may have come in the same read, with no frame between, or in the turns the
 	// highlighter was still at work. What stays on the screen is the line that
 	// runs, in its colours, whatever the timing was.
-	settle_line(true);
+	settle_line();
 	// The output under a popup back before the newline (#406).
 	settle_save_under();
 
@@ -4376,6 +4395,8 @@ event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view que
 
 	tl::small_string saved_prompt = std::move(_options.prompt);
 	_options.prompt.assign(prompt);
+	// The line's right prompt is not the picker's.
+	const std::uint8_t hidden = std::exchange(_right_hidden, std::uint8_t{3});
 
 	// THE KEYS ALREADY READ AFTER `zi`'s ENTER ARE THE PICKER'S (#251's
 	// review), as the kernel would have given them to fzf: the outer walk's
@@ -4398,6 +4419,7 @@ event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view que
 	}
 
 	_options.prompt = std::move(saved_prompt);
+	_right_hidden = hidden;
 	_state = std::move(saved);
 	_needs_render = false;
 	// THE COMMAND GETS ITS TERMINAL BACK as `quiesce` left it: cooked, and the
