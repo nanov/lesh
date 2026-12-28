@@ -5438,6 +5438,33 @@ TEST(UiPtyExecution, InitLuaSetsAVariableAndAnOptionAndTheShellSeesBothInBothMod
 	}
 }
 
+TEST(UiPtyExecution, InitLuasGarbageIsGoneBehindTheFirstPromptInBothModes) {
+	// #282: the shell collects it as idle work. Nothing else here would: no Lua
+	// runs but `luaheap`, which allocates next to nothing.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "local t = {}\n"
+		                  "for i = 1, 20000 do t[i] = 'garbage number ' .. i end\n"
+		                  "lesh.builtin('luaheap', function()\n"
+		                  "  local kb = collectgarbage('count')\n"
+		                  "  print(kb < 600 and 'heap-' .. 'small' or 'heap-' .. 'large')\n"
+		                  "  return 0\n"
+		                  "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		// A key is answered between two slices, so the first may come early.
+		bool small = false;
+		for (int asked = 1; asked <= 50 && !small; ++asked) {
+			shell.type("luaheap\r");
+			ASSERT_TRUE(shell.wait_for(kPrompt, asked + 1)) << mode_name(execution) << ": saw: " << shell.seen();
+			small = shell.seen().find("heap-small") != std::string::npos;
+		}
+		EXPECT_TRUE(small) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, InitLuaRunsBeforeTheRcAndBothRunInBothModes) {
 	const std::string rc = std::string{kRc} + "order=\"$order,rc\"\n";
 	for (const char* execution : kExecutionModes) {

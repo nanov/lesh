@@ -159,6 +159,50 @@ int mark_loaded(lua_State* L) {
 	return 0;
 }
 
+// THE COLLECTION OF A LOAD'S GARBAGE (`runtime::collect_slice`, #282). A state
+// with the prelude and a small config holds 205 KB alive and some 40 KB of
+// garbage, which is not worth the 0.3 M instructions of a cycle; 1,800 lines
+// leave 370 KB. A slice of 16 takes 15 to 60 us.
+constexpr int kWorthCollectingKb = 384;
+constexpr int kSliceKb = 16;
+
+// THE COLLECTOR WAITS WHILE A CONFIG LOADS (#279), until the load has allocated
+// this much: what a load makes is kept, or garbage only when it is over.
+// Collecting took 6 to 10 % of a load's instructions and an eighth of its time.
+// The reading of the chunk is part of it: LuaJIT counts what it allocates past
+// the threshold as work owed, and the first slice behind the prompt would do it all.
+constexpr int kLoadBudgetKb = 8 * 1024;
+
+class collector_waits {
+public:
+	explicit collector_waits(lua_State* L, bool wanted) noexcept : _L(wanted && running(L) ? L : nullptr) {
+		if (_L == nullptr)
+			return;
+		// LuaJIT has no call that sets the threshold, but a restart puts it at
+		// `pause` percent of the heap.
+		const int heap = std::max(lua_gc(L, LUA_GCCOUNT, 0), 1);
+		const int pause = lua_gc(L, LUA_GCSETPAUSE, 100 + kLoadBudgetKb * 100 / heap);
+		(void)lua_gc(L, LUA_GCRESTART, -1);
+		(void)lua_gc(L, LUA_GCSETPAUSE, pause);
+	}
+	// Back to its normal mode, unless the config stopped it.
+	~collector_waits() {
+		if (_L != nullptr && running(_L))
+			(void)lua_gc(_L, LUA_GCRESTART, -1);
+	}
+	collector_waits(const collector_waits&) = delete;
+	collector_waits& operator=(const collector_waits&) = delete;
+
+private:
+	static bool running(lua_State* L) noexcept { return lua_gc(L, LUA_GCISRUNNING, 0) != 0; }
+	lua_State* _L;
+};
+
+int collect_step(lua_State* L) {
+	lua_pushboolean(L, lua_gc(L, LUA_GCSTEP, kSliceKb));
+	return 1;
+}
+
 int lift_marks(lua_State* L) {
 	lua_getfield(L, LUA_REGISTRYINDEX, kLoaded);
 	if (!lua_istable(L, 1))
@@ -398,6 +442,8 @@ lua_State* runtime::state() {
 	_mark_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	lua_pushcfunction(L, &lift_marks);
 	_lift_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	lua_pushcfunction(L, &collect_step);
+	_collect_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 
 	// The cache's door to stripping, taken before user code can replace it.
 	lua_getglobal(L, "string");
@@ -436,11 +482,39 @@ void runtime::loaded(lua_State* L) {
 
 void runtime::load_over() noexcept {
 	lua_State* const L = _L;
-	if (!g_jit_engine || _bindings->in_config())
+	if (_bindings->in_config())
+		return;
+	// Twice where a cycle had begun before the load was over, which keeps what it
+	// had marked: not after init.lua's, for the collector has waited.
+	const int heap = lua_gc(L, LUA_GCCOUNT, 0);
+	const bool first = _bindings->config_load() == 1 && heap < kLoadBudgetKb;
+	_collections = heap < kWorthCollectingKb ? 0 : first ? 1 : 2;
+	if (!g_jit_engine)
 		return;
 	lua_rawgeti(L, LUA_REGISTRYINDEX, _lift_ref);
 	if (protected_call(L, 0, 0) != 0)
 		lua_pop(L, 1);
+}
+
+bool runtime::collect_slice() noexcept {
+	if (_collections == 0)
+		return false;
+	lua_State* const L = _L;
+	// The user's `collectgarbage("stop")` stands: a step would undo it.
+	if (lua_gc(L, LUA_GCISRUNNING, 0) == 0) {
+		_collections = 0;
+		return false;
+	}
+	// A `__gc` function may run here, on the idle fiber: it may do what a
+	// provider may, and that is not to run a command or to wait.
+	const entered in{*_bindings, entry::provider};
+	lua_rawgeti(L, LUA_REGISTRYINDEX, _collect_ref);
+	const bool failed = protected_call(L, 0, 1) != 0;
+	const bool over = failed || lua_toboolean(L, -1) != 0;
+	lua_pop(L, 1);
+	if (over)
+		_collections = failed || lua_gc(L, LUA_GCCOUNT, 0) < kWorthCollectingKb ? 0 : _collections - 1;
+	return true;
 }
 
 bool runtime::call_loaded(int load_status, std::string_view chunkname) {
@@ -616,6 +690,7 @@ int runtime::find_module(lua_State* L, std::string_view name) noexcept {
 bool runtime::run_file(const tl::small_string& path, std::string_view chunkname) {
 	if (state() == nullptr)
 		return false;
+	const collector_waits held{_L, !_bindings->in_config()};
 	return call_loaded(cache::load_file(_L, path, _where.cache, chunkname), chunkname);
 }
 
@@ -623,6 +698,7 @@ bool runtime::run_string(std::string_view code, std::string_view chunkname) {
 	if (state() == nullptr)
 		return false;
 	const tl::small_string name = "=" + tl::small_string{chunkname};
+	const collector_waits held{_L, !_bindings->in_config()};
 	return call_loaded(luaL_loadbuffer(_L, code.data(), code.size(), name.c_str()), chunkname);
 }
 
