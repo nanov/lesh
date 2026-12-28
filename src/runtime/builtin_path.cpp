@@ -20,9 +20,13 @@
 //   - a wrong use says one line, in lesh's words. The status is fish's 2, since 1
 //     is an answer here.
 //
-// STATUS of the text family, as fish has it: 0 when some path came out different
-// from how it went in (`basename`, `dirname`, `normalize`), when there was an
-// extension, when a path was there or passed.
+//   - `basename`, `dirname` and `normalize` are 0 when there was a path, one that
+//     is not empty. fish 4.9 is 1 when every path comes out as it went in, and
+//     `set -e; n=$(path basename x)` would end a script on a right answer.
+//
+// STATUS of the others, as fish has it: 0 when there was an extension, when a path
+// was there or passed. `normalize -q` prints no answer, so there it is fish's
+// question: 0 when a path would change.
 
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
@@ -501,7 +505,7 @@ builtin_result run_transform(shell_state& state, const path_command& self, char*
 		if (path.empty())
 			continue;
 		const std::string_view made = How(path, call.opts, room);
-		if (made != path) {
+		if (!call.opts.quiet || How != &to_normal || made != path) {
 			status = 0;
 			if (call.opts.quiet)
 				break;

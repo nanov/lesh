@@ -107,7 +107,7 @@ has nothing to do with it: a script written for zsh runs as before.
   changes.
 
 The other subcommands work on the text of a path, or ask about the file. They have
-the names, options and statuses of fish's `path`:
+the names and options of fish's `path`, and its statuses but for three:
 
 | Command | Prints | Example |
 |---|---|---|
@@ -129,9 +129,12 @@ the names, options and statuses of fish's `path`:
   writes paths that end in a NUL byte, and `-q` prints nothing.
 - Options come before or after the paths. `--` ends them:
   `path basename -- "$file"`.
-- The status is 0 when there was something to do, 1 when not, and 2 for a wrong
-  use. `path basename x` prints `x` with status 1, since `x` has no folder to take
-  off, so under `set -e` write `n=$(path basename "$f") || :`.
+- The status is 0 when there was an answer, 1 when not, and 2 for a wrong use. An
+  answer may be the path as it was: `path basename x` prints `x` with status 0,
+  where fish has 1. The same goes for `dirname` and `normalize`. `normalize -q` is 0
+  when a path would change.
+- `path extension x` has no extension to give, so its status is 1. Under `set -e`
+  write `e=$(path extension "$f") || :`.
 - `$(path dirname "$file")` starts no process.
 
 ## Coming from zsh

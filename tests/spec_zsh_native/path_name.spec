@@ -44,3 +44,21 @@ eval 'path basename a/b; print -r -- $(path basename a/b)'; whence -w path
 
 --- the presets of other shells have no path
 emulate zsh -c 'path basename a/b; print $?; whence -w path; print $+builtins[path]'
+
+--- set -e goes on after basename of a name alone [divergence: zsh has no such builtin]
+set -e; n=$(path basename x); print -r -- "$n"; n=$(path basename /); print -r -- "$n"
+=== expect
+x
+/
+
+--- set -e goes on after dirname of the root [divergence: zsh has no such builtin]
+set -e; n=$(path dirname /); print -r -- "$n"; n=$(path dirname .); print -r -- "$n"
+=== expect
+/
+.
+
+--- set -e goes on after normalize of a normal path [divergence: zsh has no such builtin]
+set -e; n=$(path normalize a/b); print -r -- "$n"; path normalize -q a//b; print -r -- on
+=== expect
+a/b
+on

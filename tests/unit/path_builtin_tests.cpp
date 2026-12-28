@@ -167,7 +167,7 @@ TEST_F(PathBuiltin, AWrongUseIsStatusTwo) {
 TEST_F(PathBuiltin, TextFollowsFish) {
 	for (const auto& [words, want] : {
 	         std::pair{"basename a/b /c.d/ / '' x", "b\nc.d\n/\nx\n=0\n"},
-	         std::pair{"basename x", "x\n=1\n"},  // nothing changed
+	         std::pair{"basename x", "x\n=0\n"},  // fish: 1
 	         std::pair{"basename -E a/b.c .d ../e.", "b\n.d\ne\n=0\n"},
 	         std::pair{"dirname a/b a /a // //a /", "a\n.\n/\n//\n/\n/\n=0\n"},
 	         std::pair{"extension a.b/c a.b .a a.", "\n.b\n\n.\n=0\n"},
@@ -179,8 +179,23 @@ TEST_F(PathBuiltin, TextFollowsFish) {
 	         std::pair{"sort a10 a9 B b", "a9\na10\nB\nb\n=0\n"},
 	         std::pair{"sort -r a9 a10", "a10\na9\n=0\n"},
 	         std::pair{"sort -u --key basename x/a y/a z/b", "x/a\nz/b\n=0\n"},
-	         std::pair{"basename -q a/b", "=0\n"}, std::pair{"basename", "=1\n"}})
+	         std::pair{"basename -q a/b", "=0\n"}, std::pair{"basename", "=1\n"}, std::pair{"extension -q a", "=1\n"}})
 		EXPECT_EQ(answer(words), want) << words;
+}
+
+// fish answers 1 when no path changes; here an answer is no failure.
+TEST_F(PathBuiltin, AnAnswerIsStatusZeroEvenWhenNothingChanged) {
+	for (const auto& [words, want] : {
+	         std::pair{"basename / .", "/\n.\n=0\n"}, std::pair{"basename -q x", "=0\n"},
+	         std::pair{"basename ''", "=1\n"}, std::pair{"basename -q ''", "=1\n"},
+	         std::pair{"dirname / .", "/\n.\n=0\n"}, std::pair{"dirname -q .", "=0\n"},
+	         std::pair{"dirname '' ''", "=1\n"}, std::pair{"normalize a /", "a\n/\n=0\n"},
+	         std::pair{"normalize ''", "=1\n"}, std::pair{"normalize -q a /", "=1\n"},
+	         std::pair{"normalize -q a b//c", "=0\n"}})
+		EXPECT_EQ(answer(words), want) << words;
+	EXPECT_EQ(lesh("echo x | path basename; echo $?; echo x | path basename -q; echo $?; "
+	               "echo x | path normalize -q; echo $?"),
+	          "x\n0\n0\n1\n");
 }
 
 // fish 4.9 takes the last dot of `b.c/` for the place to cut in `b.c`.
