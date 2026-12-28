@@ -491,8 +491,31 @@ private:
 			async.aux = disowns(amp);
 		const uint32_t child_mark = mark_scratch();
 		_scratch.push(item);
+		if (_zsh_grammar && names_nothing(item)) [[unlikely]]
+			_scratch.push(error_node(amp, parse_error::unexpected_operator));
 		commit_children(async, child_mark);
 		return _tree.add_node(async);
+	}
+
+	// Whether the command that ends `item` has no word, only assignments and
+	// redirections: zsh takes no `&` behind it, `x=5 &` (#511).
+	[[nodiscard]] bool names_nothing(node_index item) const noexcept {
+		for (;;) {
+			const node& n = _tree[item];
+			if (n.children_count == 0)
+				return false;
+			if (n.kind == node_kind::simple_command)
+				break;
+			if (n.kind != node_kind::and_or && n.kind != node_kind::pipeline &&
+			    n.kind != node_kind::negation && n.kind != node_kind::timed_pipeline)
+				return false;
+			item = _tree.child_of(n, n.children_count - 1);
+		}
+		const node& command = _tree[item];
+		for (uint32_t i = 0; i < command.children_count; ++i)
+			if (_tree[_tree.child_of(command, i)].kind == node_kind::word)
+				return false;
+		return true;
 	}
 
 	// The reserved word a token spells once its LINE CONTINUATIONS are removed.
@@ -3017,7 +3040,9 @@ private:
 			// `!` opens a PIPELINE, so after a `|` it is a word in command position
 			// that the grammar never accepts: `true | ! true` ran a command called
 			// `!`. dash, bash and zsh all refuse it (#272).
-			if (peek_reserved() == reserved::kw_bang)
+			// So does zsh's `coproc`.
+			if (const reserved r = peek_reserved();
+			    r == reserved::kw_bang || (r == reserved::kw_coproc && _zsh_grammar))
 				_scratch.push(error_node(advance(), parse_error::unexpected_operator));
 			_scratch.push(parse_command_or_compound());
 		}
@@ -3059,8 +3084,11 @@ private:
 		// OPERATOR promised.
 		else if (bare_keyword_ends_here())
 			_scratch.push(parse_command(/*required=*/false));
-		else
+		else {
+			if (_zsh_grammar && peek_reserved() == reserved::kw_coproc) [[unlikely]]
+				_scratch.push(error_node(advance(), parse_error::unexpected_operator));
 			_scratch.push(parse_pipeline());
+		}
 		node neg;
 		neg.kind = node_kind::negation;
 		neg.first_token = first;
@@ -3141,6 +3169,9 @@ private:
 			record_missing(defect, parse_error::missing_operand);
 		} else {
 			const depth_guard guard{*this};
+			if (const reserved r = peek_reserved();
+			    _zsh_grammar && (r == reserved::kw_bang || r == reserved::kw_coproc)) [[unlikely]]
+				_scratch.push(error_node(advance(), parse_error::unexpected_operator));
 			_scratch.push(guard.too_deep()       ? too_deep_node()
 			              : _zsh_grammar         ? parse_pipeline()
 			                                     : parse_command_or_compound());
@@ -3228,6 +3259,8 @@ private:
 				    text_of_token(_index) == "nocorrect") [[unlikely]] {
 					advance();
 					substitute_command_word();
+					if (const reserved r = peek_reserved(); r != reserved::none && r != reserved::kw_in)
+						_scratch.push(error_node(advance(), parse_error::unexpected_operator));
 					continue;
 				}
 				if (!seen_command_name && _scratch.size() > mark &&
