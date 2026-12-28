@@ -81,6 +81,8 @@ public:
 #endif
 	}
 	~sleeper() {
+		if (pid <= 0)  // -1 would be every process of the user
+			return;
 		::kill(pid, SIGKILL);
 		::waitpid(pid, nullptr, 0);
 	}

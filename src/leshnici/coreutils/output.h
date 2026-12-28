@@ -58,6 +58,12 @@ private:
 	return size == 0 || std::fwrite(data, 1, size, stdout) == size;
 }
 
+// What is written so far, handed on: before a read that may wait, for whoever
+// reads the other end.
+[[nodiscard]] inline bool out_flush() {
+	return g_output != nullptr ? g_output->flush() : std::fflush(stdout) == 0;
+}
+
 inline bool out_put(char c) {
 	if (lesh::tl::string* const into = output_capture(); into != nullptr) [[unlikely]] {
 		into->push_back(c);

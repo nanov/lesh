@@ -39,6 +39,8 @@ public:
 		runtime::g_before_blocking = nullptr;
 		if (_writer >= 0)
 			::close(std::exchange(_writer, -1));
+		if (_watchdog <= 0)  // -1 would be every process of the user
+			return;
 		(void)::kill(_watchdog, SIGKILL);
 		int status = 0;
 		(void)::waitpid(_watchdog, &status, 0);

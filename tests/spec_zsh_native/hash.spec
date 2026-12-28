@@ -36,3 +36,9 @@ print : > a; f() { :; }; zcompile -c o nosuchf; print $?; zcompile -a o f; print
 
 --- zrecompile
 [[ -z $LESH_VERSION ]] || fpath=(); autoload -Uz zrecompile; print : > a; print : > b; zrecompile; print $?; zrecompile -t; print $?; zrecompile -pq a; print $?; zrecompile -q -p b -- -R a --; print $?; zrecompile -pq nosuch -- a 2>/dev/null; print $?; zrecompile -x; print $?
+
+--- whence -s and -S, a link anywhere in the path
+mkdir real d; ln -s real link; : >real/x1; chmod +x real/x1; ln -s x1 real/x2; ln -s ../link/x2 d/x3; ln -s $PWD/./d//x3 x4; ln -s .. d/up; w=$PWD; path=($w/link $w/d/.. $w/d $path); for n in x1 x2 x3 x4 $w/d/up/x4 $w/real/x1 ./x4; do for o in s S vs aS pas; do print -r -- "$o: ${"$(whence -$o $n)"//$w/W}"; done; done
+
+--- whence -s and an entry of the table
+mkdir real; ln -s real link; : >real/x1; chmod +x real/x1; hash foo=$PWD/link/x1; for o in s S vs ps as pas pa; do print -r -- "$o: ${"$(whence -$o foo)"//$PWD/W}"; done

@@ -3820,8 +3820,9 @@ TEST_F(LeshniciUtilitiesTest, LsMinusAtListsEachAttributeUnderItsRow) {
 TEST_F(LeshniciUtilitiesTest, LsMinusEListsTheAclUnderItsRowAndTheModeMarksIt) {
 	write_file("guarded", "x");
 	// The ACL the way a person makes one; the fixture skips where the
-	// filesystem refuses (a CI tmpfs, an NFS mount).
-	if (std::system(("/bin/chmod +a 'everyone deny delete' " + data_file("guarded")).c_str()) !=
+	// filesystem refuses (a CI tmpfs, an NFS mount). Not `delete`, which kept
+	// the fixture from removing its folder.
+	if (std::system(("/bin/chmod +a 'everyone deny chown' " + data_file("guarded")).c_str()) !=
 	    0)
 		GTEST_SKIP() << "the filesystem refuses chmod +a";
 
@@ -3837,7 +3838,7 @@ TEST_F(LeshniciUtilitiesTest, LsMinusEListsTheAclUnderItsRowAndTheModeMarksIt) {
 	// text acl_to_text's colon form. `everyone` is gid 12 on every macOS.
 	const std::string listing = capture("ls -le " + data_file("guarded"));
 	EXPECT_NE(listing.find("\n 0: group:"), std::string::npos) << listing;
-	EXPECT_NE(listing.find(":everyone:12:deny:delete\n"), std::string::npos) << listing;
+	EXPECT_NE(listing.find(":everyone:12:deny:chown\n"), std::string::npos) << listing;
 
 	// And without `-l`, nothing - f_acl lives inside printlong too.
 	EXPECT_EQ(capture("ls -e " + data_file("guarded")), data_file("guarded") + "\n");

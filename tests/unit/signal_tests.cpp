@@ -868,6 +868,7 @@ TEST(SignalWindow, AGroupSignalThatKilledTheCommandEndsTheBodyAndIsTheShells) {
 	int gate[2];
 	ASSERT_EQ(::pipe(gate), 0);
 	const pid_t child = ::fork();
+	ASSERT_NE(child, -1);
 	if (child == 0) {
 		::signal(SIGUSR1, SIG_DFL);
 		sigset_t none;
@@ -1017,6 +1018,7 @@ TEST(SignalWindow, ACommandStoppedAndContinuedIsNoSender) {
 	spawn_signal_window window{bit(SIGUSR1)};
 	held hold{SIGUSR1};
 	const pid_t child = ::fork();
+	ASSERT_NE(child, -1);
 	if (child == 0) {
 		for (;;)
 			::pause();
@@ -1111,7 +1113,9 @@ struct relay_stage {
 		go = step[1];
 	}
 	~relay_stage() {
-		::kill(shell, SIGKILL);
+		// Not when there was no process to be had: kill(-1) is everybody's.
+		if (shell > 0)
+			::kill(shell, SIGKILL);
 		::close(terminal);
 		::close(say);
 		::close(go);
@@ -1140,11 +1144,14 @@ extern "C" void job_heard(int signo) { tell(g_job_says, signo == SIGINT ? 'i' : 
 
 // A job in a group of its own that says every signal it hears.
 // It ends with the shell, however that ends: nobody else has the pipe's other end.
+// Without one the stage ends: a kill of pid -1 would be every process of the user.
 pid_t start_job(int say) {
 	int alive[2];
 	if (::pipe(alive) != 0)
-		return -1;
+		::_exit(1);
 	const pid_t pid = ::fork();
+	if (pid == -1)
+		::_exit(1);
 	if (pid == 0) {
 		::close(alive[1]);
 		::setpgid(0, 0);
@@ -1343,6 +1350,7 @@ TEST(ReadSilent, ASignalThatEndsTheShellPutsTheEchoBack) {
 			}};
 			pid_t pid = 0;
 			ASSERT_EQ(::read(stage.say, &pid, sizeof pid), static_cast<ssize_t>(sizeof pid));
+			ASSERT_GT(pid, 0);
 			const auto echoes = [&] {
 				struct termios now {};
 				return ::tcgetattr(stage.terminal, &now) == 0 && (now.c_lflag & ECHO) != 0;

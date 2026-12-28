@@ -102,7 +102,8 @@ protected:
 		int raw = 0;
 		while (::waitpid(child, &raw, 0) < 0 && errno == EINTR) {
 		}
-		::kill(-child, SIGKILL);
+		if (child > 0)
+			::kill(-child, SIGKILL);
 		result.status = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
 		return result;
 	}

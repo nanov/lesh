@@ -4762,8 +4762,20 @@ pid_t event_loop::await_child(pid_t pid, int flags, int* status) noexcept {
 	// And a WNOHANG is a question, not a wait: "not yet" is its answer, where a
 	// park would hold the line until the child ended (#466) - `: <(sleep 9)` and
 	// `exec 2> >(cat)`, whose children the shell only looks after.
+	//
+	// EINTR IS NOT AN ANSWER HERE EITHER. SIGINT's handler does not restart, and a
+	// Ctrl-C that comes before the job has the terminal is passed on to it: the
+	// child was still to be waited for, and the command counted as a success. But
+	// nobody waits past a hang-up (#460).
+	const auto wait_here = [&] {
+		for (;;) {
+			const pid_t got = ::waitpid(pid, status, flags);
+			if (got >= 0 || errno != EINTR || runtime::hung_up())
+				return got;
+		}
+	};
 	if (_signals == nullptr || !_signals->catches(SIGCHLD) || (flags & WNOHANG) != 0)
-		return ::waitpid(pid, status, flags);
+		return wait_here();
 
 	child_frame frame{pid, flags, status};
 	awaiter waiting{&child_is_done, &frame, {-1, -1}, {}};
@@ -4771,7 +4783,7 @@ pid_t event_loop::await_child(pid_t pid, int flags, int* status) noexcept {
 		waiting.slot,
 		// No fiber to park: an action's `port_call`, the EXIT trap after `run()`
 		// has returned, or `execution_mode::inline_`.
-		[&] { return ::waitpid(pid, status, flags); },
+		wait_here,
 		[&] { enlist(waiting); }));
 }
 

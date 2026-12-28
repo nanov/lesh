@@ -515,33 +515,63 @@ builtin_result builtin_whence(shell_state& state, char** argv) {
 
 namespace {
 
+// The path with the first link in it replaced, wherever that link is: `/bin/ls`
+// is `/usr/bin/ls` where /bin is one. False when nothing in it is a link.
+bool follow_one_link(std::string_view path, tl::string& next) {
+	char target[PATH_MAX];
+	next.clear();
+	while (!path.empty()) {
+		path.remove_prefix(1);
+		const std::string_view part = path.substr(0, path.find('/'));
+		path.remove_prefix(part.size());
+		if (part.empty() || part == ".")
+			continue;
+		const size_t above = next.size();
+		if (part == "..") {
+			if (above != 0)
+				next.resize(next.view().rfind('/'));
+			continue;
+		}
+		next.append("/");
+		next.append(part);
+		const ssize_t n = ::readlink(next.c_str(), target, sizeof target);
+		if (n <= 0)
+			continue;
+		next.resize(target[0] == '/' ? 0 : above + 1);
+		next.append({target, static_cast<size_t>(n)});
+		for (bool slash = false; const char c : path) {
+			if (c != '/')
+				next.push_back(c);
+			else if (!slash)
+				next.push_back('/');
+			slash = c == '/';
+		}
+		return true;
+	}
+	return false;
+}
+
 // zsh's `-s` and `-S`: ` -> ` and the file behind the links, or every link on
-// the way to it. An absolute path only, as zsh's.
+// the way to it. An absolute path only, and under `-s` even when that file is
+// the path itself, as zsh's.
 void put_links(output_sink& out, const char* path, char links) {
 	if (path[0] != '/')
 		return;
-	char now[PATH_MAX];
 	if (links == 's') {
-		if (::realpath(path, now) != nullptr && std::string_view{now} != path) {
+		char now[PATH_MAX];
+		if (::realpath(path, now) != nullptr) {
 			out.put(" -> ");
 			out.put(now);
 		}
 		return;
 	}
 	tl::string at{path};
+	tl::string next;
 	// A bound, not a cycle check: the file was found, so its links end.
-	for (int step = 0; step < 64; ++step) {
-		const ssize_t n = ::readlink(at.c_str(), now, sizeof now);
-		if (n <= 0)
-			return;
-		const std::string_view target{now, static_cast<size_t>(n)};
-		if (target[0] == '/')
-			at.clear();
-		else
-			at.resize(at.view().rfind('/') + 1);
-		at.append(target);
+	for (int step = 0; step < 64 && follow_one_link(at.view(), next); ++step) {
 		out.put(" -> ");
-		out.put(at.view());
+		out.put(next.view());
+		at.assign(next.view());
 	}
 }
 
@@ -654,7 +684,7 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 			}
 		}
 		if ((!found || o.all) && !name.empty() && (o.only == '\0' || o.only == 'p')) {
-			const auto say = [&](const char* path, bool hashed) {
+			const auto say = [&](const char* path, bool hashed, bool given = false) {
 				found = true;
 				if (mode == 'w') {
 					line(name, hashed ? ": hashed" : ": command", {});
@@ -667,28 +697,35 @@ builtin_result whence_names(shell_state& state, const whence_options& o, char* c
 				} else {
 					out.put(path);
 				}
-				if (o.links != '\0')
+				// zsh prints an entry of its table as it is.
+				if (o.links != '\0' && !given && o.only == '\0')
 					put_links(out, path, o.links);
 				out.put('\n');
+			};
+			const std::string_view path = o.path.data() != nullptr ? o.path : state.search_path();
+			const auto everywhere = [&] {
+				for_each_on_path(name, path, [&](const char* hit) {
+					say(hit, false);
+					return o.all;
+				});
 			};
 			if (name.find('/') != std::string_view::npos) {
 				const tl::nul_terminated given{name};
 				tl::string below;
-				if (is_executable_file(given.c_str()))
+				// zsh's -a puts a relative one below every directory, `./f` too.
+				if (o.all && name[0] != '/')
+					everywhere();
+				else if (is_executable_file(given.c_str()))
 					say(given.c_str(), false);
 				else if (path_dirs_find(state, name, X_OK, below))
 					say(below.c_str(), false);
 			} else {
-				const std::string_view path = o.path.data() != nullptr ? o.path : state.search_path();
-				// `hash name=path` comes before the directories.
-				if (o.path.data() == nullptr)
+				// `hash name=path` comes before the directories; -pa asks for these alone.
+				if (o.path.data() == nullptr && !(o.path_only && o.all))
 					if (const char* const given = state.commands().find_given(name, path))
-						say(given, !o.path_only);
+						say(given, !o.path_only, !o.path_only);
 				if (!found || o.all)
-					for_each_on_path(name, path, [&](const char* hit) {
-						say(hit, false);
-						return o.all;
-					});
+					everywhere();
 			}
 		}
 		if (!found && o.only == '\0') {

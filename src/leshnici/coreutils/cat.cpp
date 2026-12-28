@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstring>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace lesh::leshnici::coreutils {
@@ -109,11 +110,21 @@ struct cat_format {
 	return f;
 }
 
+// Whether a read may wait for somebody: what was read before it is then handed
+// on first, as cat(1) does. Without that `cat >file`, a line and Ctrl-C lost the
+// line, and `slow | cat | next` came late. A file never waits, and several small
+// ones stay one write.
+[[nodiscard]] bool may_wait(int fd) noexcept {
+	struct stat s;
+	return fd == STDIN_FILENO || ::fstat(fd, &s) != 0 || !S_ISREG(s.st_mode);
+}
+
 // One descriptor, copied whole. The buffer is the shared 64 KiB one and no line
 // is ever looked for: `cat` does not care where the newlines are, so it does not
 // look, which is what makes it the fastest of the three.
 [[nodiscard]] bool copy_stream(int fd, const char* name) {
 	char* const buffer = io_buffer();
+	const bool waits = may_wait(fd);
 	for (;;) {
 		const ssize_t got = read_some(fd, buffer, kIoBufferSize);
 		if (got == 0)
@@ -122,7 +133,7 @@ struct cat_format {
 			runtime::report("cat: %s: %s", name, std::strerror(errno));
 			return false;
 		}
-		if (!write_all(buffer, static_cast<std::size_t>(got)))
+		if (!write_all(buffer, static_cast<std::size_t>(got)) || (waits && !out_flush()))
 			return write_failed("cat");
 	}
 }
@@ -164,8 +175,8 @@ struct block {
 		return flush();
 	}
 
-	[[nodiscard]] bool flush() {
-		if (!write_all(at, used))
+	[[nodiscard]] bool flush(bool on = false) {
+		if (!write_all(at, used) || (on && !out_flush()))
 			return write_failed("cat");
 		used = 0;
 		return true;
@@ -260,9 +271,9 @@ struct cat_state {
 [[nodiscard]] bool format_stream(int fd, const char* name, const cat_format& f, block& out,
                                  cat_state& st) {
 	char* const buffer = io_buffer();
+	const bool waits = may_wait(fd);
 	for (;;) {
-		// This read may wait, for somebody who has not seen the last line yet.
-		if (fd == STDIN_FILENO && out.used != 0 && !out.flush())
+		if (waits && out.used != 0 && !out.flush(true))
 			return false;
 		const ssize_t got = read_some(fd, buffer, kIoBufferSize);
 		if (got == 0)
