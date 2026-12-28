@@ -1078,16 +1078,32 @@ public:
 	[[nodiscard]] bool idle_work_owed() const noexcept { return _idle_owed; }
 	// --- A program run aside (#464) -----------------------------------------
 	//
-	// ONE AT A TIME, for the shell's own questions to other programs: the turns
+	// ONE AT A TIME ON EACH LANE, for the shell's own questions to other programs: the turns
 	// go on, the poll set has its pipe, and `done` is called from a turn once it
 	// is over - reaped, or killed with its group when `spec.timeout` ran out.
 	// `done` may run the next one. False when one is running or this one did not
 	// start. What still runs when the loop goes is killed, and `done` not called.
+	//
+	// THE PROMPT HAS A LANE OF ITS OWN (#515), so that a slow `git status` holds up no
+	// completion. It is served at the prompt only: `done` changes what is drawn there.
+	enum class aside_lane : std::uint8_t { questions, prompt, count_ };
 	using aside_done_fn = void (*)(void* userdata, const lua::run_outcome& outcome);
 	bool run_aside(const lua::run_spec& spec, runtime::shell_state& shell, aside_done_fn done,
-	               void* userdata);
-	[[nodiscard]] bool aside_active() const noexcept { return _aside.active(); }
-	[[nodiscard]] pid_t aside_pid() const noexcept { return _aside.pid(); }
+	               void* userdata, aside_lane lane = aside_lane::questions);
+	// Kills it, and `done` is not called. False when it has not ended yet.
+	bool stop_aside(aside_lane lane) noexcept {
+		return _asides[static_cast<std::size_t>(lane)].child.drop();
+	}
+	[[nodiscard]] bool aside_active(aside_lane lane = aside_lane::questions) const noexcept {
+		return _asides[static_cast<std::size_t>(lane)].child.active();
+	}
+	[[nodiscard]] pid_t aside_pid(aside_lane lane = aside_lane::questions) const noexcept {
+		return _asides[static_cast<std::size_t>(lane)].child.pid();
+	}
+	// The prompt's text in `options()` is another one: a frame at the end of the turn.
+	void prompt_changed() noexcept { _needs_render = true; }
+	// A job ended and the CHLD trap it is owed has not run yet.
+	[[nodiscard]] bool job_trap_due() const noexcept { return _job_ended || _traps_for_job; }
 	// The source a completion waits for is done (#475).
 	void completion_source_done() noexcept {
 		if (_completion_due.has_value() || _completion_late)
@@ -1606,6 +1622,7 @@ private:
 	bool _have_previous = false;
 	bool _child_changed = false;  // a SIGCHLD since the last tell_of_jobs
 	bool _job_ended = false;      // a job had news, and no trap has run since
+	bool _traps_for_job = false;  // the traps that run now may be a job's
 	// The next render paints the frame whole, IN PLACE (#426): `_previous` is
 	// still what the terminal shows, so the paint walks back to its top first.
 	// Read only while `_have_previous` holds; every render clears it.
@@ -2015,10 +2032,19 @@ private:
 		reactor_lane* lane = nullptr;
 	};
 	tl::vector<reactor_dispatch> _dispatch_table;
-	lua::child_run _aside;
-	lua::run_outcome _aside_outcome;
-	aside_done_fn _aside_done = nullptr;
-	void* _aside_userdata = nullptr;
+	struct aside_run {
+		lua::child_run child;
+		lua::run_outcome outcome;
+		aside_done_fn done = nullptr;
+		void* userdata = nullptr;
+	};
+	std::array<aside_run, static_cast<std::size_t>(aside_lane::count_)> _asides;
+	// Whether this one runs and is to be polled now.
+	[[nodiscard]] bool serves(const aside_run& one) const noexcept {
+		return one.child.active()
+		       && (&one != &_asides[static_cast<std::size_t>(aside_lane::prompt)]
+		           || (_phase == phase::editing && !_picking));
+	}
 	const leshper::registry* _dispatch_built_from = nullptr;
 	std::uint64_t _dispatch_generation = 0;
 	tl::small_string _dispatch_host_stamped_reactor;
@@ -2031,7 +2057,8 @@ private:
 	// stderr and the stdin pipe.
 	std::array<struct pollfd, static_cast<std::size_t>(topic::count_) + (kMaxWatches - 1) +
 	                              kMaxAwaits * runtime::cooperation::kMaxWakeDescriptors
-	                              + lua::jobs::kMaxJobs * 3 + 1 + kMaxDescriptorWatches>
+	                              + lua::jobs::kMaxJobs * 3
+	                              + static_cast<std::size_t>(aside_lane::count_) + kMaxDescriptorWatches>
 		_poll{};
 
 	// One armed timer, WHOLE (#168), and the host owns it: an `arm_timer` effect

@@ -38,6 +38,12 @@ struct run_outcome;
 
 namespace lesh::ui {
 
+// What a `git status` of lesh's own has in common (#475, #515): no pager, no monitor
+// program of the repository's, no lock taken, no question asked, nothing fetched,
+// no trace written, and a process group and a time of its own.
+void quiet_git(std::string_view program, std::string_view directory, double seconds,
+               lua::run_spec& run);
+
 class git_changes {
 public:
 	using clock = tl::steady_clock;

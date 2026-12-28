@@ -145,6 +145,10 @@ public:
 	// A job whose owner ended (#261): SIGTERM to the group, SIGKILL after the
 	// grace.
 	void terminate();
+	// Nobody wants the answer any more (#515): SIGKILL to the group, and the run is
+	// over. Waits for the child for a millisecond or two and else leaves it to be
+	// waited for later (`end_child`), with false.
+	bool drop() noexcept;
 	// `job:kill(sig)`: `signo` to the group. False once the child is reaped.
 	bool signal(int signo) noexcept;
 

@@ -1085,6 +1085,17 @@ bool tree_walking_executor::job_news(tl::string& out) {
 	return out.size() != before;
 }
 
+bool tree_walking_executor::has_job_news() {
+	job_table* const table = own_jobs();
+	if (table == nullptr)
+		return false;
+	poll_jobs(table);
+	for (const tl::unique<job>& one : table->all())
+		if (one->changed)
+			return true;
+	return false;
+}
+
 // zsh's CHECK_JOBS and CHECK_RUNNING_JOBS, of which the first job left decides;
 // bash and dash stay for a stopped job, and bash with `shopt -s checkjobs` for
 // a running one too, and lists them.

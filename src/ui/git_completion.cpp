@@ -1,4 +1,5 @@
 #include "ui/git_completion.h"
+#include "ui/git_program.h"
 
 #include "lua/run.h"
 #include "spec/command_spec.h"
@@ -517,22 +518,9 @@ void git_completion::set_clock(git_changes::clock_fn now) {
 			found.clear();
 		}
 	}
-#ifdef __APPLE__
-	// `/usr/bin/git` STANDS FOR ANOTHER: the one of the developer tools in use.
-	// It stays the same file when they change, and without any it opens a dialog.
-	if (found == "/usr/bin/git") {
-		found.clear();
-		for (const std::string_view one : {"/var/db/xcode_select_link/usr/bin/git",
-		                                   "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
-		                                   "/Library/Developer/CommandLineTools/usr/bin/git"}) {
-			tl::small_string real{one};
-			if (request.may_read(real) && stamp_file(real.c_str(), now)) {
-				found = std::move(real);
-				break;
-			}
-		}
-	}
-#endif
+	behind_the_shim(found, [&](const tl::small_string& real) {
+		return request.may_read(real) && stamp_file(real.c_str(), now);
+	});
 	if (!cache.enabled()) {
 		std::string_view xdg;
 		std::string_view home;

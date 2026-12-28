@@ -1279,9 +1279,10 @@ int event_loop::poll_timeout_ms() const noexcept {
 	if (const lua::jobs* const jobs = lua_jobs(); jobs != nullptr && jobs->active() != 0)
 		if (const auto due = jobs->deadline(); due.has_value() && (!soonest || *due < *soonest))
 			soonest = due;
-	if (_aside.active())
-		if (const auto due = _aside.deadline(); due.has_value() && (!soonest || *due < *soonest))
-			soonest = due;
+	for (const aside_run& one : _asides)
+		if (serves(one))
+			if (const auto due = one.child.deadline(); due.has_value() && (!soonest || *due < *soonest))
+				soonest = due;
 	for (std::size_t i = 0; i < _await_count; ++i) {
 		const clock::time_point due = _awaits[i]->due;
 		if (due != clock::time_point::max() && (!soonest.has_value() || due < *soonest))
@@ -1463,8 +1464,9 @@ turn_result event_loop::turn(int timeout_ms) {
 			if (each.child.stdin_pending())
 				_poll[static_cast<std::size_t>(poll_on(each.child.in_fd()))].events = POLLOUT;
 		}
-	if (_aside.active() && _aside.out_fd() >= 0)
-		(void)poll_on(_aside.out_fd());
+	for (const aside_run& one : _asides)
+		if (serves(one) && one.child.out_fd() >= 0)
+			(void)poll_on(one.child.out_fd());
 	// `zle -F`'s (#486), at the prompt only, and not in the middle of a key
 	// sequence, which the handler's run would drop.
 	const int descriptors_at = at;
@@ -1570,11 +1572,12 @@ turn_result event_loop::turn(int timeout_ms) {
 	lua::jobs* const jobs = lua_jobs();
 	if (jobs != nullptr && jobs->active() != 0)
 		jobs->service();
-	if (_aside.active() && _aside.service(_aside_outcome)) {
-		_aside_done(_aside_userdata, _aside_outcome);
-		// What it left to do need not wait for a frame.
-		start_idle_work();
-	}
+	for (aside_run& one : _asides)
+		if (serves(one) && one.child.service(one.outcome)) {
+			one.done(one.userdata, one.outcome);
+			// What it left to do need not wait for a frame.
+			start_idle_work();
+		}
 	if (_phase == phase::editing && !_picking) {
 		if (jobs != nullptr && jobs->owed()) {
 			jobs->dispatch();
@@ -1626,8 +1629,9 @@ turn_result event_loop::turn(int timeout_ms) {
 	// A TRAP, as in zsh at once and not with the next command (#488). Behind the
 	// keys that came first, which are walked in this turn.
 	if (_events.empty() && !_exiting && trap_owed()) [[unlikely]] {
-		_job_ended = false;
+		_traps_for_job = std::exchange(_job_ended, false);
 		run_bound_function(leshper::run_shell_function{tl::small_string{kTraps}, _state.gen});
+		_traps_for_job = false;
 	}
 	if (runtime::next_scheduled != 0 && _events.empty() && !_exiting && may_run_scheduled()) [[unlikely]]
 		run_scheduled();
@@ -2928,11 +2932,12 @@ void event_loop::idle_body(fiber::scheduler& on, void* userdata) {
 }
 
 bool event_loop::run_aside(const lua::run_spec& spec, runtime::shell_state& shell,
-                           aside_done_fn done, void* userdata) {
-	if (_aside.active() || !_aside.start(spec, shell, _aside_outcome))
+                           aside_done_fn done, void* userdata, aside_lane lane) {
+	aside_run& one = _asides[static_cast<std::size_t>(lane)];
+	if (one.child.active() || !one.child.start(spec, shell, one.outcome))
 		return false;
-	_aside_done = done;
-	_aside_userdata = userdata;
+	one.done = done;
+	one.userdata = userdata;
 	return true;
 }
 

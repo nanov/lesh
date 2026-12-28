@@ -72,18 +72,37 @@ void git_changes::ask_ahead(const place& where) {
 		begin(where);
 }
 
-void git_changes::put(std::string_view program, lua::run_spec& run) {
+void quiet_git(std::string_view program, std::string_view directory, double seconds,
+               lua::run_spec& run) {
 	const auto say = [&](std::string_view word) { run.argv.emplace_back(word); };
 	say(program);
 	// GIT GOES THERE ITSELF: a directory given to the spawn is entered on the thread
 	// that spawns, which a server that is gone would hold (#477).
-	if (!_directory.empty()) {
+	if (!directory.empty()) {
 		say("-C");
-		say(_directory);
+		say(directory);
 	}
 	say("--no-pager");
 	say("-c");
 	say("core.fsmonitor=false");  // may name a program
+	const auto set = [&](std::string_view name, std::string_view value) {
+		run.env.emplace_back(tl::small_string{name}, tl::small_string{value});
+	};
+	set("GIT_OPTIONAL_LOCKS", "0");
+	set("GIT_TERMINAL_PROMPT", "0");
+	set("GIT_NO_LAZY_FETCH", "1");
+	for (const std::string_view name : {"GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE_PERFORMANCE",
+	                                    "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF"})
+		run.env.emplace_back(tl::small_string{name}, std::nullopt);
+	run.cwd = tl::small_string{"/"};
+	run.capture_stderr = false;
+	run.own_group = true;
+	run.timeout = seconds;
+}
+
+void git_changes::put(std::string_view program, lua::run_spec& run) {
+	quiet_git(program, _directory, k_seconds, run);
+	const auto say = [&](std::string_view word) { run.argv.emplace_back(word); };
 	for (const tl::small_string& one : _inside) {
 		say("-C");
 		say(one);
@@ -108,19 +127,6 @@ void git_changes::put(std::string_view program, lua::run_spec& run) {
 		say("--branch");
 		say("--no-ahead-behind");
 	}
-	const auto set = [&](std::string_view name, std::string_view value) {
-		run.env.emplace_back(tl::small_string{name}, tl::small_string{value});
-	};
-	set("GIT_OPTIONAL_LOCKS", "0");
-	set("GIT_TERMINAL_PROMPT", "0");
-	set("GIT_NO_LAZY_FETCH", "1");
-	for (const std::string_view name : {"GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE_PERFORMANCE",
-	                                    "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF"})
-		run.env.emplace_back(tl::small_string{name}, std::nullopt);
-	run.cwd = tl::small_string{"/"};
-	run.capture_stderr = false;
-	run.own_group = true;
-	run.timeout = k_seconds;
 	run.max_bytes = k_most_output;
 }
 

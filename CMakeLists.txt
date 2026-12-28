@@ -876,6 +876,7 @@ add_library(lesh_ui STATIC
 	src/ui/spec_completion.cpp
 	src/ui/ssh_hosts.cpp
 	src/ui/git_changes.cpp
+	src/ui/prompt_git.cpp
 	src/ui/git_completion.cpp
 	src/ui/git_refs.cpp
 	src/ui/account_names.cpp
@@ -1203,6 +1204,7 @@ add_executable(lesh_tests
 	tests/unit/ui_auto_popup_tests.cpp
 	tests/unit/ui_popup_refilter_tests.cpp
 	tests/unit/ui_git_changes_tests.cpp
+	tests/unit/ui_prompt_git_tests.cpp
 	tests/unit/ui_git_completion_tests.cpp
 	tests/unit/ui_git_refs_tests.cpp
 	tests/unit/ui_project_completion_tests.cpp

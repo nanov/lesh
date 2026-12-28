@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -124,6 +125,26 @@ void end_child(pid_t pid, bool group) noexcept {
 		(void)::poll(nullptr, 0, 1);
 	}
 	leave(pid);
+}
+
+bool child_run::drop() noexcept {
+	bool ended = true;
+	if (_pid > 0 && !_reaped) {
+		(void)::kill(_own_group ? -_pid : _pid, SIGKILL);
+		int tries = 0;
+		while (!(ended = gone(_pid)) && ++tries <= 8) {
+			timeval pause{0, 250};
+			(void)::select(0, nullptr, nullptr, nullptr, &pause);
+		}
+		if (!ended)
+			leave(_pid);
+	}
+	close_all();
+	_pid = -1;
+	_term_at.reset();
+	_kill_at.reset();
+	_leave_at.reset();
+	return ended;
 }
 
 child_run::~child_run() {

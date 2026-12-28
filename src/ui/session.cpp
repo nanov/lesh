@@ -8,6 +8,7 @@
 #include "leshper/keymap.h"
 #include "leshper/registry.h"
 #include "lua/callbacks.h"
+#include "lua/run.h"
 #include "lua/runtime.h"
 #include "ui/lua_prompt_verbs.h"
 #include "ui/prompt/abi.h"
@@ -26,6 +27,7 @@
 #include "ui/lua_check.h"
 #include "ui/prompt/prompt.h"
 #include "ui/prompt_facts.h"
+#include "ui/prompt_git.h"
 #include "ui/reactors.h"
 #include "ui/shell_side.h"
 #include "ui/shell_state_knowledge.h"
@@ -577,6 +579,12 @@ private:
 	void render_prompt() override;
 	void fill_prompt_facts();
 	void reconcile_prompt_timer();
+	// The prompt's question to git (#515): the next run of it, what a run said, and
+	// the end of it.
+	void ask_git();
+	void take_git(const lua::run_outcome* outcome);
+	void stop_git(bool hidden = true);
+	void hide_git_child();
 	void source_rc(std::string_view path);
 	// Scores a visit when the logical `$PWD` is not the one the last boundary
 	// saw (#251).
@@ -754,6 +762,8 @@ private:
 	// so the loop, and the registry with it, has to go first.
 	ui::prompt::engine _prompt_engine;
 	prompt_facts _prompt_facts;
+	prompt_git _prompt_git;
+	bool _git_anew = true;  // a command ran since git was asked
 	// AND THE LOOP LAST OF THE BIG THREE (#201). The actor used to be declared on
 	// the line above this one, because `~event_loop` recycled the pooled messages
 	// back into the channel the actor owned; there is no channel and no actor, and
@@ -1356,6 +1366,17 @@ void session::fill_prompt_facts() {
 	const std::uint8_t needs = _prompt_engine.needs();
 	fill_wall_clock(_prompt_facts, needs);
 	fill_host(_prompt_facts, needs);
+	if ((needs & ui::prompt::need_git) != 0) {
+		if (_prompt_git.at_prompt(_prompt_facts.pwd, needs, std::exchange(_git_anew, false),
+		                          _slow.table())
+		    && _loop.aside_active(event_loop::aside_lane::prompt)) {
+			(void)_loop.stop_aside(event_loop::aside_lane::prompt);
+			hide_git_child();
+		}
+		_prompt_facts.git = _prompt_git.facts();
+		if (_prompt_git.owed())
+			_loop.owe_idle_work();
+	}
 
 	// LEGAL HERE AND NOWHERE ELSE. `lookup` reads `shell_state`, so the door is
 	// open only on the shell's own path out of a command; the tick path shuts it
@@ -1369,6 +1390,11 @@ bool session::idle_step(void* self) {
 	// The history first, and alone in its step: see `apply_history_settings`.
 	if (me._history_open_owed) {
 		me.open_history();
+		return false;
+	}
+	// The prompt's marks before what nobody waits for yet.
+	if (me._prompt_git.owed() && !me._loop.aside_active(event_loop::aside_lane::prompt)) {
+		me.ask_git();
 		return false;
 	}
 	// The history a completion wants counted (#461).
@@ -1493,6 +1519,63 @@ void session::render_prompt() {
 		_state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row("transientrprompt")));
 
 	reconcile_prompt_timer();
+}
+
+void session::ask_git() {
+	lua::run_spec run;
+	if (_prompt_git.put(_state.search_path(), _slow.table(), run)
+	    && _loop.run_aside(
+			run, _state,
+			[](void* self, const lua::run_outcome& outcome) {
+				session& me = *static_cast<session*>(self);
+				me.hide_git_child();
+				me.take_git(&outcome);
+			},
+			this, event_loop::aside_lane::prompt))
+		return;
+	take_git(nullptr);
+}
+
+// ON THE LOOP'S OWN TURN at the prompt, as `job_news` is, so the shell's variables
+// may be read. Only the segments git is asked for are made again, and the frame is
+// drawn only when one of them is another text: over a line half typed, a list or a
+// second line, as after any other change to the prompt.
+void session::take_git(const lua::run_outcome* outcome) {
+	_prompt_git.answered(outcome);
+	if (_prompt_git.owed())
+		return ask_git();
+	if (_prompt_facts.git == _prompt_git.facts() || !_engine_owns_prompt)
+		return;
+	_prompt_facts.git = _prompt_git.facts();
+	_prompt_facts.tick = tick_now();
+	_prompt_facts.getvar = &session::prompt_variable;
+	_prompt_facts.getvar_ctx = &_state;
+	if (!_prompt_engine.render_late(_prompt_facts.view(), ui::prompt::need_git))
+		return;
+	_loop.options().prompt = _prompt_engine.output(ui::prompt::surface_id::left);
+	_loop.options().continuation = _prompt_engine.output(ui::prompt::surface_id::continuation);
+	_loop.prompt_changed();
+	reconcile_prompt_timer();
+}
+
+// Nothing of a question outlives the prompt it was asked for.
+void session::stop_git(bool hidden) {
+	_prompt_git.drop();
+	if (_loop.aside_active(event_loop::aside_lane::prompt)) [[unlikely]] {
+		(void)_loop.stop_aside(event_loop::aside_lane::prompt);
+		if (hidden)
+			hide_git_child();
+	}
+}
+
+// A CHLD TRAP DOES NOT HEAR OF IT: the child's signal is taken off again, unless a
+// job's may be the one that is pending.
+void session::hide_git_child() {
+	if (!_state.traps_sigchld()) [[likely]]
+		return;
+	runtime::await_sigchld();
+	if (!_loop.job_trap_due() && !_executor.has_job_news())
+		_state.signals().discard_pending(SIGCHLD);
 }
 
 void session::apply_editor_settings() {
@@ -1816,6 +1899,13 @@ bool session::job_news(tl::string& out) {
 		_prompt_facts.jobs = _executor.live_jobs();
 		_prompt_facts.getvar = &session::prompt_variable;
 		_prompt_facts.getvar_ctx = &_state;
+		// The job may have been the one that changed the files. The CHLD trap it is owed
+		// has yet to run, so its signal stays.
+		if ((_prompt_engine.needs() & ui::prompt::need_git) != 0) {
+			stop_git(false);
+			if (_prompt_git.again())
+				_loop.owe_idle_work();
+		}
 		_prompt_engine.render_full(_prompt_facts.view());
 		_loop.options().prompt = _prompt_engine.output(ui::prompt::surface_id::left);
 	} else if (!_state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row("promptsubst")))) {
@@ -1912,6 +2002,8 @@ bool session::record_line(std::string_view line) {
 }
 
 std::int32_t session::execute(std::string_view line) {
+	stop_git();
+	_git_anew = true;
 	// The next line's first Alt-. puts a word in and takes none away.
 	_last_word.text.clear();
 	// A CANCEL ARRIVES AS AN EMPTY LINE (see event_loop::finish_cancelled_line):
@@ -2075,6 +2167,11 @@ std::int32_t session::run_function(std::string_view name) {
 	const int status_before = _state.last_status();
 	if (_providers.own_history != nullptr)
 		_providers.own_history->settle_vacuum();
+	// Its boundaries run the CHLD trap, which must not find git's child.
+	const std::uint32_t children_before = _executor.children_seen();
+	const bool asked = _state.traps_sigchld() && _prompt_git.asking();
+	if (asked) [[unlikely]]
+		stop_git();
 
 	std::string_view arguments;
 	tl::small_string quoted_argument;
@@ -2182,8 +2279,12 @@ std::int32_t session::run_function(std::string_view name) {
 	// what it had set at that moment (`PROMPT=x; zle reset-prompt; PROMPT=$old`).
 	if (!hook)
 		command_boundary();
+	// It may have run a `git add`.
+	_git_anew = _git_anew || children_before != _executor.children_seen();
 	if (!hook && !_loop.prompt_was_reset())
 		render_prompt();
+	if (asked && !_prompt_git.asking() && _prompt_git.again()) [[unlikely]]
+		_loop.owe_idle_work();
 	_signals.reassert();
 	return status;
 }

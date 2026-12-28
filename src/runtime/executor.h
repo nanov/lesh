@@ -180,6 +180,8 @@ class tree_walking_executor final : public executor, private shell_state::hook_r
 public:
 	// THE WAY OUT OF A SESSION WITH JOBS (#460), for the session to decide on.
 	[[nodiscard]] bool has_jobs() const noexcept { return _jobs != nullptr && !_jobs->empty(); }
+	// Moves with every child waited for: whether a widget ran a program (#515).
+	[[nodiscard]] std::uint32_t children_seen() const noexcept { return _children_seen; }
 	// Whether it was the `exit` builtin that asked, rather than errexit.
 	[[nodiscard]] bool exit_called() const noexcept { return _exit_called; }
 	// Whether a command ran since begin_line: an empty line and a line with a
@@ -216,6 +218,8 @@ public:
 	// What the jobs did since it was last asked, in the preset's words (#275):
 	// a job that ended leaves the table. False, and nothing asked, without jobs.
 	bool job_news(tl::string& out);
+	// Whether a job did something `job_news` has not told of.
+	[[nodiscard]] bool has_job_news();
 	// Whether running or stopped jobs keep the first `exit` from leaving, which
 	// is said in the preset's words.
 	bool jobs_object();
@@ -1751,8 +1755,10 @@ private:
 			const bool leaving = hung_up() && (flags & WNOHANG) == 0;
 			const pid_t got =
 				_state.cooperation().wait_child(pid, leaving ? flags | WNOHANG : flags, status);
-			if (got > 0 || (got == 0 && !leaving)) [[likely]]
+			if (got > 0 || (got == 0 && !leaving)) [[likely]] {
+				_children_seen += got > 0 ? 1 : 0;
 				return got;
+			}
 			if (hung_up()) {
 				errno = got == 0 ? EINTR : errno;
 				return abandon_child(-1, pid, status);
@@ -1761,6 +1767,7 @@ private:
 				return got;
 		}
 	}
+	std::uint32_t _children_seen = 0;
 	// The wait a hang-up ended (#460): the child is told, and is not waited for.
 	pid_t abandon_child(pid_t got, pid_t pid, int* status) noexcept;
 	// After a capture's reap, under a CHLD trap: the child's SIGCHLD, before the
