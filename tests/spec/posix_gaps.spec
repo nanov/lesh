@@ -2169,3 +2169,45 @@ x=$(echo 's\0101t\nu\cv' w; echo ' -n' -n); echo "$x"
 
 --- export and readonly take no list (#469)
 (eval 'export a=(1)') 2>/dev/null; echo $?; (eval 'readonly a=(1)') 2>/dev/null; echo $?
+
+--- as many here-documents on one line of a command substitution as it has (#506)
+x=$(cat <<E1 <<E2 <<E3 <<E4 <<E5 <<E6 <<E7 <<E8 <<E9 <<E10 <<E11 <<E12 <<E13 <<E14 <<E15 <<E16 <<-E17 <<'E18' <<E19
+1 )
+E1
+2 )
+E2
+3 )
+E3
+4 )
+E4
+5 )
+E5
+6 )
+E6
+7 )
+E7
+8 )
+E8
+9 )
+E9
+10 )
+E10
+11 )
+E11
+12 )
+E12
+13 )
+E13
+14 )
+E14
+15 )
+E15
+16 )
+E16
+	17 ) $((8+9))
+	E17
+18 ) $x
+E18
+19 ) "`echo b`"
+E19
+); echo "$? [$x]"

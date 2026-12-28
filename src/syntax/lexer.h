@@ -259,6 +259,10 @@ private:
 	// `as_command` reads a `$((` as `$(` around a subshell; see scan_dollar_paren,
 	// which is the one caller that asks. `inner_close`, when given, receives where
 	// the level a starting `$((`'s SECOND paren opened first closed.
+	//
+	// `kManyHereDocs` is the scan's own: it starts over with it at the 17th
+	// here-document of a line, so that the usual scan owns no memory.
+	template <bool kManyHereDocs = false>
 	[[nodiscard]] uint32_t skip_quoted_or_expansion(
 		uint32_t at, bool inside_double_quotes = false,
 		bool* terminated = nullptr, bool as_command = false,
