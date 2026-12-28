@@ -351,7 +351,7 @@ TEST(UiCompleteProviders, LeshperOffersEveryVerbItHas) {
 		EXPECT_EQ(fixture::texts(f.run(before)), names) << before;
 	}
 	EXPECT_EQ(fixture::texts(f.run("leshper ")),
-	          (std::vector<std::string>{"accept-line", "convert", "import", "lua", "reset-prompt"}));
+	          (std::vector<std::string>{"accept-line", "convert", "import", "lua", "prompt", "reset-prompt"}));
 }
 
 // #502: the subcommands and options are the ones the builtin parses.
@@ -388,6 +388,32 @@ TEST(UiCompleteProviders, LeshperOffersFilesOnlyWhereItTakesOne) {
 	for (const char* line : {"leshper lua check notes.md ", "leshper lua reload ", "leshper lua types ",
 	                         "leshper accept-line ", "leshper nosuch "})
 		EXPECT_TRUE(fixture::texts(f.run(line)).empty()) << line;
+}
+
+// #514: the shipped themes and the user's files, from the folder the shell's
+// variables name.
+TEST(UiCompleteProviders, LeshperPromptOffersTheThemes) {
+	fixture f;
+	const std::vector<std::string> shipped{"avit", "bira", "candy", "lesh", "robbyrussell", "ys"};
+	EXPECT_EQ(fixture::texts(f.run("leshper prompt ")), shipped);
+	EXPECT_EQ(fixture::texts(f.run("leshper prompt ro")), (std::vector<std::string>{"robbyrussell"}));
+	EXPECT_TRUE(fixture::texts(f.run("leshper prompt lesh ")).empty());
+
+	const lesh::testing::temp_path home;
+	for (const char* folder : {".config/lesh/prompts", "xdg/lesh/prompts"})
+		std::filesystem::create_directories(home.file(folder));
+	std::ofstream{home.file(".config/lesh/prompts/mine.lua")} << "return ''";
+	std::ofstream{home.file(".config/lesh/prompts/ys.lua")} << "return ''";
+	std::ofstream{home.file("xdg/lesh/prompts/other.lua")} << "return ''";
+	f.shell.set("HOME", home.dir());
+	const completion_result own = f.run("leshper prompt ");
+	EXPECT_EQ(fixture::texts(own),
+	          (std::vector<std::string>{"avit", "bira", "candy", "lesh", "mine", "robbyrussell", "ys"}));
+	EXPECT_EQ(fixture::description_of(own, "ys"), "your own");
+	f.shell.set("XDG_CONFIG_HOME", home.file("xdg"));
+	EXPECT_EQ(fixture::texts(f.run("leshper prompt o")), (std::vector<std::string>{"other"}));
+	f.shell.set("XDG_CONFIG_HOME", "relative");
+	EXPECT_EQ(fixture::texts(f.run("leshper prompt m")), (std::vector<std::string>{"mine"}));
 }
 
 TEST(UiCompleteProviders, KillOffersSignalsWithDescriptionsAndJobs) {

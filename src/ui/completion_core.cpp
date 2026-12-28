@@ -17,6 +17,8 @@
 #include "ui/spec_completion.h"
 #include "ui/ssh_hosts.h"
 #include "leshper/abi.h"
+#include "lua/themes.h"
+#include "ui/prompt/themes.h"
 #include "runtime/builtins.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -213,11 +215,46 @@ tl::unique<spec::command_spec> build_leshper() {
 		const spec::index node = b.subcommand(parent, one.name, one.description);
 		made.push_back(node);
 		if (!one.operand.empty())
-			b.positional(node, b.value(spec::file, one.operand));
+			b.positional(node, b.value(one.operand == "THEME" ? 0 : spec::file, one.operand));
 		b.rest(node, nothing);
 	}
 	return b.finish();
 }
+
+const spec_provider kLeshperSpec{&build_leshper};
+
+// `leshper prompt THEME` (#514) names the shipped themes and the user's, which are
+// files; the rest is the spec's.
+class leshper_provider final : public completion_provider {
+public:
+	bool complete(const provider_request& request, provider_sink& sink) const override {
+		if (request.current != 2 || request.word(1) != "prompt" || starts_with(request.prefix, "-"))
+			return kLeshperSpec.complete(request, sink);
+		tl::vector<tl::small_string> own;
+		std::string_view folder;
+		tl::small_string config;
+		if (request.knowledge != nullptr) {
+			if (request.knowledge->variable("XDG_CONFIG_HOME", folder) && starts_with(folder, "/"))
+				config.assign(folder).append("/lesh");
+			else if (request.knowledge->variable("HOME", folder) && !folder.empty())
+				config.assign(folder).append("/.config/lesh");
+		}
+		if (!config.empty() && request.may_read_own(config))
+			lua::own_themes(config, own);
+		const auto mine = [&](std::string_view name) {
+			for (const tl::small_string& one : own)
+				if (one == name)
+					return true;
+			return false;
+		};
+		for (const prompt::shipped_theme& one : prompt::kShippedThemes)
+			if (!mine(one.name))
+				sink.add(one.name, pager_kind::word, one.about);
+		for (const tl::small_string& one : own)
+			sink.add(one, pager_kind::word, "your own");
+		return true;
+	}
+};
 
 // --- path --------------------------------------------------------------------------
 
@@ -504,7 +541,7 @@ public:
 const directories_provider kDirectories;
 const files_provider kFiles;
 const spec_provider kKill{&build_kill};
-const spec_provider kLeshper{&build_leshper};
+const leshper_provider kLeshper;
 const spec_provider kPath{&build_path};
 const jobs_provider kJobs;
 const table_provider kParameters{name_domain::variable, pager_origin::variable};
