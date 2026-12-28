@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 
+import memory_guard
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The words after these are commands of theirs. Elsewhere the second word is an
 # operand (`kubectl get pods`, `npm run dev`).
@@ -88,8 +90,8 @@ class tool:
                "npm_config_offline": "true", "npm_config_update_notifier": "false",
                "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_CACHE": self.home + "/brew"}
         try:
-            done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                  errors="replace", timeout=60, start_new_session=True)
+            done = memory_guard.run(argv, timeout=60, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, errors="replace")
         except subprocess.TimeoutExpired:
             return None
         text = re.sub(r"\x1b\[[0-9;]*m|.\x08", "", done.stdout + done.stderr)
@@ -138,6 +140,7 @@ def check(one, call):
 
 
 def main():
+    memory_guard.start()
     lesh = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build/release/lesh")
     bad = 0
     with tempfile.TemporaryDirectory() as made:
