@@ -534,7 +534,7 @@ what git said and what it is asked next.
 - An accepted line that is not empty voids the question. Its process group is killed when
   the line starts a process, expands a pattern, runs an extension's builtin or waits, and
   else behind the next frame (`lua::kill_dropped`). Nobody waits for it; the
-  child is collected later, also one that is stuck on a dead mount. Only with a CHLD
+  child is collected in the turn its SIGCHLD makes or by a later start, also one that is stuck on a dead mount. Only with a CHLD
   trap does the line wait, 50 ms at most, and the child's signal is taken off again.
   An `exec` waits too, or the new program would have a child it does not know.
   So the trap sees only the user's children. The child is never in the job table.

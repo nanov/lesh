@@ -1558,6 +1558,39 @@ TEST(UiPtyGitMarks, GitIsGoneWhileTheLineStillRuns) {
 	}
 }
 
+// Killed behind the frame, it is reaped at the prompt, though git takes its time with
+// the next question (#520).
+TEST(UiPtyGitMarks, NoZombieStaysAtThePrompt) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in;
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/repo\r");
+		std::size_t asked = 0;
+		for (const char* line : {":", "jobs", "/usr/bin/true", "echo *", ":"}) {
+			SCOPED_TRACE(line);
+			ASSERT_TRUE(in.wait_until_asked(shell, ++asked)) << shell.seen();
+			pid_t git = 0;
+			std::ifstream file{in.home.path() + "/asked"};
+			for (pid_t one = 0; file >> one;)
+				git = one;
+			ASSERT_GT(git, 0);
+			ASSERT_EQ(::kill(git, 0), 0);
+			shell.type(line);
+			shell.type("\r");
+			// Nobody opens the gate, so the next git has not ended meanwhile. A zombie
+			// still has its number.
+			ASSERT_TRUE(in.wait_until_asked(shell, asked + 1)) << shell.seen();
+			for (int i = 0; i < 400 && ::kill(git, 0) == 0; ++i)
+				shell.drain_for(std::chrono::milliseconds{5});
+			EXPECT_EQ(::kill(git, 0), -1) << "a zombie, or still running";
+			EXPECT_EQ(in.asked(), asked + 1);
+		}
+	}
+}
+
 // #520: the marks are the last answer's until git has looked again, but the branch is
 // looked for in the frame itself.
 TEST(UiPtyGitMarks, NoMarkWhereTheBranchFoundNoRepository) {

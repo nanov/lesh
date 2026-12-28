@@ -4353,6 +4353,8 @@ void event_loop::erase_frame() {
 
 void event_loop::tell_of_jobs() {
 	_child_changed = false;
+	// It may have been the git that the last line ended (#520).
+	lua::collect_left_behind();
 	tl::string said;
 	if (_shell == nullptr || !_shell->job_news(said))
 		return;

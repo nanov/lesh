@@ -124,6 +124,9 @@ struct run_outcome {
 // SIGKILL to what `child_run::drop` left. One `kill` takes 0.04 to 0.07 ms on macOS,
 // signal 0 as long as any other, so the host says when (#520).
 void kill_dropped() noexcept;
+// Reaps those of them that have ended. No wait: a start does it, and the turn that a
+// SIGCHLD makes at the prompt.
+void collect_left_behind() noexcept;
 // Waits for what `end_child` and `child_run::drop` left, 50 ms at most.
 void collect_dropped() noexcept;
 

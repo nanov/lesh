@@ -110,13 +110,6 @@ void kill_child(pid_t pid, bool group) noexcept { (void)::kill(group ? -pid : pi
 	return ::waitpid(pid, &status, WNOHANG) != 0;  // or -1: somebody else's now
 }
 
-void collect_left_behind() noexcept {
-	kill_dropped();
-	for (left& one : left_behind)
-		if (one.pid != 0 && gone(one.pid))
-			one = {};
-}
-
 void leave(left child) noexcept {
 	for (int tries = 0; tries < 2; ++tries) {
 		for (left& one : left_behind)
@@ -147,6 +140,13 @@ void kill_dropped() noexcept {
 		else
 			one = {};
 	}
+}
+
+void collect_left_behind() noexcept {
+	kill_dropped();
+	for (left& one : left_behind)
+		if (one.pid != 0 && gone(one.pid))
+			one = {};
 }
 
 void end_child(pid_t pid, bool group) noexcept {
