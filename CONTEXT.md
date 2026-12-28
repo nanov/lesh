@@ -94,6 +94,7 @@ differs between lesh, zsh, bash, sh, ksh and csh is an option, zsh's where zsh
 has one and lesh's own otherwise (`errorabort`, `newerthanmissing`, ...). The
 lesh preset equals zsh's and is where scripts, `-c` and the prompt all start.
 `set -o zsh` is `emulate zsh` and `set +o zsh` is `emulate sh` (#329, ADR-0018).
+Only the lesh preset has the `path` builtin (#502).
 _Avoid_: profile, mode.
 
 **Sticky emulation** _[curated]_:
