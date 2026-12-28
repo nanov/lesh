@@ -203,6 +203,11 @@ After a line that can end the file early (`return`) or that changes how later
 lines are read (`emulate sh`, `setopt rcquotes`), all the rest goes into one
 shell file.
 
+oh-my-zsh stays: the line that loads it is kept, with its plugins, so no alias pack
+of lesh's is turned on beside it. If lesh has [packs](#alias-packs) for some of the
+plugins, a comment before that line shows the `lesh.plugins{ ... }` that can take its
+place, and the report says which other plugins lesh has built in.
+
 The report has a line for each command of the original: converted, passed
 through or dropped, and why. It names variables, aliases and options and never
 prints a value. The new files are readable by you alone.
@@ -542,6 +547,8 @@ lesh ships the short names oh-my-zsh users have in their fingers, in packs:
 ```lua
 lesh.plugins{ "git", "docker" }
 ```
+
+Coming from oh-my-zsh, this is what replaces `plugins=(git docker)` for the aliases.
 
 Now `gst` is `git status` and `dps` is `docker ps`. To leave single ones out, name
 them:
