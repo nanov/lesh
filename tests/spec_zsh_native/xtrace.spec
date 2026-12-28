@@ -68,7 +68,7 @@ f() { : in f; }
 
 --- a NUL in a word
 (
-( setopt xtrace; print -r $'a\0b' | cat -v )
+( setopt xtrace; print -r $'a\0b' >n; cat -v n )
 ( setopt xtrace; : $'\0'; x=$'a\0'; typeset q=$'\0c' )
 ) 2>&1 | sed -E 's/^([+]?)(zsh|lesh):/\1X:/'
 
