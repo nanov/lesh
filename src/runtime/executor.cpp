@@ -12573,8 +12573,7 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 			}
 		}
 		if (ok && !refused) {
-			if (builtin.extension) [[unlikely]]
-				_state.set_private_input(reads_only_the_pipe(t, n));
+			say_private_input(builtin, argv[0], t, n);
 			if (!run_builtin(_state, builtin, argv.data(), result, cmd.present)) {
 				// A CLASSIFIED name with no implementation. The registry guard in
 				// builtins.cpp makes this a compile error, and this branch is what
@@ -12983,8 +12982,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage, b
 			// `cmd.present` for the same reason the branch above passes it, though this
 			// stage discards `r.flow` either way: a stage is its own process and has no
 			// shell left to end. Passing it keeps the two sites saying the same thing.
-			if (builtin.extension) [[unlikely]]
-				_state.set_private_input(reads_only_the_pipe(t, stage));
+			say_private_input(builtin, argv[0], t, stage);
 			const bool handled = run_builtin(_state, builtin, argv.data(), r, cmd.present);
 			LESH_ASSERT(handled);
 			(void)handled;
@@ -13102,6 +13100,14 @@ int tree_walking_executor::run_stage_in_layer(const tree& t, node_index stage) {
 bool tree_walking_executor::reads_only_the_pipe(const tree& t, node_index n) const {
 	return n == _stage_command && &t == _stage_tree && (_stage_pipes & 1u) != 0 &&
 	       !has_redirections(t, n);
+}
+
+// Said only to a builtin that takes it: an extension's, and `read` (#508).
+void tree_walking_executor::say_private_input(const builtin_lookup& builtin, const char* name,
+                                              const tree& t, node_index n) {
+	if (builtin.extension ||
+	    ((_stage_pipes & 1u) != 0 && std::string_view{name} == "read")) [[unlikely]]
+		_state.set_private_input(reads_only_the_pipe(t, n));
 }
 
 // The last stage, run in the shell with the pipe on its fd 0 (#399). The pipe

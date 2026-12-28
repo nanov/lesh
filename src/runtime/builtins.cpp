@@ -4247,7 +4247,10 @@ struct input_line {
 // WHERE A LINE'S BYTES COME FROM. Another process may read on after `read`, so no
 // byte past the line may stay taken: from a pipe or a terminal they come one at a
 // time (byte_source), and from a regular file in blocks (block_source), the
-// offset put back after the delimiter, as bash does (#334).
+// offset put back after the delimiter, as bash does (#334). A pipe nobody reads
+// after this `read` comes in blocks too (#508): with a byte taken from a full
+// pipe its writer is woken for the room of one byte, up to a context switch per
+// byte.
 struct byte_source {
 	shell_state& state;
 	int fd;
@@ -4257,11 +4260,12 @@ struct byte_source {
 
 class block_source : private unwind_canary::guard {
 public:
-	block_source(shell_state& state, int fd) noexcept : _state(state), _fd(fd) {}
+	block_source(shell_state& state, int fd, bool own_pipe) noexcept
+		: _state(state), _fd(fd), _own_pipe(own_pipe) {}
 	block_source(const block_source&) = delete;
 	block_source& operator=(const block_source&) = delete;
 	~block_source() {
-		if (_at < _end)
+		if (_at < _end && !_own_pipe)
 			(void)::lseek(_fd, static_cast<off_t>(_at) - static_cast<off_t>(_end), SEEK_CUR);
 	}
 
@@ -4285,11 +4289,17 @@ public:
 
 private:
 	byte_read fill(char& c) noexcept {
-		if (g_caught != 0 || g_any_pending != 0)
-			return read_byte(_state, _fd, c);
-		_state.cooperation().await_readable(_fd);
 		ssize_t n = 0;
-		while ((n = ::read(_fd, _block, _size)) < 0 && errno == EINTR) {
+		if (_own_pipe) {
+			if (const byte_read over = read_some(_state, _fd, _block, _size, n);
+			    over != byte_read::byte)
+				return over;
+		} else {
+			if (g_caught != 0 || g_any_pending != 0)
+				return read_byte(_state, _fd, c);
+			_state.cooperation().await_readable(_fd);
+			while ((n = ::read(_fd, _block, _size)) < 0 && errno == EINTR) {
+			}
 		}
 		if (n <= 0)
 			return byte_read::end;
@@ -4302,6 +4312,7 @@ private:
 
 	shell_state& _state;
 	int _fd;
+	bool _own_pipe;
 	uint32_t _at = 0;
 	uint32_t _end = 0;
 	uint32_t _size = 256;
@@ -4381,10 +4392,22 @@ void read_line_from(Source& source, std::string_view delimiter, bool raw, bool z
 	}
 }
 
-void read_input_line(shell_state& state, int fd, std::string_view delimiter, bool raw, bool zsh,
-                     input_line& line) {
-	if (reads_in_blocks(fd)) {
-		block_source source{state, fd};
+// A trap that runs while `read` waits may read the same input.
+bool a_trap_may_run(const shell_state& state) noexcept {
+	if (g_caught == 0)
+		return false;
+	for (int s = 1; s < kMaxSignal; ++s)
+		if (state.signals().disposition_of(s) == disposition::handler)
+			return true;
+	return false;
+}
+
+// `own_input`: nobody reads standard input after this `read`.
+void read_input_line(shell_state& state, int fd, bool own_input, std::string_view delimiter,
+                     bool raw, bool zsh, input_line& line) {
+	const bool own_pipe = own_input && fd == STDIN_FILENO && !a_trap_may_run(state);
+	if (own_pipe || reads_in_blocks(fd)) {
+		block_source source{state, fd, own_pipe};
 		read_line_from(source, delimiter, raw, zsh, line);
 	} else {
 		byte_source source{state, fd};
@@ -4938,7 +4961,7 @@ bool read_characters(shell_state& state, int fd, char delimiter, bool raw, int64
 	return false;
 }
 
-builtin_result bash_read(shell_state& state, char** argv) {
+builtin_result bash_read(shell_state& state, char** argv, bool own_input) {
 	const auto parsed = args::parse(kBashRead, argv);
 	if (parsed.err)
 		return {report_option_error("read", parsed.err)};
@@ -4995,7 +5018,7 @@ builtin_result bash_read(shell_state& state, char** argv) {
 	input_line& line = scratch->line;
 	bool gave_up = false;
 	if (limit < 0 && seconds < 0) [[likely]] {
-		read_input_line(state, fd, {&delimiter, 1}, o.raw, false, line);
+		read_input_line(state, fd, own_input, {&delimiter, 1}, o.raw, false, line);
 		drop_nuls(line);
 	} else {
 		tl::steady_clock::time_point due{};
@@ -5086,8 +5109,9 @@ constexpr auto kMapfile = args::spec<mapfile_opts>(
 		.help("how many lines pass between two calls of CALLBACK, 5000 unless given"));
 
 builtin_result builtin_read(shell_state& state, char** argv) {
+	const bool own_input = state.take_private_input();
 	if (state.current_emulation().shell == emulation::bash)
-		return bash_read(state, argv);
+		return bash_read(state, argv, own_input);
 	// POSIX: reads ONE line, splits it on IFS, and assigns to the named variables
 	// with the LAST one receiving everything that remains - which is what makes
 	// `read first rest` work.
@@ -5263,7 +5287,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	if (parsed.opts.set_aside) [[unlikely]]
 		read_set_aside(state, !escapes, scratch->line);
 	else
-		read_input_line(state, fd, delimiter, !escapes, like_zsh, scratch->line);
+		read_input_line(state, fd, own_input, delimiter, !escapes, like_zsh, scratch->line);
 	if (!like_zsh)
 		drop_nuls(scratch->line);
 	const input_line& line = scratch->line;
