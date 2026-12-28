@@ -2133,6 +2133,7 @@ range raises where it is passed.
 |---|---|---|---|---|
 | compose | `lesh.prompt(seg, ...) -> prompt` | config; no allocation once warm | raises for an argument that is not a segment or a string, for a value used after the `set` that consumed it, and for a build continued from another coroutine | available |
 | `set` | `lesh.prompt.set(main[, continuation]) -> true` or `nil, err`; each a template string or a prompt value | config, one crossing | raises for a bad segment (unknown module, refused type) or template, and nothing applies; raises inside a prompt module, which runs within the render the set would replace; `nil, err` with no line editor | available |
+| `preset` | `lesh.prompt.preset(name) -> true` or `nil, err` | config; reads a file only for a theme of yours | raises for a name that is no string or not a plain file name, for an unknown theme (the message lists those there are), for a mistake in the theme's file (the message names the file), and inside a prompt module. The prompt then stays as it was. `nil, err` with no line editor | available |
 | `module` | `lesh.prompt.module(name, fn(ctx) -> string) -> constructor` | config to register; `fn` is prompt | raises for a bad name or a non-function. An error inside `fn` is reported once and the module renders empty. | available |
 | `path`, `git`, `status`, `duration`, `jobs`, `time`, `mode` | `P.path([style][, opts]) -> segment` | config | a name that is not snake_case raises at once; one that no module has raises at `set`, with did-you-mean | available |
 | `env` | `P.env(name[, style][, opts])` | config | raises for a bad name | available |
@@ -2204,6 +2205,60 @@ file. With no `lesh.prompt.set` and no `prompt` template, a `PROMPT` or a
 changed `PS1` is rendered with zsh's `%` escapes instead of this engine's
 default. `RPROMPT` is drawn on the right in both cases, because this engine has
 no right prompt yet. ADR-0021 has the rule.
+
+### Prompt themes
+
+`lesh.prompt.preset(name)` sets a theme by its name, as `lesh.prompt.set` would.
+A `set` or a `prompt` template that runs later replaces it.
+
+These are in the binary:
+
+| Name | What it shows |
+|---|---|
+| `lesh` | the default: the folder and `>`, or `#` for root |
+| `robbyrussell` | `➜`, the last part of the folder, `git:(branch)` |
+| `ys` | `#`, user, host, folder, branch, time and a failed command's status; `$` on a line of its own |
+| `bira` | user, host, folder and branch in a two-line frame that ends in `$` |
+| `avit` | folder and branch; `▶` on a line of its own |
+| `candy` | user, host, time, folder and branch; `-> %` on a line of its own |
+
+All but `lesh` are written after the oh-my-zsh themes of the same names. They
+show what lesh's prompt modules can, and leave out the rest:
+
+- the mark for uncommitted changes, in all five
+- the arrow that turns red after a failure (`robbyrussell`, `avit`)
+- the exit status on the right (`bira`)
+- the seconds of the clock (`ys`, `candy`)
+- the time since the last commit, and user and host over ssh (`avit`)
+- the Python, Ruby and Mercurial parts
+
+`agnoster` is not shipped, because it needs a font with the Powerline symbols.
+With such a font you can write one like it as a theme of your own.
+
+**A theme of your own** is `NAME.lua` in `<config>/prompts/`, by default
+`~/.config/lesh/prompts/`; `$XDG_CONFIG_HOME` moves it. The file is plain Lua. It
+returns one or two values, the ones `lesh.prompt.set` takes: template strings or
+typed values.
+
+```lua
+-- ~/.config/lesh/prompts/mine.lua
+local P, S = lesh.prompt, lesh.styles
+return P(P.path(S(S.cyan, S.bold)), P.group(" ", P.git(S.magenta)), " ", P.char(">", "#"), " ")
+```
+
+A file with the name of a shipped theme is used instead of it. The name must be a
+plain file name: no `/`, no `..`, and no dot at the start.
+
+**Cost.** Without `preset`, lesh reads and looks up nothing. A shipped theme costs
+one `stat`, which looks for a file of yours with that name. Your own file is read
+through the bytecode cache, like any module. A render costs the same as after
+`set` with the same text.
+
+**From the shell.** `leshper prompt` lists the themes, first those in the binary,
+then your files, and says where a file of yours wins. A `*` marks the one that is
+on. `leshper prompt NAME` prints that theme for the current folder and leaves your
+prompt alone. A file of yours runs there under the rules of `leshper lua check`.
+Tab completes the names.
 
 ## Async: `lesh.timer`, `lesh.job`, `lesh.sleep`, `lesh.async`
 
@@ -2435,6 +2490,7 @@ into C or a `__gc` function.
 | `panel_set`, `panel_get` | `lesh.api.panel_set(panel, { { action, option, value }, ... }) -> nil` or the bad entry's index and why; `lesh.api.panel_get(panel, action, option) -> string` or `nil, why`. What `lesh.panels` calls. | config | raises for a wrong type | available |
 | `prompt_module_register` | `lesh.api.prompt_module_register(name, fn, file, line) -> true` or `nil, "notfound"` with no line editor | config | raises for a name that is not snake_case | available |
 | `prompt_module_name` | `lesh.api.prompt_module_name(index) -> string`, 0-based, in no order | config | raises for a negative or non-number index; `nil, "notfound"` past the end or with no line editor | available |
+| `prompt_preset` | what `lesh.prompt.preset` calls with the name and `lesh.prompt.set`; not for other callers | config | as `lesh.prompt.preset` | available |
 | `prompt_set` | what `lesh.prompt.set` calls with its own records; not for other callers | config | raises for a malformed record | available |
 | `style_parse` | `lesh.api.style_parse(spec) -> fg, bg, attrs` or `nil, "inval"` | config | raises for a non-string | available |
 | `theme_spec_check` | `lesh.api.theme_spec_check({ [role] = spec, ... }) -> nil` or the first bad role, the byte and `"syntax"` or `"cycle"` | config | raises for a non-table | available |
@@ -2463,6 +2519,7 @@ into the entry that keeps it. Interpreted, as every chunk lesh loads is, this me
 | `leshper lua check` | `leshper lua check [file]` | runs once | Prints counts and warnings, applies nothing, runs no `lesh.cmd`. Exit 0 when clean, 1 with warnings, 2 on an error. | available |
 | `leshper lua reload` | `leshper lua reload` | runs once | `lesh.reload()` from the shell. Prints nothing on success; warnings and the error go to stderr as at startup. Exit 0 reloaded, 1 reloaded with warnings, 2 not reloaded: the file raised (nothing it wrote stays), there is no init.lua, a config is loading, or the shell has no session config (a script, `lesh -c`). | available |
 | `leshper lua types` | `leshper lua types [--luarc]` | runs once | Writes the API's definitions for lua-language-server and prints a line per file. `--luarc` also writes `.luarc.json` beside init.lua unless there is one. Exit 0 when the files are in place, 1 when one could not be written. See [Editor support](README.md#editor-support). | available |
+| `leshper prompt` | `leshper prompt [theme]` | runs once | Lists the prompt themes, or prints one for the current folder. See [Prompt themes](#prompt-themes). Exit 0, or 1 for an unknown theme or a mistake in its file. | available |
 | `leshper convert` | `leshper convert [file] [--stdout] [-o dir]` | runs once | Turns a zsh or sh config (`~/.zshrc` when none is named) into an init.lua and shell files, and reports every line by name. Writes over nothing. Exit 0 when done, 1 when the file cannot be read or parsed or a new one not written, 2 on a wrong option. See [Turning a .zshrc into Lua](README.md#turning-a-zshrc-into-lua). | available |
 
 `leshper lua check` runs init.lua (or `file`) for real, against a scratch shell,

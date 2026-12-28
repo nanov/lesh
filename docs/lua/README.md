@@ -479,6 +479,29 @@ at your line rather than at `set`; a template is checked by `set`. A typed
 value other than a module with no options or a plain string is valid until the
 next `set` in its coroutine (see `lesh.prompt` in the reference).
 
+### A prompt theme by name
+
+lesh ships six prompts. This picks one:
+
+```lua
+lesh.prompt.preset("robbyrussell")
+```
+
+`leshper prompt` lists them, and `leshper prompt bira` prints one as it looks in
+the current folder, without changing yours. `lesh` is the default, the prompt you
+have without a configuration.
+
+A theme of your own is a file in `~/.config/lesh/prompts/` that returns what
+`lesh.prompt.set` takes. This is `~/.config/lesh/prompts/mine.lua`:
+
+```lua
+return "{path:cyan.bold:short}( {git:magenta}) {char:green:> #} ", "> "
+```
+
+`lesh.prompt.preset("mine")` sets it. If your file has the name of a theme lesh
+ships, yours is used. The [reference](reference.md#prompt-themes) lists the
+themes and what each one costs.
+
 Check a config without applying it. Nothing reaches the running shell, and
 `lesh.cmd`, `lesh.run`, jobs and timers are counted, not run:
 
