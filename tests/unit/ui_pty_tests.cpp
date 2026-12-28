@@ -1501,6 +1501,22 @@ TEST(UiPtyGitMarks, AnExecLeavesNoFolderAndAFailedOneKeepsTheMark) {
 	}
 }
 
+// The program would have a child it knows nothing of (#520).
+TEST(UiPtyGitMarks, AnExecLeavesNoChild) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in;
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/repo\r");
+		ASSERT_TRUE(in.wait_until_asked(shell, 1)) << shell.seen();
+		shell.type("exec /bin/sh -c 'echo dead-$(ps -A -o ppid= -o stat= | grep \"^ *$$ \" | grep -c Z)-ch''ildren; read x'\r");
+		ASSERT_TRUE(shell.wait_for("-children")) << shell.seen();
+		EXPECT_NE(shell.seen().find("dead-0-children"), std::string::npos) << shell.seen();
+	}
+}
+
 // Git ends with the line that ended its question, whatever that line does (#520).
 TEST(UiPtyGitMarks, GitIsGoneWhileTheLineStillRuns) {
 	const lesh::testing::working_directory_guard back;

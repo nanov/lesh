@@ -1615,6 +1615,8 @@ void session::take_git(const lua::run_outcome* outcome) {
 // Should the exec fail, the next prompt asks again.
 void session::before_exec() noexcept {
 	stop_git();
+	// The program would have a child that it does not know.
+	lua::collect_dropped();
 	_git_anew = true;
 	_stand_ins.clear();
 }

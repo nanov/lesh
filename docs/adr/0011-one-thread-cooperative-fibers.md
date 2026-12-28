@@ -536,6 +536,7 @@ what git said and what it is asked next.
   else behind the next frame (`lua::kill_dropped`). Nobody waits for it; the
   child is collected later, also one that is stuck on a dead mount. Only with a CHLD
   trap does the line wait, 50 ms at most, and the child's signal is taken off again.
+  An `exec` waits too, or the new program would have a child it does not know.
   So the trap sees only the user's children. The child is never in the job table.
 - Until the answer the prompt shows the last one of the same repository. Most commands
   change nothing, and a mark that went and came back at every Enter would flicker.
