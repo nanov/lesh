@@ -10,6 +10,7 @@
 #include "leshper/theme.h"
 #include "substrate/grapheme.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -144,8 +145,8 @@ namespace lesh::leshper {
 //      which is the door that exists; a second door made of literal escapes
 //      would make a reactor's output measure differently from how it paints.
 //
-// WHAT IT DOES NOT DECIDE. The right prompt (F-40 declares widths first), and
-// prompt expansion (#94 left it lesh-side and undecided). The mapping from a
+// WHAT IT DOES NOT DECIDE. Prompt
+// expansion (#94 left it lesh-side and undecided). The mapping from a
 // theme's NAMES to colours is no longer on this list - #141 put it in `theme.h`
 // and decision 7 reads it - but it is still a different path from `sgr.h`,
 // which reads the literal colours a prompt's own bytes carry.
@@ -165,12 +166,24 @@ struct layout_input {
 	// caller that has not decided one yet should pass.
 	std::string_view continuation;
 
-	// The right prompt (#370, zsh's RPROMPT): bytes like the prompt's, drawn so
-	// they end one column short of the right edge on the row the buffer starts
-	// on - and only while everything on that row leaves a blank column before
-	// them, so typing into its space hides it rather than overwriting it. A
-	// U+000A in it means it is not drawn. Empty - the default - is none.
+	// The right prompt (#370, #516): bytes like the prompt's, drawn at the right
+	// edge, `right_indent` columns short of it, on the row the buffer starts on -
+	// and only while a blank column is left between it and all that is on that row,
+	// so typing into its space hides it. One line: a U+000A or a tab in it means that
+	// it is not drawn. `right_continuation` is the same for each later line of the
+	// buffer, on the row that its continuation prompt ends on. Empty is none.
 	std::string_view right_prompt;
+	std::string_view right_continuation;
+	std::uint16_t right_indent = 1;
+	// Columns to keep free behind the text's end: the host writes there itself.
+	std::uint8_t columns_after = 0;
+	// WHERE A TERMINAL PUT THEM when it wrapped a frame anew (F-38). A row with a
+	// right prompt is as long as the screen was wide, so on a narrower one it takes
+	// more rows: bit i of `right_rows` is line i of the buffer, `right_ends` the
+	// column its right prompt ended at. For the re-layout that looks for the frame's
+	// top; nothing is drawn then.
+	std::uint32_t right_rows = 0;
+	std::array<std::uint16_t, 2> right_ends{};
 
 	// What is being edited, and where the cursor is in it (A-1, F-2).
 	std::string_view buffer;
@@ -557,6 +570,11 @@ struct layout {
 		return static_cast<std::uint16_t>(screen.rows() - pager_rows - above_rows);
 	}
 
+	// Which lines of the buffer have their right prompt on the screen, and where the
+	// first line's and a later one's ends: `layout_input::right_rows`' fields.
+	std::uint32_t right_rows = 0;
+	std::array<std::uint16_t, 2> right_ends{};
+
 	// True when the view is a window rather than the whole content.
 	[[nodiscard]] bool scrolled() const noexcept { return content_rows > edit_rows(); }
 
@@ -588,6 +606,8 @@ struct layout {
 		swap(a.popup_stood, b.popup_stood);
 		swap(a.popup_slot, b.popup_slot);
 		swap(a.rest_hidden, b.rest_hidden);
+		swap(a.right_rows, b.right_rows);
+		swap(a.right_ends, b.right_ends);
 		const std::uint8_t used = a.panel_count > b.panel_count ? a.panel_count : b.panel_count;
 		for (std::uint8_t i = 0; i < used; ++i) {
 			swap(a.panels[i], b.panels[i]);

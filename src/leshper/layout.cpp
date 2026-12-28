@@ -44,13 +44,15 @@ constexpr std::uint16_t last_row = 0xFFFEu;
 // "This text has no cursor in it" - the prompts.
 constexpr std::size_t no_cursor = static_cast<std::size_t>(-1);
 
+// Called for each line of the buffer that ends on the row it began on: that row, its
+// first free column and the line's number. Where a right prompt may go.
+using row_end = tl::function_ref<void(std::uint16_t row, std::uint16_t used, std::uint32_t line)>;
+
 // What one walk answers.
 struct geometry {
 	std::uint16_t content_rows = 1;
 	std::uint16_t cursor_row = 0;
 	std::uint16_t cursor_column = 0;
-	// The row the buffer starts on: where a right prompt goes (#370).
-	std::uint16_t input_row = 0;
 };
 
 // The one traversal, run twice.
@@ -78,8 +80,9 @@ class walker {
 public:
 	// `record`, when given, collects the semantic prompt marks (#405) in
 	// CONTENT coordinates: the painting pass asks, the probes do not.
-	walker(const layout_input& in, Emit emit, Note note, semantic_marks* record = nullptr)
-	    : _in(in), _emit(std::move(emit)), _note(std::move(note)), _record(record) {}
+	walker(const layout_input& in, Emit emit, Note note, semantic_marks* record = nullptr,
+	       const row_end* ends = nullptr)
+	    : _in(in), _emit(std::move(emit)), _note(std::move(note)), _record(record), _ends(ends) {}
 
 	geometry run() {
 		if (_record != nullptr)
@@ -103,9 +106,7 @@ public:
 		// exactly "the walk left row 0's column arithmetic".
 		LESH_ASSERT(_row != 0 || _column >= _in.columns
 		            || _column == grapheme::display_width(_in.prompt, _in.width));
-		// A prompt that filled its last row leaves the buffer to start below it.
-		const std::uint16_t input_row =
-			_column >= _in.columns && _row < last_row ? static_cast<std::uint16_t>(_row + 1) : _row;
+		begin_line();
 		if (_record != nullptr)
 			mark_input();
 
@@ -121,12 +122,16 @@ public:
 		// than on a special case.
 		if (!_cursor_placed)
 			record_cursor();
+		// The last line's row: below a prompt that filled its own, nothing is on it.
+		if (_row == _line_row)
+			end_row(_column + _in.columns_after);
+		else if (_row + 1 == _line_row)
+			end_row(_in.columns_after);
 
 		geometry answer;
 		answer.content_rows = static_cast<std::uint16_t>(_max_row + 1);
 		answer.cursor_row = _cursor_row;
 		answer.cursor_column = _cursor_column;
-		answer.input_row = input_row;
 		return answer;
 	}
 
@@ -210,6 +215,7 @@ private:
 				if (continuations == secondary::yes) {
 					place(_in.continuation, _in.prompt_pen, escapes::skip, no_cursor,
 					      secondary::no, annotate::no);
+					begin_line();
 					if (_record != nullptr)
 						mark_input();
 				}
@@ -329,8 +335,29 @@ private:
 		note_row(_row);
 	}
 
+	// A line of the buffer starts here, behind its prompt; below one that filled its
+	// last row.
+	void begin_line() {
+		_line_row = _column >= _in.columns && _row < last_row ? static_cast<std::uint16_t>(_row + 1)
+		                                                      : _row;
+		++_line;
+	}
+
+	// The row a line began on is over, with `used` columns taken.
+	void end_row(int used) {
+		if (_ends != nullptr) {
+			(*_ends)(_line_row, static_cast<std::uint16_t>(std::min<int>(used, _in.columns)), _line);
+		} else if (_in.right_rows != 0 && _line < 32 && (_in.right_rows >> _line & 1) != 0) [[unlikely]] {
+			// The rows a narrower terminal made of it.
+			const int more = (_in.right_ends[_line != 0 ? 1 : 0] - 1) / _in.columns;
+			_row = static_cast<std::uint16_t>(std::max<int>(_row, std::min<int>(_line_row + more, last_row)));
+		}
+	}
+
 	void break_line() {
 		flush();
+		if (_row == _line_row || _in.right_rows != 0)
+			end_row(_column);
 		next_row();
 		_column = 0;
 		// HARD, and said explicitly rather than left to the default: a line
@@ -409,7 +436,10 @@ private:
 	Emit _emit;
 	Note _note;
 	semantic_marks* _record = nullptr;
+	const row_end* _ends = nullptr;
 	bool _in_prompt = false;
+	std::uint16_t _line_row = 0xFFFFu;   // `begin_line`'s; no row before the first
+	std::uint32_t _line = static_cast<std::uint32_t>(-1);
 
 	std::uint16_t _row = 0;
 	std::uint16_t _column = 0;
@@ -635,14 +665,18 @@ overlay_placement place_overlay(const layout_input& in, const overlay_shape& box
 	return out;
 }
 
-// Which content row the top of the screen shows (layout.h, decision 4):
-// centred on the cursor, clamped to the content's two ends, and derived rather
-// than remembered.
+// The columns of a right prompt, zero for one that is not drawn: it is one line, and
+// zsh draws none with a tab either.
+int right_width(const layout_input& in, std::string_view text) {
+	return text.empty() || text.find_first_of("\n\t") != std::string_view::npos
+	           ? 0
+	           : grapheme::display_width(text, in.width);
+}
+
 // The right prompt's bytes from `column` on `row`: its escapes move the pen,
 // starting from the prompt's, exactly as the left prompt's do in the walk.
 void paint_right_prompt(surface& screen, cluster_pool& pool, const layout_input& in,
-                        std::uint16_t row, std::uint16_t column) {
-	const std::string_view text = in.right_prompt;
+                        std::string_view text, std::uint16_t row, std::uint16_t column) {
 	style pen = in.prompt_pen;
 	std::size_t from = 0;
 	const auto flush = [&](std::size_t to) {
@@ -669,6 +703,9 @@ void paint_right_prompt(surface& screen, cluster_pool& pool, const layout_input&
 	flush(text.size());
 }
 
+// Which content row the top of the screen shows (layout.h, decision 4):
+// centred on the cursor, clamped to the content's two ends, and derived rather
+// than remembered.
 std::uint16_t first_visible_row(const geometry& content, std::uint16_t rows) {
 	if (content.content_rows <= rows)
 		return 0;
@@ -1701,6 +1738,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	made.popup_stood = popup_stands::nowhere;
 	made.popup_slot = 0;
 	made.rest_hidden = false;
+	made.right_rows = 0;
 	made.doc_rect = rect{};
 	made.prompt_marks.clear();
 	made.prompt_marks.aid = in.mark_aid;
@@ -2106,16 +2144,40 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	made.above_rows = above;
 
 	surface& screen = made.screen;
-	// The first free column on the buffer's first row, for the right prompt.
-	std::uint16_t input_row_used = 0;
-	const bool want_right = !in.right_prompt.empty();
+	// THE RIGHT PROMPT (#370, #516), zsh's placement: `right_indent` columns short of
+	// the right edge, on the row a line begins on, and only with a blank column between
+	// it and what that row holds - the text, a suggestion, a popup or a box. It is never
+	// drawn over and pushes nothing. The walk calls this at a line's end, behind the
+	// line's own cells; a cell written here moves neither the walk nor the cursor.
+	const std::array<int, 2> right_widths{right_width(in, in.right_prompt),
+	                                      right_width(in, in.right_continuation)};
+	const auto paint_right = [&](std::uint16_t row, std::uint16_t used, std::uint32_t line) {
+		const std::size_t which = line != 0 ? 1 : 0;
+		const int start = static_cast<int>(in.columns) - in.right_indent - right_widths[which];
+		if (right_widths[which] == 0 || start <= used || row < top || row - top >= shown)
+			return;
+		const auto on_screen = static_cast<std::uint16_t>(row - top + above);
+		const auto reaches = [&](const rect& at) {
+			return on_screen >= at.row && on_screen < at.bottom() && at.right() >= start;
+		};
+		if (widget.shown && reaches(rect{widget.row, widget.column, box.box_rows(), box.box_columns()}))
+			return;
+		for (std::uint8_t slot = band_end; slot < made.panel_count; ++slot)
+			if (!(made.popup_over && slot == made.popup_slot) && reaches(made.panel_rects[slot]))
+				return;
+		paint_right_prompt(screen, pool, in, which != 0 ? in.right_continuation : in.right_prompt,
+		                   on_screen, static_cast<std::uint16_t>(start));
+		int end = in.columns;
+		while (end > start && screen.at(on_screen, static_cast<std::uint16_t>(end - 1)) == blank_cell)
+			--end;
+		if (line < 32 && end > start) {
+			made.right_rows |= std::uint32_t{1} << line;
+			made.right_ends[which] = static_cast<std::uint16_t>(end);
+		}
+	};
+	const row_end ends{paint_right};
 	walker{in, [&](std::uint16_t row, std::uint16_t column, std::string_view text,
 	               const style& pen) {
-		       if (want_right && row == content.input_row) {
-			       const int end = column + grapheme::display_width(text, in.width);
-			       input_row_used = static_cast<std::uint16_t>(
-				       std::max<int>(input_row_used, std::min<int>(end, in.columns)));
-		       }
 		       if (row < top)
 			       return;
 		       const std::uint16_t on_screen = static_cast<std::uint16_t>(row - top);
@@ -2136,7 +2198,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 			       return;
 		       screen.set_row_starts_hard_line(static_cast<std::uint16_t>(on_screen + above), hard);
 	       },
-	       in.semantic_marks ? &made.prompt_marks : nullptr}.run();
+	       in.semantic_marks ? &made.prompt_marks : nullptr,
+	       right_widths[0] + right_widths[1] != 0 ? &ends : nullptr}.run();
 	// The marks, recorded in content rows, moved onto the screen with the
 	// cells: the window's rows, under the above bands. A mark the view
 	// scrolled away is dropped. In place, so a frame keeps no second array.
@@ -2150,22 +2213,6 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 			made.prompt_marks.at[kept++] = one;
 		}
 		made.prompt_marks.count = kept;
-	}
-
-	// THE RIGHT PROMPT (#370), zsh's placement: its last column one short of the
-	// right edge (ZLE_RPROMPT_INDENT's 1), on the row the buffer starts on, and
-	// only with a blank column between it and whatever that row already holds.
-	// A buffer, a wrap or a suggestion that reaches it hides it - it is never
-	// drawn over and never pushes anything. Cells are written after the walk and
-	// before the cursor is placed, so it cannot move the cursor.
-	if (want_right && content.input_row >= top && content.input_row - top < shown
-	    && in.right_prompt.find('\n') == std::string_view::npos) {
-		const int width = grapheme::display_width(in.right_prompt, in.width);
-		const int start = static_cast<int>(in.columns) - 1 - width;
-		if (width > 0 && start > static_cast<int>(input_row_used))
-			paint_right_prompt(screen, pool, in,
-			                   static_cast<std::uint16_t>(content.input_row - top + above),
-			                   static_cast<std::uint16_t>(start));
 	}
 
 	// THE BANDS' CELLS, composited cell for cell rather than through `write`,

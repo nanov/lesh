@@ -1725,4 +1725,129 @@ TEST(LeshperLayout, AMultiLineRightPromptIsNotDrawn) {
 	in.prompt = "$ ";
 	in.right_prompt = "a\nb";
 	EXPECT_EQ(glyphs_of(pool, lay_out(pool, in).screen, 0), padded("$ ", 10));
+	// Nor one with a tab, whose width is a question of the column.
+	in.right_prompt = "a\tb";
+	EXPECT_EQ(glyphs_of(pool, lay_out(pool, in).screen, 0), padded("$ ", 10));
+}
+
+TEST(LeshperLayout, TheRightPromptsIndentIsTheCallers) {
+	cluster_pool pool;
+	layout_input in = sized(12, 2);
+	in.prompt = "$ ";
+	in.right_prompt = "[0]";
+	in.right_indent = 0;
+	layout made = lay_out(pool, in);
+	EXPECT_EQ(glyphs_of(pool, made.screen, 0), "$        [0]");
+	EXPECT_EQ(made.right_rows, 1u);
+	EXPECT_EQ(made.right_ends[0], 12);
+	in.right_indent = 4;
+	EXPECT_EQ(glyphs_of(pool, lay_out(pool, in).screen, 0), "$    [0]    ");
+	in.right_indent = 0xFFFF;
+	made = lay_out(pool, in);
+	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("$ ", 12));
+	EXPECT_EQ(made.right_rows, 0u);
+}
+
+TEST(LeshperLayout, EachLaterLineHasTheContinuationsRightPrompt) {
+	cluster_pool pool;
+	layout_input in = sized(10, 6);
+	in.prompt = "$ ";
+	in.continuation = "> ";
+	in.right_prompt = "[1]";
+	in.right_continuation = "[2]";
+	in.buffer = "a\nbcdefgh\nxxxxxxxxxxx\n";
+	in.cursor = at(in.buffer.size());
+	const layout made = lay_out(pool, in);
+	EXPECT_EQ(glyphs_of(pool, made.screen, 0), "$ a   [1] ");
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("> bcdefgh", 10)) << "no room";
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2), "> xxxxxxxx") << "wrapped";
+	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("xxx", 10));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 4), ">     [2] ");
+	EXPECT_EQ(made.right_rows, 0b1001u);
+	EXPECT_EQ(made.right_ends[1], 9);
+	EXPECT_EQ(made.cursor_row, 4);
+	EXPECT_EQ(made.cursor_column, 2);
+}
+
+TEST(LeshperLayout, ASuggestionAndABoxOnTheRowHideTheRightPrompt) {
+	cluster_pool pool;
+	layout_input in = sized(16, 6);
+	in.prompt = "$ ";
+	in.buffer = "ls";
+	in.cursor = at(2);
+	in.right_prompt = "[0]";
+	decorations marks;
+	in.marks = &marks;
+	const auto suggest = [&](std::string_view text) {
+		lesh::tl::vector<decoration_span> spans;
+		lesh::tl::vector<virtual_text> texts;
+		texts.push_back(virtual_text{2, lesh::tl::small_string{text}});
+		overlay_decoration none;
+		marks.apply("autosuggest", spans, texts, none, 1);
+	};
+	// The brackets stand in columns 12 to 14, and 11 has to be blank.
+	suggest(" -la xy");
+	EXPECT_EQ(glyphs_of(pool, lay_out(pool, in).screen, 0), "$ ls -la xy [0] ");
+	suggest(" -la xyz");
+	EXPECT_EQ(glyphs_of(pool, lay_out(pool, in).screen, 0), padded("$ ls -la xyz", 16));
+	suggest("");
+
+	// A box over the row, as a suggestion.
+	layout_input boxed = in;
+	boxed.marks = nullptr;
+	EXPECT_EQ(glyphs_of(pool, lay_out(pool, boxed).screen, 0), "$ ls        [0] ");
+	in = boxed;
+	in.prompt = "a\nb\nc\n$ ";
+	in.overlay.text = "wide text";
+	in.overlay.anchor = 2;
+	const layout made = lay_out(pool, in);
+	bool covered = false;
+	for (std::uint16_t row = 0; row < made.screen.rows(); ++row) {
+		const std::string text = glyphs_of(pool, made.screen, row);
+		covered = covered || text.find("wide text") != std::string::npos;
+		// Whole or not at all.
+		EXPECT_EQ(text.find("[0") == std::string::npos, text.find("[0]") == std::string::npos) << text;
+	}
+	EXPECT_TRUE(covered);
+}
+
+TEST(LeshperLayout, ColumnsAfterTheTextStayFree) {
+	cluster_pool pool;
+	layout_input in = sized(12, 2);
+	in.prompt = "$ ";
+	in.right_prompt = "[0]";
+	in.buffer = "abc";
+	in.cursor = at(3);
+	in.columns_after = 2;
+	EXPECT_EQ(glyphs_of(pool, lay_out(pool, in).screen, 0), "$ abc   [0] ");
+	in.buffer = "abcd";
+	in.cursor = at(4);
+	EXPECT_EQ(glyphs_of(pool, lay_out(pool, in).screen, 0), padded("$ abcd", 12));
+}
+
+// A narrower terminal wrapped the row to its right prompt's end; the picture of the
+// text alone does not know that.
+TEST(LeshperLayout, ARowWithARightPromptTakesTheRowsItWasWrappedInto) {
+	cluster_pool pool;
+	layout_input in = sized(10, 8);
+	in.prompt = "$ ";
+	in.continuation = "> ";
+	in.buffer = "ab\nc";
+	in.cursor = at(4);
+	in.right_rows = 0b01;
+	in.right_ends = {39, 0};
+	EXPECT_EQ(lay_out(pool, in).cursor_row, 4);
+	in.right_ends = {40, 0};
+	EXPECT_EQ(lay_out(pool, in).cursor_row, 4);
+	in.right_ends = {41, 0};
+	EXPECT_EQ(lay_out(pool, in).cursor_row, 5);
+	in.right_rows = 0;
+	EXPECT_EQ(lay_out(pool, in).cursor_row, 1);
+	// The cursor's own row: the rows below it are the frame's all the same.
+	in.right_rows = 0b01;
+	in.right_ends = {39, 0};
+	in.cursor = at(1);
+	const layout made = lay_out(pool, in);
+	EXPECT_EQ(made.cursor_row, 0);
+	EXPECT_EQ(made.content_rows, 5);
 }
