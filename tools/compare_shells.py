@@ -224,6 +224,7 @@ S = "s=$(/bin/cat str@N); "
 SU = "s=$(/bin/cat ustr@N); "
 LA = "a=($(/bin/cat words@N)); "
 ZLA = 'a=(${="$(/bin/cat words@N)"}); '
+XY = "s=$(/bin/cat xyz@N); "
 N3 = (100, 1000, 10000)
 
 
@@ -251,6 +252,16 @@ GROW = [
     more("${s//[a-z]/x}", "x=${s//[a-z]/x}", S, end="echo ${#x}", **NO),
     more("${s//a*b/x}, none", "x=${s//d*@/x}", S, end="echo ${#x}", **NO),
     more("${s//[@]/}, none", "x=${s//[@]/}", S, end="echo ${#x}", **NO),
+    more("${s//(a|b)/}", "x=${s//@(a|b)/}", "shopt -s extglob; " + XY, end="echo ${#x}", sh=None,
+         zsh=(XY, "x=${s//(a|b)/}")),
+    more("${s//(#m)[ab]/$MATCH}", "x=${s//(#m)[ab]/$MATCH}", "setopt extendedglob; " + XY, end="echo ${#x}", **ZSH),
+    more("${(S)s//(a|b)/}", "x=${(S)s//(a|b)/}", XY, end="echo ${#x}", **ZSH),
+    more("${s%(q|r)}, none", "x=${s%@(q|r)}", "shopt -s extglob; " + XY, end="echo ${#x}", sh=None,
+         zsh=(XY, "x=${s%(q|r)}")),
+    more("declare -p a", "declare -p a >/dev/null", LA, end="echo", zsh=(ZLA, "typeset -p a >/dev/null"), sh=None),
+    more("declare -p h", "declare -p h >/dev/null", "typeset -A h; for i in {1..@N}; do h[k$i]=word$i; done",
+         end="echo", **NO),
+    more("set, N variables", "set >/dev/null", ". ./variables@N", end="echo"),
     more("${s/%z/}", "x=${s/%z/}", S, end="echo ${#x}", zsh="x=${s/%z/}", **NO),
     more("[[ $s == *a*b*c ]]", "[[ $s == *a*r*@ ]]", S, end="echo $?", sizes=N3[:2], **NO),
     more("case *[!a-z]*", "case $s in *[@]*) x=1;; *) x=2;; esac", S),
@@ -350,6 +361,8 @@ def prepare(folder: Path, growth: bool) -> None:
         put(f"comments{n}", "# a comment line of some length, as in a script\n" * n)
         put(f"array{n}", "a=(\n" + "".join(f"  'item {i}'\n" for i in range(n)) + ")\n")
         put(f"aliases{n}", "".join(f"alias al{i}='x={i}'\n" for i in range(n)))
+        put(f"xyz{n}", ("xyzab" * (n // 5 + 1))[:n])
+        put(f"variables{n}", "".join(f"v{i}=word{i}\n" for i in range(n)))
         put(f"terms{n}", "+".join(str(i % 10) for i in range(n)))
         put(f"exports{n}", "".join(f"export e{i}=value\n" for i in range(min(n, 3000))))
 
