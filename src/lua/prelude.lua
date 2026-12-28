@@ -2768,8 +2768,8 @@ local function push_record(who, code, style, slot, prefix, postfix, failed)
 	return HANDLE + generation * FIELD + base
 end
 
-local segment_options = { type = "string", prefix = "string", postfix = "string" }
-local segment_option_names = { "failed", "postfix", "prefix", "type" }
+local segment_options = { type = "string", prefix = "string", postfix = "string", failed = "style" }
+local segment_option_names = sorted_keys(segment_options)
 
 -- `{ failed }` of a text, as a style; called by a constructor.
 local function read_failed(opts, who)
