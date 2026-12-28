@@ -49,6 +49,14 @@ void absolute(std::string_view path, std::string_view pwd, tl::arena_array<char>
 // resolved by realpath(3). A tail that does not exist is kept as written
 // after the longest prefix that does, as zsh's chrealpath keeps it.
 void resolve_links(std::string_view path, tl::arena_array<char>& out) noexcept;
+// The same in its two parts: the longest prefix that exists, resolved into
+// `resolved`, which has room for PATH_MAX, and what is left of `path` as written.
+// `done` is empty when nothing of it exists.
+struct resolved_path {
+	std::string_view done;
+	std::string_view rest;
+};
+[[nodiscard]] resolved_path resolve_prefix(std::string_view path, char* resolved) noexcept;
 
 // `:s/left/right/` and `:gs`: `left` is a literal string, never a pattern.
 // `right` is the replacement as the expander prepared it: a backslash makes
