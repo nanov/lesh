@@ -3035,7 +3035,7 @@ prompt_methods = {
 		if ok == nil then
 			warn(file, line, "lesh.prompt.module: " .. name .. ": " .. tostring(why) .. " (no prompt engine)")
 		end
-		return prompt_constructors[name] or nil
+		return prompt[name]
 	end,
 }
 
@@ -3066,13 +3066,6 @@ prompt = setmetatable({}, {
 	end,
 })
 
--- `lesh.prompt.module` answers the module's constructor: made here, so the
--- table above holds it before `module` returns.
-end
-local register_module = prompt_methods.module
-prompt_methods.module = function(name, fn)
-	register_module(name, fn)
-	return prompt[name]
 end
 
 return {

@@ -488,6 +488,17 @@ TEST_F(LuaPrompt, WhatFollowsRightStandsAtTheRightEdge) {
 	EXPECT_EQ(render(), left) << "nothing applied";
 }
 
+// Each names the line that called `module`, and so does a module's own error.
+TEST_F(LuaPrompt, AModulesMistakesNameTheUsersLine) {
+	for (const auto& [code, message] : std::initializer_list<std::pair<const char*, const char*>>{
+			{"\nlesh.prompt.module('right', function() end)", "t:2: lesh.prompt.module: right is the name"},
+			{"\nlesh.prompt.module('Bad-Name', function() end)", "t:2: lesh.prompt.module: name must be snake_case"},
+			{"\nlesh.prompt.module('weather')", "t:2: lesh.prompt.module: weather: must be a function"}}) {
+		EXPECT_FALSE(run(code)) << code;
+		EXPECT_NE(lua.last_error().find(message), std::string::npos) << lua.last_error();
+	}
+}
+
 TEST_F(LuaPrompt, AGroupHidesWhenItsChildrenDo) {
 	ASSERT_TRUE(run("local P = lesh.prompt\n"
 	                "P.set(P('a', P.group(' (', P.env('NOPE_UNSET'), ')'), 'b'))"))
