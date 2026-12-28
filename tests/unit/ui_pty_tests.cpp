@@ -250,6 +250,8 @@ public:
 	}
 
 	[[nodiscard]] const std::string& path() const { return _dir.dir(); }
+	// Its shells' `$TMPDIR`.
+	[[nodiscard]] const std::string& temporary() const { return _temporary.dir(); }
 
 	// A file under `~/.config/lesh/` (#258): `init.lua`, or `lua/<module>.lua`.
 	// The child unsets `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME`, so this is the
@@ -266,6 +268,7 @@ public:
 
 private:
 	lesh::testing::temp_path _dir;
+	lesh::testing::temp_path _temporary;
 };
 
 // One real shell on one pty.
@@ -309,7 +312,7 @@ public:
 		// to drain, and its own inherited copy of the master kept the pty open.
 		::fcntl(_master, F_SETFD, FD_CLOEXEC);
 		const std::string home_path = home.path();
-		const std::string& temporary = _temporary.dir();
+		const std::string& temporary = home.temporary();
 		_child = ::fork();
 		if (_child == 0) {
 			// `login_tty` and not setsid-plus-ioctl by hand: it makes this process
@@ -696,9 +699,6 @@ public:
 	[[nodiscard]] const std::string& seen() const noexcept { return _seen; }
 
 	// The terminal goes away: the master closes.
-	// Its `$TMPDIR`.
-	[[nodiscard]] const std::string& temporary() const { return _temporary.dir(); }
-
 	void hang_up() {
 		::close(_master);
 		_master = -1;
@@ -802,7 +802,6 @@ private:
 
 	bool _reported_deadline = false;
 	bool _told_what_runs = false;
-	lesh::testing::temp_path _temporary;
 	int _master = -1;
 	int _slave = -1;
 	pid_t _child = -1;
@@ -1478,7 +1477,7 @@ TEST(UiPtyGitMarks, AnExecLeavesNoFolderAndAFailedOneKeepsTheMark) {
 		const marked_repository in;
 		std::ofstream{in.home.path() + "/forbidden"} << "x";
 		shell_on_a_pty shell{in.home, "xterm-256color", execution};
-		const auto folders = [&] { return std::distance(std::filesystem::directory_iterator{shell.temporary()}, {}); };
+		const auto folders = [&] { return std::distance(std::filesystem::directory_iterator{in.home.temporary()}, {}); };
 		ASSERT_TRUE(shell.wait_until_editing());
 		std::size_t from = shell.uncoloured().size();
 		shell.type("cd ~/repo\r");
