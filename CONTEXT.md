@@ -1432,8 +1432,8 @@ _Avoid_: "the rc" for it; `$ENV`, which names the shell rc.
 
 **init.lua** _[lesh]_:
 `${XDG_CONFIG_HOME:-~/.config}/lesh/init.lua`, the Lua config an interactive
-shell runs before its **shell rc** (`$ENV`, else `~/.leshrc`). When both exist,
-both run, init.lua first. Its modules live in `<config>/lua/`, and `require`
+shell runs after its **shell rc** (`$ENV`, else `~/.leshrc`). When both exist,
+both run, init.lua last. Its modules live in `<config>/lua/`, and `require`
 searches nowhere else.
 _Avoid_: "the rc" for init.lua; the rc is the shell file.
 

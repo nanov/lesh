@@ -317,7 +317,7 @@ options on, the lines most `.zshrc` files have:
 | `pushdignoredups` | After a `cd`, `pushd` or `popd`, the first stack entry naming the new directory leaves the stack, so moving back and forth does not pile up copies. |
 | `pushdminus` | `+N` and `-N` trade meanings in `cd`, `pushd` and `popd`: `cd -1` is the most recent directory. |
 
-They are set before init.lua and the rc run, so either can turn one off
+They are set before the rc and init.lua run, so either can turn one off
 (`lesh.opt.autocd = false`, or `unsetopt autocd` in `.leshrc`), and the later
 write wins. One named on the command line (`lesh +o autocd`) is left as given.
 A script, `lesh -c`, and the zsh, sh, ksh, csh and bash presets keep zsh's
@@ -330,7 +330,7 @@ on. `emulate lesh` (or `emulate zsh`) at the prompt resets `autocd`,
 Four options configure the line editor. They are rows of the same table, so
 `set -o vi` and `lesh.opt.vi = true` write the same field, and each door reads
 what the other wrote. An interactive session applies them at every command
-boundary: after init.lua, after the rc, and after each command line. A change
+boundary: after the rc, after init.lua, and after each command line. A change
 made from a key binding applies once the next command finishes.
 
 | Option | Default | Effect |
@@ -388,9 +388,9 @@ assignment or `unset` takes effect at the next command boundary. A
 `lesh.opt.wordchars` write takes effect at once and cancels a `$WORDCHARS`
 write that is still waiting for its boundary. So `WORDCHARS=''; setwc /`, where
 `setwc` is a `lesh.builtin` that writes `lesh.opt.wordchars`, leaves `/`, and
-`setwc /; WORDCHARS=''` leaves the empty set. init.lua runs before the rc, so a
-`WORDCHARS=` in `.leshrc` wins over init.lua, and init.lua wins over a value
-inherited from the environment. The Lua door does not change the variable:
+`setwc /; WORDCHARS=''` leaves the empty set. init.lua runs after the rc, so it
+wins over a `WORDCHARS=` in `.leshrc` and over a value inherited from the
+environment. The Lua door does not change the variable:
 `echo $WORDCHARS` still shows whatever the shell last assigned.
 
 ## `lesh.complete` — completion settings

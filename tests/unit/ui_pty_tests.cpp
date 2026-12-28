@@ -5489,16 +5489,16 @@ TEST(UiPtyExecution, AConfigsAsyncSleepLoadsAModuleBehindTheFirstPromptInBothMod
 	}
 }
 
-TEST(UiPtyExecution, InitLuaRunsBeforeTheRcAndBothRunInBothModes) {
-	const std::string rc = std::string{kRc} + "order=\"$order,rc\"\n";
+TEST(UiPtyExecution, InitLuaRunsAfterTheRcAndBothRunInBothModes) {
+	const std::string rc = std::string{kRc} + "order=rc\n";
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{rc};
-		home.write_config("init.lua", "lesh.var.order = 'lua'\n");
+		home.write_config("init.lua", "lesh.var.order = lesh.var.order .. ',lua'\n");
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("echo \"order=[$order]\" | /usr/bin/tr a A\r");
-		EXPECT_TRUE(shell.wait_for("order=[luA,rc]"))
+		EXPECT_TRUE(shell.wait_for("order=[rc,luA]"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 	}
 }

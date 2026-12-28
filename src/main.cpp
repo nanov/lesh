@@ -287,7 +287,7 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 	// nothing and gets the bare seven-module engine.
 	// AND init.lua (#258, ADR-0012): `${XDG_CONFIG_HOME:-~/.config}/lesh/`,
 	// read only here, so only an interactive shell ever looks. The session runs
-	// it before the rc when both exist.
+	// it after the rc when both exist.
 	const lesh::lua::locations lua = lesh::lua::locations::from_environment();
 	const int status = lesh::ui::run_interactive_shell(state, pool, providers,
 	                                                   STDIN_FILENO, STDOUT_FILENO, rc,

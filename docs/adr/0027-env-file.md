@@ -2,6 +2,7 @@
 
 **Status:** Accepted
 **Date:** 2026-12-28
+**Amends:** [ADR-0012](0012-init-lua-and-the-luajit-runtime.md), the order of init.lua and the rc.
 
 Issue #355. The owner accepted the eight points of the proposal in its comments.
 
@@ -32,6 +33,10 @@ shell. Unlike zsh:
 - errexit and noexec are put back to what the command line said.
 - `${x?}` ends the file and not the shell.
 - What is no regular file counts as absent. zsh waits for a FIFO's writer.
+
+**Order: the env file, the shell rc, init.lua.** This turns ADR-0012's order of the
+last two round. init.lua has the last word, as it already had after a `lesh.reload`,
+which does not run the rc again.
 
 **Repeats leave PATH once, after the file.** Dropping them on every assignment,
 the first plan, would make scripts differ from zsh. An empty entry is an entry like

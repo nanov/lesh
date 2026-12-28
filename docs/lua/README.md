@@ -1,6 +1,6 @@
 # Configuring lesh with Lua
 
-lesh embeds LuaJIT 2.1. An interactive shell runs your `init.lua` before your
+lesh embeds LuaJIT 2.1. An interactive shell runs your `init.lua` after your
 shell rc, and the `lesh` table in it reaches the shell's options, variables,
 environment, aliases, keymaps, hooks and prompt.
 
@@ -31,13 +31,13 @@ files load from source and nothing is printed.
 
 1. `env`, if it exists. Every lesh reads it: a prompt, a script, `lesh -c` and
    piped input.
-2. `init.lua`, if it exists. Interactive shells only.
-3. The shell rc: `$ENV` if set, otherwise `~/.leshrc`. Interactive shells only.
+2. The shell rc: `$ENV` if set, otherwise `~/.leshrc`. Interactive shells only.
+3. `init.lua`, if it exists. Interactive shells only.
 
 `lesh -f` reads none of them.
 
-When init.lua and the rc both exist, both run, init.lua first, so a line left in `.leshrc`
-wins over init.lua. A shell without an init.lua never starts Lua and pays one
+When init.lua and the rc both exist, both run, init.lua last, so it wins over a line
+left in `.leshrc`. A shell without an init.lua never starts Lua and pays one
 `stat` for the check.
 
 These two run before the first prompt, after lesh has taken the terminal. Keymaps,
