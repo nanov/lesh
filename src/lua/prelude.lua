@@ -2917,7 +2917,7 @@ unregistered_modules = checking and function()
 	for _, name in ipairs(names) do
 		known[name] = true
 	end
-	for _, own in ipairs({ "text", "group", "space", "set", "module" }) do
+	for _, own in ipairs({ "text", "group", "space", "set", "preset", "module" }) do
 		names[#names + 1] = own
 	end
 	for _, use in ipairs(uses) do
@@ -2982,6 +2982,11 @@ prompt_methods = {
 				.. meant(why, type(surface == 0 and main or continuation) == "string"), 2)
 		end
 		return true
+	end,
+	-- `preset(name)`: a theme by its name (#514). All of it is C's, so that a
+	-- config without one loads no more than this.
+	preset = function(name)
+		return api.prompt_preset(name, prompt_methods.set)
 	end,
 	-- `module(name, fn(ctx) -> string)`: registers a Lua module, and answers
 	-- its segment constructor.

@@ -105,6 +105,15 @@ public:
 	int find_module(lua_State* L, std::string_view name) noexcept;
 	[[nodiscard]] const tl::small_string& module_search() const noexcept { return _module_search; }
 
+	// `lesh.prompt.preset`'s file (#514), phase 2: the user's theme `name`, through
+	// the bytecode cache. -1 with nothing pushed when there is none; else the load's
+	// status, with the chunk or the message pushed. For a `shipped` name one `stat`
+	// says whether the user has a file of his own; any other name is just loaded.
+	int load_theme(lua_State* L, std::string_view name, bool shipped) noexcept;
+	// The themes there are, `a, b, c`, the shipped ones first. In the buffer of
+	// `module_search`, so good until the next `require`.
+	const tl::small_string& theme_names() noexcept;
+
 	// A CONFIG LOAD IS INTERPRETED (#261, #423): it runs once, and a trace of it
 	// would be thrown away. `loaded` marks the chunk on top of `L`, and every
 	// function in it, when a load is on; a chunk loaded by a callback is left to

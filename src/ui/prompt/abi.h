@@ -459,6 +459,28 @@ int32_t lesh_prompt_set_surfaces(lesh_registry* registry, const lesh_prompt_surf
 int32_t lesh_prompt_text(lesh_registry* registry, uint32_t surface,
                          char* out, size_t capacity, size_t* length_out);
 
+/* ---- Themes (#514) ---- */
+
+/* A theme lesh ships. The strings are lesh's own and last as long as the process.
+ * `main` and `continuation` are templates, as `lesh_prompt_set_surfaces` takes
+ * them. */
+typedef struct lesh_prompt_theme_info {
+	const char* name;
+	const char* about;
+	const char* main;
+	const char* continuation;
+} lesh_prompt_theme_info;
+
+/* The `index`th shipped theme; LESH_ERR_NOTFOUND past the last. The default
+ * prompt, `lesh`, is the first. */
+int32_t lesh_prompt_theme(size_t index, lesh_prompt_theme_info* out);
+
+/* Says that the left prompt is now the theme `name`, `own` when it came from a
+ * file of the user's. The next verb that replaces the left prompt forgets it.
+ * Only `leshper prompt` reads it. */
+int32_t lesh_prompt_note_theme(lesh_registry* registry, const char* name, size_t name_len,
+                               int32_t own);
+
 /* ---- Saving and restoring (#277's reload) ---- */
 
 /* WHAT A BINDER CHANGED, KEPT SO IT CAN BE PUT BACK. A config reload that fails

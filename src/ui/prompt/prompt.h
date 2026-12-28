@@ -1199,6 +1199,15 @@ public:
 	// that shows no clock has no reason to pay for.
 	[[nodiscard]] bool places(const module* which) const noexcept;
 
+	// The theme the left prompt was set from (#514), and whether from a file of the
+	// user's; empty when it was set from none.
+	void note_theme(std::string_view name, bool own) {
+		_theme.assign(name);
+		_own_theme = own;
+	}
+	[[nodiscard]] std::string_view theme() const noexcept { return _theme; }
+	[[nodiscard]] bool own_theme() const noexcept { return _own_theme; }
+
 	// --- Saving and restoring (#277's reload, `lesh_prompt_save_*`) ---
 
 	// One surface's compiled program and template, and the configured flag; or
@@ -1209,6 +1218,8 @@ public:
 		tl::small_string arena;
 		tl::small_string text;
 		bool configured = false;
+		tl::small_string theme;
+		bool own_theme = false;
 	};
 	struct saved_module {
 		tl::small_string name;
@@ -1379,6 +1390,8 @@ private:
 	// deliberately does not set it - that is the engine arriving with something to
 	// render, not a user asking for it.
 	bool _configured = false;
+	bool _own_theme = false;
+	tl::small_string _theme;   // `note_theme`; the left surface's
 };
 
 // ---------------------------------------------------------------------------

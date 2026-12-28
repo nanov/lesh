@@ -21,6 +21,7 @@
 // Lua binding reuses these verbs unchanged.
 
 #include "ui/prompt/prompt.h"
+#include "ui/prompt/themes.h"
 #include "substrate/unwind_canary.h"
 
 #include "leshper/registry.h"
@@ -476,6 +477,8 @@ void engine::clear(surface_id which) {
 	target.tops.clear();
 	target.bytes.clear();
 	target.open = kNoGroup;
+	if (which == surface_id::left)
+		_theme.clear();
 
 	// The slots and the scratch are NOT freed, only orphaned: `render_surface`
 	// writes every slot it reads and nothing reads past `tops.size()`, so keeping
@@ -667,6 +670,8 @@ void engine::adopt(surface& target, tl::vector<step>&& program, tl::small_string
 	target.arena = std::move(arena);
 	target.open = kNoGroup;
 	target.bytes.clear();
+	if (&target == &at(surface_id::left))
+		_theme.clear();
 	for (slot& one : target.slots) {
 		one.status = element_status::omitted;
 		one.wake_at = 0;
@@ -831,7 +836,8 @@ std::string_view engine::template_text(surface_id which) const {
 // RELOAD'S UNDO (#277). Config time only, so the copies are fine.
 engine::saved_surface engine::save(surface_id which) const {
 	const surface& from = at(which);
-	return saved_surface{which, from.program, from.arena, from.text, _configured};
+	return saved_surface{which, from.program, from.arena, from.text, _configured,
+	                     which == surface_id::left ? _theme : tl::small_string{}, _own_theme};
 }
 
 engine::saved_module engine::save_module(std::string_view name) const {
@@ -844,6 +850,8 @@ void engine::restore(saved_surface&& saved) {
 	adopt(target, std::move(saved.program), std::move(saved.arena));
 	target.text = std::move(saved.text);
 	_configured = saved.configured;
+	if (saved.which == surface_id::left)
+		note_theme(saved.theme, saved.own_theme);
 }
 
 void engine::restore(const saved_module& saved) {
@@ -1346,6 +1354,28 @@ std::int32_t lesh_prompt_set_surfaces(lesh_registry* registry,
 		return rc;
 	const std::int32_t copied = copy_out(message, error_out, error_capacity, error_length_out);
 	return copied == LESH_OK ? 1 : copied;
+}
+
+std::int32_t lesh_prompt_theme(std::size_t index, lesh_prompt_theme_info* out) {
+	if (out == nullptr)
+		return LESH_ERR_INVAL;
+	if (index >= std::size(lesh::ui::prompt::kShippedThemes))
+		return LESH_ERR_NOTFOUND;
+	const lesh::ui::prompt::shipped_theme& one = lesh::ui::prompt::kShippedThemes[index];
+	*out = lesh_prompt_theme_info{one.name, one.about, one.main,
+	                              lesh::ui::prompt::kDefaultContinuationTemplate.data()};
+	return LESH_OK;
+}
+
+std::int32_t lesh_prompt_note_theme(lesh_registry* registry, const char* name, std::size_t name_len,
+                                    std::int32_t own) {
+	if (registry == nullptr || name == nullptr)
+		return LESH_ERR_INVAL;
+	engine* const which = engine_of(registry);
+	if (which == nullptr)
+		return LESH_ERR_NOTFOUND;
+	which->note_theme(std::string_view{name, name_len}, own != 0);
+	return LESH_OK;
 }
 
 std::int32_t lesh_prompt_save_surface(lesh_registry* registry, std::uint32_t surface,

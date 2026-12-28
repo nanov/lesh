@@ -67,6 +67,9 @@ struct prompt_abi {
 	decltype(&lesh_prompt_discard) discard = nullptr;
 	// For a did-you-mean (#449). Null: none is given.
 	decltype(&lesh_prompt_module_name) module_name = nullptr;
+	// `lesh.prompt.preset`'s (#514); null means no theme is shipped.
+	decltype(&lesh_prompt_theme) theme = nullptr;
+	decltype(&lesh_prompt_note_theme) note_theme = nullptr;
 };
 
 class callbacks {

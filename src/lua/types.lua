@@ -850,6 +850,17 @@ lesh.prompt = {}
 ---@return string? err
 function lesh.prompt.set(main, continuation) end
 
+---A theme lesh ships, or `NAME` of a file `prompts/NAME.lua` beside init.lua.
+---@alias lesh.PromptTheme
+--@each themes ---| $q
+---| string
+
+---Sets the prompt to a theme. Your file wins over a shipped theme of its name.
+---@param name lesh.PromptTheme
+---@return true? ok
+---@return string? err
+function lesh.prompt.preset(name) end
+
 ---Registers a prompt module written in Lua. nil or `""` hides it. It must not wait.
 ---@param name string snake_case.
 ---@param render fun(ctx: lesh.PromptContext): string?
@@ -1514,6 +1525,13 @@ function lesh.api.complete_source_name(index) end
 ---@return integer|false|nil surface
 ---@return string? err
 function lesh.api.prompt_set(stack, names, wide_fg, wide_bg, wide_attrs, main, continuation, top, char_bytes) end
+
+---What `lesh.prompt.preset` calls.
+---@param name string
+---@param set function
+---@return true? ok
+---@return string? err
+function lesh.api.prompt_preset(name, set) end
 
 ---@param spec string
 ---@return integer? fg

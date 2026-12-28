@@ -27,6 +27,7 @@
 #include "lua/reload.h"
 #include "lua/runtime.h"
 #include "lua/spec_compile.h"
+#include "lua/themes.h"
 #include "runtime/abi.h"
 #include "runtime/shell_state.h"
 
@@ -2570,6 +2571,30 @@ void remember_surfaces(journal& j, callbacks& cb, const lesh_prompt_surface_spec
 	}
 }
 
+// Applies `specs`, or none of them. Pushes nothing when they applied, else the
+// refused surface's number and the sentence; answers how many it pushed.
+int set_surfaces(lua_State* L, callbacks& cb, const lesh_prompt_surface_spec* specs, size_t count) {
+	if (journal* const j = journal_of(L); j != nullptr)
+		remember_surfaces(*j, cb, specs, count);
+	size_t capacity = 0;
+	char* out = out_buffer(L, 0, capacity);
+	size_t failed = 0;
+	size_t length = 0;
+	int32_t rc = cb.prompt()->set_surfaces(cb.registry(), specs, count, &failed, out, capacity, &length);
+	if (rc == LESH_ERR_TOOSMALL) {
+		// Nothing applied: ask again with room for the sentence.
+		out = out_buffer(L, length, capacity);
+		rc = cb.prompt()->set_surfaces(cb.registry(), specs, count, &failed, out, capacity, &length);
+	}
+	if (rc == LESH_OK)
+		return 0;
+	if (rc != 1)
+		malformed(L);
+	lua_pushinteger(L, specs[failed].surface);
+	lua_pushlstring(L, out, length);
+	return 2;
+}
+
 int api_prompt_set(lua_State* L) {
 	// A MODULE RUNS INSIDE A RENDER (#313), which holds a view of the program
 	// this would replace and free.
@@ -2626,25 +2651,87 @@ int api_prompt_set(lua_State* L) {
 		c.next += n;
 		lay_out(L, root, at, n, c);
 	}
-	if (journal* const j = journal_of(L); j != nullptr)
-		remember_surfaces(*j, cb, specs, count);
-	size_t capacity = 0;
-	char* out = out_buffer(L, 0, capacity);
-	size_t failed = 0;
+	return set_surfaces(L, cb, specs, count);
+}
+
+// `prompt_preset(name, set) -> true`, or `nil, err` with no line editor (#514):
+// `lesh.prompt.preset`, called by nothing else; `set` is `lesh.prompt.set`.
+//
+// A SHIPPED THEME IS ITS TEXT, handed to the engine as `set` hands over a string:
+// no Lua runs and no file is read. A USER'S FILE runs here, and what it returns
+// goes through `set`; whatever goes wrong in either is raised at the config's line
+// with the file named, and the prompt is still the one that was there.
+int api_prompt_preset(lua_State* L) {
+	constexpr int kName = 1;
+	constexpr int kSet = 2;
+	refuse_unless_allowed(L, bindings_of(L).current(), needs::replace, "lesh.prompt.preset");
+	lua_settop(L, kSet);
+	if (lua_type(L, kName) != LUA_TSTRING)
+		raise_at_userf(L, "lesh.prompt.preset: the name must be a string, not %s", luaL_typename(L, kName));
 	size_t length = 0;
-	int32_t rc = cb.prompt()->set_surfaces(cb.registry(), specs, count, &failed, out, capacity, &length);
-	if (rc == LESH_ERR_TOOSMALL) {
-		// Nothing applied: ask again with room for the sentence.
-		out = out_buffer(L, length, capacity);
-		rc = cb.prompt()->set_surfaces(cb.registry(), specs, count, &failed, out, capacity, &length);
+	const char* const text = lua_tolstring(L, kName, &length);
+	const std::string_view name{text, length};
+	if (!theme_name_ok(name))
+		raise_at_userf(L, "lesh.prompt.preset: '%s' cannot name a theme: it is a file's name without .lua",
+		               text);
+	callbacks& cb = callbacks_of(L);
+	if (cb.prompt() == nullptr || cb.registry() == nullptr) {
+		lua_pushnil(L);
+		lua_pushliteral(L, "no prompt engine (no line editor)");
+		return 2;
 	}
-	if (rc == LESH_OK)
-		return 0;
-	if (rc != 1)
-		malformed(L);
-	lua_pushinteger(L, specs[failed].surface);
-	lua_pushlstring(L, out, length);
-	return 2;
+	const prompt_abi& verbs = *cb.prompt();
+	lesh_prompt_theme_info theme{};
+	bool shipped = false;
+	for (size_t i = 0; !shipped && verbs.theme != nullptr && verbs.theme(i, &theme) == LESH_OK; ++i)
+		shipped = name == theme.name;
+
+	runtime& self = static_cast<lazy*>(lua_touserdata(L, lua_upvalueindex(7)))->owner();
+	int status = self.load_theme(L, name, shipped);
+	const bool own = status != -1;
+	if (!own && !shipped)
+		raise_at_userf(L, "lesh.prompt.preset: no theme '%s' (there are: %s)", text,
+		               self.theme_names().c_str());
+	if (!own) {
+		if (check_counts* const counts = check_of(L); counts != nullptr)
+			++counts->prompts;
+		const lesh_prompt_surface_spec specs[2] = {
+			{.surface = LESH_PROMPT_LEFT, .text = theme.main, .text_len = std::strlen(theme.main)},
+			{.surface = LESH_PROMPT_CONTINUATION, .text = theme.continuation,
+			 .text_len = std::strlen(theme.continuation)},
+		};
+		// Refused when a module it places was taken away; the sentence says which.
+		if (set_surfaces(L, cb, specs, 2) != 0)
+			raise_at_userf(L, "lesh.prompt.preset: %s: %s", text, lua_tostring(L, -1));
+	} else {
+		if (status == 0) {
+			self.loaded(L);
+			status = protected_call(L, 0, 2);
+		}
+		const char* nothing = nullptr;
+		if (status == 0 && lua_isnil(L, -2)) {
+			nothing = "it returns nothing; it must return a template string or lesh.prompt(...)";
+		} else if (status == 0) {
+			lua_pushvalue(L, kSet);
+			lua_insert(L, -3);
+			status = protected_call(L, 2, 0);
+		}
+		if (status != 0 || nothing != nullptr) {
+			const char* why = nothing != nullptr ? nothing
+				: lua_isstring(L, -1) != 0 ? lua_tostring(L, -1) : "it raised an error that is no string";
+			constexpr std::string_view kSetSays = "lesh.prompt.set: ";
+			if (std::string_view{why}.starts_with(kSetSays))
+				why += kSetSays.size();
+			// A message with a position in the file names it already.
+			const char* const file = lua_pushfstring(L, "prompts/%s.lua", text);
+			const bool named = std::string_view{why}.starts_with(file);
+			raise_at_userf(L, "lesh.prompt.preset: %s%s%s", named ? "" : file, named ? "" : ": ", why);
+		}
+	}
+	if (verbs.note_theme != nullptr)
+		(void)verbs.note_theme(cb.registry(), text, length, own ? 1 : 0);
+	lua_pushboolean(L, 1);
+	return 1;
 }
 
 // --- lesh.lazy (#277) ------------------------------------------------------------
@@ -2752,6 +2839,7 @@ constexpr luaL_Reg kVerbs[] = {
 	{"prompt_module_register", api_prompt_module_register},
 	{"prompt_module_name", api_prompt_module_name},
 	{"prompt_set", api_prompt_set},
+	{"prompt_preset", api_prompt_preset},
 	{"style_parse", api_style_parse},
 	{"key_lookup", api_key_lookup},
 	{"key_name", api_key_name},

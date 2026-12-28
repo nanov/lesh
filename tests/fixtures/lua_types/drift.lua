@@ -211,6 +211,7 @@ end
 -- source, and a stack slot above the arguments.
 local ARITY = {
 	["lesh.api.color_op"] = 4, ["lesh.api.lazy_register"] = 6, ["lesh.api.prompt_set"] = 9,
+	["lesh.api.prompt_preset"] = 2,
 }
 
 local counted = { functions = 0, constants = 0 }

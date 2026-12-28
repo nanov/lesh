@@ -14,7 +14,7 @@
 #include "runtime/abi.h"
 #include "runtime/shell_state.h"
 #include "ui/consoles.h"
-#include "ui/prompt/prompt.h"
+#include "ui/prompt/themes.h"
 
 #include <cerrno>
 #include <cstring>
@@ -122,6 +122,9 @@ public:
 			for (const tl::small_string& name : all)
 				if (lua::kTypesSource.find("function lesh.prompt." + name + "(") == std::string_view::npos)
 					into.emplace_back(name);
+		} else if (which == "themes") {
+			for (const prompt::shipped_theme& one : prompt::kShippedThemes)
+				into.emplace_back(one.name);
 		} else if (which == "roles") {
 			for (const leshper::role_row& row : leshper::role_rows)
 				into.emplace_back(row.name);

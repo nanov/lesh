@@ -83,6 +83,8 @@ public:
 	// How many specs are registered and how many loaded, for tests.
 	[[nodiscard]] std::size_t specs() const noexcept { return _specs.size(); }
 	[[nodiscard]] std::size_t loaded() const noexcept;
+	// The runtime, which `lesh.api`'s verbs reach through here.
+	[[nodiscard]] runtime& owner() noexcept { return _owner; }
 
 	struct spec;
 	struct key_trigger;

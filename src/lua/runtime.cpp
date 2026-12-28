@@ -13,6 +13,7 @@
 #include "lua/cache.h"
 #include "lua/reload.h"
 #include "lua/stdlib.h"
+#include "lua/themes.h"
 #include "runtime/cooperation.h"
 #include "runtime/abi.h"
 #include "runtime/executor.h"
@@ -685,6 +686,39 @@ int runtime::find_module(lua_State* L, std::string_view name) noexcept {
 	if (status == -1)
 		_module_search = "\n\tno file '" + in.first + "'\n\tno file '" + in.second + "'";
 	return status;
+}
+
+int runtime::load_theme(lua_State* L, std::string_view name, bool shipped) noexcept {
+	const no_raise phase_two;
+	const tl::small_string path = theme_path(_where.config, name);
+	struct stat st{};
+	if (path.empty() || (shipped && ::stat(path.c_str(), &st) != 0))
+		return -1;
+	const int status = cache::load_file(L, path, _where.cache, tl::small_string{"prompts/"} + name + ".lua");
+	if (status == LUA_ERRFILE && ::stat(path.c_str(), &st) != 0 && errno == ENOENT) {
+		lua_pop(L, 1);
+		return -1;
+	}
+	return status;
+}
+
+const tl::small_string& runtime::theme_names() noexcept {
+	const no_raise phase_two;
+	tl::vector<tl::small_string> names;
+	lesh_prompt_theme_info one{};
+	for (std::size_t i = 0; _prompt != nullptr && _prompt->theme != nullptr && _prompt->theme(i, &one) == LESH_OK; ++i)
+		names.emplace_back(one.name);
+	const std::size_t shipped = names.size();
+	own_themes(_where.config, names);
+	_module_search.clear();
+	for (std::size_t i = 0; i < names.size(); ++i) {
+		if (i >= shipped && std::find(names.begin(), names.begin() + shipped, names[i]) != names.begin() + shipped)
+			continue;
+		if (!_module_search.empty())
+			_module_search += ", ";
+		_module_search += names[i];
+	}
+	return _module_search;
 }
 
 bool runtime::run_file(const tl::small_string& path, std::string_view chunkname) {

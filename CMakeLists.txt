@@ -809,6 +809,8 @@ add_library(lesh_lua STATIC
 	src/lua/reload.cpp
 	src/lua/reload.h
 	src/lua/locations.cpp
+	src/lua/themes.cpp
+	src/lua/themes.h
 	src/lua/locations.h
 	src/lua/prelude.h
 	src/lua/prelude.lua
@@ -941,6 +943,7 @@ add_library(lesh_ui STATIC
 	src/ui/prompt/abi.h
 	src/ui/prompt/prompt.cpp
 	src/ui/prompt/prompt.h
+	src/ui/prompt/themes.h
 	src/ui/prompt/module.h
 	src/ui/prompt/module_char.h
 	src/ui/prompt/module_duration.h

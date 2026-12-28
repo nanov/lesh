@@ -205,6 +205,7 @@ lesh.ui.reset()
 lesh.theme.set("menu", S(S.fg(212), S.bg(S.hex(0x1e1e2e)), S.bold))
 
 -- The prompt.
+P.preset("robbyrussell")
 local weather = P.module("weather", function(ctx)
 	return ctx.status == 0 and ctx.arg or nil
 end)
