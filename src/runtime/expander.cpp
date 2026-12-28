@@ -6231,8 +6231,9 @@ void split_on_ifs(std::string_view w, std::string_view ifs, auto&& push, bool ed
 // One past the construct opening at `at` - a quoted run, `$(...)`, `${...}`,
 // or a parenthesised group - or the end of `text` when it does not close,
 // which is how zsh's `(z)` treats a construct it cannot finish: the rest of
-// the text is the word.
-size_t lex_construct_end(std::string_view text, size_t at) noexcept {
+// the text is the word. `quoted`: a `${...}` in double quotes, where a `'` is
+// only that.
+size_t lex_construct_end(std::string_view text, size_t at, bool quoted = false) noexcept {
 	const char c = text[at];
 	if (c == '\\')
 		return at + 2 < text.size() ? at + 2 : text.size();
@@ -6246,6 +6247,10 @@ size_t lex_construct_end(std::string_view text, size_t at) noexcept {
 				++i;
 			else if (text[i] == c)
 				return i + 1;
+			// `"$(p "a b")"` is one word: the quotes in there are its own.
+			else if (c == '"' && (text[i] == '`' || text.substr(i).starts_with("$(") ||
+			                      text.substr(i).starts_with("${")))
+				i = lex_construct_end(text, i, text[i] == '$' && text[i + 1] == '{') - 1;
 		}
 		return text.size();
 	}
@@ -6258,7 +6263,7 @@ size_t lex_construct_end(std::string_view text, size_t at) noexcept {
 	int depth = 0;
 	for (; i < text.size(); ++i) {
 		const char k = text[i];
-		if (k == '\\' || k == '\'' || k == '"' || k == '`') {
+		if (k == '\\' || (k == '\'' && !quoted) || k == '"' || k == '`') {
 			i = lex_construct_end(text, i) - 1;
 			continue;
 		}
