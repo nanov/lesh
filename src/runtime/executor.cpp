@@ -12446,6 +12446,10 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	else if (builtin.extension) [[unlikely]]
 		settle_extension(builtin, argv.data(), {assignments.data(), assignments.size()}, cmd);
 
+	if (builtin.kind == builtin_kind::none && std::string_view{argv[0]} == "rm") [[unlikely]]
+		if (const int refused = refuse_rm_star(t, n, blocks); refused != 0)
+			return refused;
+
 	// `set -x` traces the command once, HERE - before the search order decides
 	// whether this is a function, a builtin or a PATH lookup, so every one of them
 	// is traced exactly once and none of the paths below has to remember to.
@@ -12844,6 +12848,55 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 	// WIFSIGNALED is false for a stop.
 	note_interrupt_after_handoff(wait_status);
 	return foreground_result(t, n, pid, wait_status);
+}
+
+// `rm *` and `rm dir/*` typed at a prompt ask first, as in zsh, unless
+// rmstarsilent is on (#512): also in a function and in `eval`, but not in a
+// sourced file, a subshell, a hook or what Lua runs. After an `n` nothing is
+// removed and the rest of the line does not run. The status to end with, or 0.
+[[gnu::cold, gnu::noinline]] int tree_walking_executor::refuse_rm_star(const tree& t, node_index n,
+                                                                       tl::arena_blocks& blocks) {
+	static constexpr auto silent = static_cast<size_t>(zsh_opt::row("rmstarsilent"));
+	if (!_state.interactive() || _state.tty_fd() < 0 || _state.in_subshell() || in_layer() ||
+	    _state.dot_depth() != 0 || _callback_depth != 0 || _state.zsh_option_on(silent))
+		return 0;
+	const node& self = t[n];
+	if (_state.opts().no_glob || ((self.aux & syntax::kSimpleNoglob) != 0 && noglob_words(t, self) != 0))
+		return 0;
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node& word = t[t.child_of(self, i)];
+		std::string_view text = t.text_of(word);
+		if (word.kind != node_kind::word)
+			continue;
+		// A `*` that is all of a variable's, in `$~x` or under globsubst.
+		bool valued = false;
+		if (text.size() > 1 && text[0] == '$') {
+			const bool tilde = text[1] == '~';
+			valued = (tilde || _state.opts().on(zsh_opt::opt::globsubst)) &&
+			         _state.lookup(text.substr(tilde ? 2 : 1), text);
+		}
+		if (text != "*" && !text.ends_with("/*"))
+			continue;
+		std::string_view directory;
+		tl::string value;
+		if (text.size() > 1) {
+			directory = text.substr(0, text.size() - 2);
+			// The words are expanded already: what a second time could change is
+			// shown as it was typed.
+			if (!valued && expands_without_effects(directory, _state.opts().error_on_unset)) {
+				value.assign("_=").append(directory);
+				directory = expand_assignment(value.view(), blocks).substr(2);
+			}
+			if (directory.empty())
+				directory = "/";
+		}
+		switch (ask_rm_star(_state, directory)) {
+			case rm_answer::yes: break;
+			case rm_answer::no: abandon_line(1); return 1;
+			case rm_answer::interrupted: return 128 + SIGINT;
+		}
+	}
+	return 0;
 }
 
 // One simple-command pipeline stage, in the process forked for it, with the pipe
@@ -13790,6 +13843,15 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	if (!background) {
 		if (const int status = run_pipeline_without_fork(t, n, nullptr); status != kLaneRefused)
 			return status;
+	}
+
+	// zsh runs the last stage in the shell, and so asks for it too.
+	if (const node_index last = t.child_of(self, self.children_count - 1);
+	    !background && t[last].kind == node_kind::simple_command && t[last].children_count > 1 &&
+	    t.text_of(t[t.child_of(t[last], 0)]) == "rm") [[unlikely]] {
+		tl::arena_blocks blocks{_pool};
+		if (const int refused = refuse_rm_star(t, last, blocks); refused != 0)
+			return refused;
 	}
 
 	tl::arena_array<pid_t> pids{_pool, self.children_count};

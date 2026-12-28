@@ -24,6 +24,7 @@
 #include <charconv>
 #include <cerrno>
 #include <cstdlib>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <cstdint>
@@ -4834,6 +4835,94 @@ byte_read read_one_character(shell_state& state, int fd, tl::string& out) {
 	}
 	return byte_read::byte;
 }
+
+} // namespace
+
+void write_to_terminal(const shell_state& state, std::string_view text) {
+	const int fd = state.tty_fd() >= 0 ? state.tty_fd() : STDERR_FILENO;
+	std::fflush(stdout);
+	while (!text.empty()) {
+		const ssize_t wrote = ::write(fd, text.data(), text.size());
+		if (wrote < 0 && errno == EINTR)
+			continue;
+		if (wrote <= 0)
+			return;
+		text.remove_prefix(static_cast<size_t>(wrote));
+	}
+}
+
+rm_answer ask_rm_star(shell_state& state, std::string_view directory) {
+	static constexpr auto waits = static_cast<size_t>(zsh_opt::row("rmstarwait"));
+	constexpr double kWait = 10;
+	constexpr int kMost = 100;
+	const int fd = state.tty_fd();
+	tl::string path;
+	if (!directory.starts_with('/')) {
+		path += state.logical_working_directory();
+		if (!directory.empty() && !path.view().ends_with('/'))
+			path += '/';
+	}
+	path += directory;
+	int count = 0;
+	if (DIR* const open = ::opendir(path.c_str()); open != nullptr) {
+		const bool dots = state.opts().on(zsh_opt::opt::globdots);
+		while (const dirent* const entry = ::readdir(open)) {
+			const std::string_view name{entry->d_name};
+			if (name == "." || name == ".." || (!dots && name.starts_with('.')))
+				continue;
+			if (++count > kMost)
+				break;
+		}
+		(void)::closedir(open);
+	}
+	tl::string ask{"lesh: sure you want to delete "};
+	if (count > kMost)
+		ask += "more than 100 files in ";
+	else if (count == 1)
+		ask += "the only file in ";
+	else if (count == 0)
+		ask += "all the files in ";
+	else
+		ask.append("all ").append(tl::decimal{count}.view()).append(" files in ");
+	for (const char c : path.view())  // a name is not to move the cursor
+		ask += static_cast<unsigned char>(c) < 0x20 || c == 0x7f ? '?' : c;
+
+	const echo_off quiet{state, fd, true, true};
+	const auto over = [&state](byte_read what) {
+		write_to_terminal(state, "\n");
+		return what == byte_read::interrupted ? rm_answer::interrupted : rm_answer::no;
+	};
+	if (state.zsh_option_on(waits)) {
+		ask += "? (waiting ten seconds)\a";
+		write_to_terminal(state, ask.view());
+		if (const byte_read what = readable_within(state, -1, kWait);
+		    what == byte_read::interrupted || what == byte_read::left)
+			return over(what);
+		ask.assign("\n");
+	}
+	// An answer is one that was typed at the question: a `y` from before it is
+	// dropped, as in zsh.
+	(void)::tcflush(fd, TCIFLUSH);
+	ask += " [yn]? \a";
+	write_to_terminal(state, ask.view());
+	for (;;) {
+		tl::string key;
+		const byte_read got = read_one_character(state, fd, key);
+		if (got == byte_read::trapped)
+			continue;
+		if (got != byte_read::byte)
+			return over(got);
+		const char c = key.view()[0];
+		const bool yes = c == 'y' || c == 'Y';
+		if (yes || c == 'n' || c == 'N' || c == '\n' || c == '\r') {
+			write_to_terminal(state, yes ? "y\n" : "n\n");
+			return yes ? rm_answer::yes : rm_answer::no;
+		}
+		write_to_terminal(state, "\a");
+	}
+}
+
+namespace {
 
 // A `break` that bash holds while a `read` waits is due when the `read` is over.
 struct held_flow : unwind_canary::guard {

@@ -669,6 +669,8 @@ private:
 	// A pipeline's last stage under lastpipe (#399): whether the shell runs it
 	// itself, and running it there with the pipe on fd 0.
 	[[nodiscard]] bool last_stage_in_shell(const syntax::tree& t, syntax::node_index stage) const;
+	[[nodiscard]] int refuse_rm_star(const syntax::tree& t, syntax::node_index n,
+	                                 tl::arena_blocks& blocks);
 	enum class stage_place : uint8_t { process, shell, layer };
 	// Whether a stage is placed by the word past `noglob` and `-`: the presets
 	// with zsh's expansion. The ksh preset takes the two off as well, and places
