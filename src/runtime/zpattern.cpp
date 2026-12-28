@@ -1394,7 +1394,7 @@ namespace {
 struct cache_entry {
 	tl::vector<char> key;
 	tl::vector<char> escaped;  // what is compiled, under pattern_off
-	uint16_t off = 0;
+	uint16_t reading = 0;
 	uint8_t dialect = 0;
 	bool valid = false;
 	bool live = false;
@@ -1404,12 +1404,22 @@ constexpr size_t kCacheEntries = 4;
 cache_entry g_cache[kCacheEntries];
 size_t g_cache_next = 0;
 
+// What a pattern is read by besides its dialect: the characters that are off, and
+// in the bit above them whether `[]` is a set (#510).
+uint16_t reading_now() noexcept {
+	static_assert(std::size(zsh_opt::kPatternNames) == 15);
+	const bool empty_sets = zsh_opt::shell_flags != nullptr &&
+	                        (*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::zshexpansion)) != 0;
+	return static_cast<uint16_t>(zsh_opt::patterns_off | (empty_sets ? 1u << 15 : 0u));
+}
+
 } // namespace
 
 const extended_pattern* extended_cached(std::string_view pattern, uint8_t dialect) noexcept {
+	const uint16_t reading = reading_now();
 	for (cache_entry& e : g_cache) {
 		if (e.live && e.dialect == dialect && e.key.size() == pattern.size() &&
-		    e.off == zsh_opt::patterns_off &&
+		    e.reading == reading &&
 		    (pattern.empty() || std::memcmp(e.key.data(), pattern.data(), pattern.size()) == 0))
 			return e.valid ? &e.program : nullptr;
 	}
@@ -1419,7 +1429,7 @@ const extended_pattern* extended_cached(std::string_view pattern, uint8_t dialec
 	if (!pattern.empty())
 		std::memcpy(e.key.data(), pattern.data(), pattern.size());
 	e.dialect = dialect;
-	e.off = zsh_opt::patterns_off;
+	e.reading = reading;
 	e.live = true;
 	std::string_view text{e.key.data(), e.key.size()};
 	if ((dialect & pattern_off) != 0) [[unlikely]] {

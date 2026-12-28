@@ -8266,13 +8266,21 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 		check_csh_null_glob(ex);
 	// zsh expands an EXTERNAL command's words in the child it forked, so nomatch
 	// there fails that command, status 1, and nothing is abandoned: `/bin/echo
-	// *.none; echo after` prints `after` in `zsh -f`, and `command` always names
-	// an external command. A builtin's or a function's words abort (#338).
+	// *.none; echo after` prints `after` in `zsh -f`, and so does a bad pattern,
+	// `/bin/echo [a`. `command` always names an external command. A builtin's or
+	// a function's words abort (#338).
 	// Not in bash, where failglob abandons the line whatever the command is.
-	if (named_before_failure && ex.unmatched_glob() &&
+	if (named_before_failure && ex.glob_failed() &&
 	    _state.opts().on(zsh_opt::opt::errorabort) &&
 	    !_state.opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
-		const std::string_view name = fields[0];
+		// Behind a `-` the command is the word after it, and `builtin` lets go
+		// before a `-` or a `command`.
+		size_t at = 0;
+		while (reads_modifiers() && at + 1 < fields.size() &&
+		       (fields[at] == "-" || (fields[at] == "builtin" &&
+		                              (fields[at + 1] == "-" || fields[at + 1] == "command"))))
+			++at;
+		const std::string_view name = fields[at];
 		if (name == "command" || (classify_builtin(_state, name) == builtin_kind::none &&
 		                          !_state.has_function(name))) {
 			_expansion_error = true;

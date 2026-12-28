@@ -3335,8 +3335,7 @@ int expander::literal_word_globs(const syntax::node& n, std::string_view text,
 	    _options.on(zsh_opt::opt::badpattern) && !_options.on(zsh_opt::opt::shglob) &&
 	    zsh_opt::patterns_off == 0) {
 		report_zsh({}, "bad pattern: %.*s", static_cast<int>(text.size()), text.data());
-		_zsh_error = true;
-		_fatal_error = true;
+		glob_fails();
 		return -1;
 	}
 	return (flags & syntax::flag_extended) != 0 && _options.on(zsh_opt::opt::extendedglob) ? 1
@@ -3436,8 +3435,7 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
 			if (refused != nullptr || (q.has_code && _runner == nullptr)) {
 				if (refused != nullptr)
 					report_zsh({}, refused, bad);
-				_zsh_error = true;
-				_fatal_error = true;
+				glob_fails();
 				return -1;
 			}
 			q.runner = _runner;
@@ -3457,8 +3455,7 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
 	if (!expand_pathnames(_blocks, walked, field, globbed, false, walk, dialect, qualifiers)) {
 		if (_options.on(zsh_opt::opt::badpattern) && glob_pattern_bad(walked, dialect)) {
 			report_zsh({}, "bad pattern: %.*s", static_cast<int>(field.size()), field.data());
-			_zsh_error = true;
-			_fatal_error = true;
+			glob_fails();
 			return -1;
 		}
 		globbed.push(field);
@@ -3489,8 +3486,7 @@ int expander::glob_zsh(std::string_view pattern, std::string_view field,
 				return 0;
 			}
 			report_zsh({}, "bad pattern: %.*s", static_cast<int>(field.size()), field.data());
-			_zsh_error = true;
-			_fatal_error = true;
+			glob_fails();
 			return -1;
 		}
 		if (report_unmatched) {
@@ -3591,7 +3587,7 @@ expansion_status expander::expand_condition_glob(std::string_view text,
 }
 
 void expander::report_no_match(std::string_view pattern) noexcept {
-	if (!_unmatched_glob) {
+	if (!_glob_failed) {
 		if (_options.on(zsh_opt::opt::basharrays))
 			report("no match: %.*s", static_cast<int>(pattern.size()), pattern.data());
 		else if (_options.on(zsh_opt::opt::zshdiagnostics))
@@ -3600,9 +3596,7 @@ void expander::report_no_match(std::string_view pattern) noexcept {
 		else
 			report("no matches found: %.*s", static_cast<int>(pattern.size()), pattern.data());
 	}
-	_unmatched_glob = true;
-	_zsh_error = true;
-	_fatal_error = true;
+	glob_fails();
 }
 
 void expander::report_csh_no_match() noexcept {
@@ -3610,9 +3604,7 @@ void expander::report_csh_no_match() noexcept {
 		report_zsh({}, "no match");
 	else
 		report("no match");
-	_unmatched_glob = true;
-	_zsh_error = true;
-	_fatal_error = true;
+	glob_fails();
 }
 
 // Arithmetic that would not evaluate. POSIX 2.8.1 makes it an EXPANSION ERROR,

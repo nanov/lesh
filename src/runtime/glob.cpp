@@ -1376,6 +1376,8 @@ const char* parse_glob_qualifiers(tl::arena_blocks& blocks, std::string_view tex
 			continue;
 		}
 		case '[': {
+			if (i < text.size() && text[i] == ']')
+				return "bad math expression: empty string";
 			if (!number(q.first)) {
 				bad = c;
 				return kUnknown;

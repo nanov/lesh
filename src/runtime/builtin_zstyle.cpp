@@ -45,13 +45,12 @@ constexpr std::string_view kWho{"zstyle"};
 					return false;
 				break;
 			case '[': {
-				std::size_t end = i + 1;
-				if (end < pattern.size() && (pattern[end] == '!' || pattern[end] == '^'))
-					++end;
-				end = pattern.find(']', end + 1);
-				if (end == std::string_view::npos)
+				std::size_t past = i;
+				bool closed = true;
+				std::ignore = pattern_detail::bracket(pattern, past, 0, closed);
+				if (!closed)
 					return false;
-				i = end;
+				i = past - 1;
 				break;
 			}
 			default: break;

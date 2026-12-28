@@ -626,9 +626,10 @@ public:
 	// so a redirection target or an assignment right-hand side would otherwise
 	// swallow the error the caller has to act on.
 	[[nodiscard]] bool fatal_error() const noexcept { return _fatal_error; }
-	// The fatal error was zsh's nomatch (#338): a pattern matched nothing, and
-	// it was reported. The executor answers it with zsh's error abort.
-	[[nodiscard]] bool unmatched_glob() const noexcept { return _unmatched_glob; }
+	// The fatal error was a glob's (#338, #510): a pattern that matched nothing,
+	// or one zsh calls bad, and it was reported. The executor answers it with
+	// zsh's error abort, or with an external command's status 1.
+	[[nodiscard]] bool glob_failed() const noexcept { return _glob_failed; }
 	// A failure zsh makes its error abort, status 1: nomatch, or an `=cmd`
 	// naming no command (#342).
 	[[nodiscard]] bool zsh_error() const noexcept {
@@ -913,7 +914,8 @@ private:
 	// pattern, rematchquoteliteral for `=~`, ignorebraces for brace expansion.
 	zsh_opt::option_flags _options;
 	bool _fatal_error = false;
-	bool _unmatched_glob = false;
+	bool _glob_failed = false;
+	void glob_fails() noexcept { _glob_failed = _zsh_error = _fatal_error = true; }
 	bool _zsh_error = false;
 	// The zsh error was `${x?}`'s, which exits a script rather than abort to
 	// the nearest `eval`.

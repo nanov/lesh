@@ -663,6 +663,12 @@ private:
 	// itself, and running it there with the pipe on fd 0.
 	[[nodiscard]] bool last_stage_in_shell(const syntax::tree& t, syntax::node_index stage) const;
 	enum class stage_place : uint8_t { process, shell, layer };
+	// Whether a stage is placed by the word past `noglob` and `-`: the presets
+	// with zsh's expansion. The ksh preset takes the two off as well, and places
+	// the stage by the word it begins with.
+	[[nodiscard]] bool reads_modifiers() const noexcept {
+		return _state.opts().on(zsh_opt::opt::zshexpansion);
+	}
 	[[nodiscard]] stage_place last_stage_place(const syntax::tree& t, syntax::node_index stage) const;
 	[[nodiscard]] bool reads_only_the_pipe(const syntax::tree& t, syntax::node_index n) const;
 	int run_last_stage_in_shell(const syntax::tree& t, syntax::node_index stage, int input_fd,

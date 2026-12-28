@@ -193,6 +193,27 @@ byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned ch
 	return e;
 }
 
+// A bracket that did not close, the one opening at `at`: a literal `[` - except
+// for zsh's `[]` and `[!]` (#510), where a `]` right after the `[` or the `!` with
+// no other one after it does close the set. That holds nothing or, negated, every
+// character. Answers for match_byte_bracket and match_char_bracket.
+[[gnu::cold, gnu::noinline]] bool unclosed_bracket(std::string_view pattern, size_t& at,
+                                                   bool negated, bool& well_formed) noexcept {
+	const size_t close = at + 1 + (negated ? 1 : 0);
+	well_formed = zsh_opt::shell_flags != nullptr &&
+	              (*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::zshexpansion)) != 0 &&
+	              pattern.substr(close, 1) == "]";
+	for (size_t i = close + 1; well_formed && i < pattern.size(); ++i) {
+		if (pattern[i] == '\\')
+			++i;
+		else if (pattern[i] == ']')
+			well_formed = false;
+	}
+	if (well_formed)
+		at = close + 1;
+	return well_formed && negated;
+}
+
 // Matches a bracket expression starting at pattern[0] == '['.
 //
 // Returns whether it matched, and advances `pattern_at` past the closing ']'.
@@ -214,20 +235,16 @@ byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned ch
 	bool matched = false;
 	bool first = true;
 	for (;;) {
-		if (at >= pattern.size()) {
-			well_formed = false;  // no closing ']': the '[' was literal after all
-			return false;
-		}
+		if (at >= pattern.size())
+			return unclosed_bracket(pattern, pattern_at, negated, well_formed);
 		// A ']' immediately after '[' or '[!' is a literal ']', not the terminator.
 		if (pattern[at] == ']' && !first)
 			break;
 		first = false;
 
 		const byte_element low = read_byte_element(pattern, at, subject);
-		if (!low.well_formed) {
-			well_formed = false;
-			return false;
-		}
+		if (!low.well_formed)
+			return unclosed_bracket(pattern, pattern_at, negated, well_formed);
 		if (low.is_class) {
 			// A class is a set, so it never bounds a range: a `-` after one is an
 			// ordinary character, which is the reading POSIX's "undefined" leaves
@@ -242,10 +259,8 @@ byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned ch
 		if (at + 1 < pattern.size() && pattern[at] == '-' && pattern[at + 1] != ']') {
 			size_t after = at + 1;
 			const byte_element high = read_byte_element(pattern, after, subject);
-			if (!high.well_formed || high.is_class) {
-				well_formed = false;
-				return false;
-			}
+			if (!high.well_formed || high.is_class)
+				return unclosed_bracket(pattern, pattern_at, negated, well_formed);
 			at = after;
 			if (c >= low.value && c <= high.value)
 				matched = true;
@@ -445,19 +460,15 @@ bool match_char_bracket(std::string_view pattern, size_t& pattern_at, char32_t c
 	bool matched = false;
 	bool first = true;
 	for (;;) {
-		if (at >= pattern.size()) {
-			well_formed = false;
-			return false;
-		}
+		if (at >= pattern.size())
+			return unclosed_bracket(pattern, pattern_at, negated, well_formed);
 		if (pattern[at] == ']' && !first)
 			break;
 		first = false;
 
 		const char_element low = read_char_element(pattern, at, c);
-		if (!low.well_formed) {
-			well_formed = false;
-			return false;
-		}
+		if (!low.well_formed)
+			return unclosed_bracket(pattern, pattern_at, negated, well_formed);
 		if (low.is_class) {
 			matched = matched || low.matched;
 			continue;
@@ -465,10 +476,8 @@ bool match_char_bracket(std::string_view pattern, size_t& pattern_at, char32_t c
 		if (at + 1 < pattern.size() && pattern[at] == '-' && pattern[at + 1] != ']') {
 			size_t after = at + 1;
 			const char_element high = read_char_element(pattern, after, c);
-			if (!high.well_formed || high.is_class) {
-				well_formed = false;
-				return false;
-			}
+			if (!high.well_formed || high.is_class)
+				return unclosed_bracket(pattern, pattern_at, negated, well_formed);
 			at = after;
 			if (c >= low.value && c <= high.value)
 				matched = true;
