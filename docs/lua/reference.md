@@ -2339,8 +2339,10 @@ raises "interrupted", so a `pcall` cannot keep the loop alive, and nothing is
 printed. A builtin's status is 130 and the rest of the line does not run. A key
 binding is abandoned and the line you were typing stays. A `preexec` hook takes
 the command with it. Programs and reads inside Lua answer Ctrl-C themselves:
-`lesh.run` returns, and `io.read` raises. It does not stop one long call into C or
-a `__gc` function.
+`lesh.run` returns, and `io.read` raises. `lesh.cmd` returns as well, and the Lua
+around it then has the same 100,000 instructions; a `lesh.cmd` or `lesh.source`
+called in them runs nothing and leaves 130 in `$?`. Ctrl-C does not stop one long call
+into C or a `__gc` function.
 
 ## `lesh.api` — the C ABI, one function per verb
 

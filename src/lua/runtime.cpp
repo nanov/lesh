@@ -26,6 +26,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
@@ -150,13 +151,33 @@ void note_loaded(lua_State* L) {
 	lua_pop(L, 1);
 }
 
-int replay_modes(lua_State* L) {
-	const int n = static_cast<int>(lua_objlen(L, 1));
-	for (int i = 1; i <= n; ++i) {
+// `runtime::loaded` and `load_over` allocate, so where no Lua is below them they
+// run in a protected call of these. Both are made with the state: pushing a new
+// C function could raise as well.
+int mark_loaded(lua_State* L) {
+	static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)))->loaded(L);
+	return 0;
+}
+
+int lift_marks(lua_State* L) {
+	lua_getfield(L, LUA_REGISTRYINDEX, kLoaded);
+	if (!lua_istable(L, 1))
+		return 0;
+	const int noted = static_cast<int>(lua_objlen(L, 1));
+	for (int i = 1; i <= noted; ++i) {
+		lua_rawgeti(L, 1, i);
+		if (lua_isfunction(L, -1))
+			(void)luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_ON);
+		lua_pop(L, 1);
+	}
+	lua_pushnil(L);
+	lua_setfield(L, LUA_REGISTRYINDEX, kLoaded);
+	// The user's own calls over them, in their order.
+	for (int i = 1; i <= noted; ++i) {
 		lua_rawgeti(L, 1, i);
 		if (lua_istable(L, -1)) {
 			for (int at = 1; at <= 3; ++at)
-				lua_rawgeti(L, 1 + 1, at);
+				lua_rawgeti(L, 2, at);
 			lua_call(L, 2, 0);
 		}
 		lua_settop(L, 1);
@@ -372,6 +393,12 @@ lua_State* runtime::state() {
 		mark_stock_loaders(L, *this);
 	(void)luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | (g_jit_engine ? LUAJIT_MODE_ON : LUAJIT_MODE_OFF));
 
+	lua_pushlightuserdata(L, this);
+	lua_pushcclosure(L, &mark_loaded, 1);
+	_mark_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	lua_pushcfunction(L, &lift_marks);
+	_lift_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+
 	// The cache's door to stripping, taken before user code can replace it.
 	lua_getglobal(L, "string");
 	lua_getfield(L, -1, "dump");
@@ -411,22 +438,9 @@ void runtime::load_over() noexcept {
 	lua_State* const L = _L;
 	if (!g_jit_engine || _bindings->in_config())
 		return;
-	const int top = lua_gettop(L);
-	lua_pushcfunction(L, &replay_modes);
-	lua_getfield(L, LUA_REGISTRYINDEX, kLoaded);
-	if (lua_istable(L, -1)) {
-		const int n = static_cast<int>(lua_objlen(L, -1));
-		for (int i = 1; i <= n; ++i) {
-			lua_rawgeti(L, -1, i);
-			if (lua_isfunction(L, -1))
-				(void)luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_ON);
-			lua_pop(L, 1);
-		}
-		lua_pushnil(L);
-		lua_setfield(L, LUA_REGISTRYINDEX, kLoaded);
-		(void)protected_call(L, 1, 0);
-	}
-	lua_settop(L, top);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, _lift_ref);
+	if (protected_call(L, 0, 0) != 0)
+		lua_pop(L, 1);
 }
 
 bool runtime::call_loaded(int load_status, std::string_view chunkname) {
@@ -437,8 +451,13 @@ bool runtime::call_loaded(int load_status, std::string_view chunkname) {
 			// asks before it agrees to anything. A job it starts belongs to the
 			// session (scope 0).
 			const entered in{*_bindings, entry::config};
-			loaded(L);
-			load_status = protected_call(L, 0, 0);
+			lua_rawgeti(L, LUA_REGISTRYINDEX, _mark_ref);
+			lua_pushvalue(L, -2);
+			load_status = protected_call(L, 1, 0);
+			if (load_status == 0)
+				load_status = protected_call(L, 0, 0);
+			else
+				lua_remove(L, -2);
 		}
 		load_over();
 		if (load_status == 0) {
@@ -480,8 +499,10 @@ bool runtime::run_init() {
 int runtime::run_command(std::string_view source) noexcept {
 	const no_raise phase_two;
 	lesh::runtime::want_stdin();
-	const lua_waiting wait;
-	const int status = _executor.run_eval(source);
+	lua_waiting wait;
+	const int status = wait.refused() ? 128 + SIGINT : _executor.run_eval(source);
+	if (_executor.line_given_up())
+		wait.given_up();
 	_state.set_last_status(status);
 	return status;
 }
@@ -513,8 +534,15 @@ bool runtime::source_file(std::string_view path, tl::small_string& error) noexce
 	}
 	int status = 0;
 	lesh::runtime::want_stdin();
-	const lua_waiting wait;
-	if (_executor.run_named_file(file, status))
+	lua_waiting wait;
+	if (wait.refused()) {
+		_state.set_last_status(128 + SIGINT);
+		return true;
+	}
+	const bool ran = _executor.run_named_file(file, status);
+	if (_executor.line_given_up())
+		wait.given_up();
+	if (ran)
 		return true;
 	error = file + ": stopped by an error";
 	return false;

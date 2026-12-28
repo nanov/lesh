@@ -267,6 +267,11 @@ struct loop_home {
 			  say('spin')
 			  while true do pcall(lesh.run, { 'sleep', '30' }) end
 			end)
+			lesh.builtin('inner', function() for i = 1, 1000 do end end)
+			lesh.builtin('commands', function()
+			  say('spin')
+			  while true do pcall(lesh.cmd, lesh.var.command) end
+			end)
 			lesh.builtin('hooked', function()
 			  lesh.on(lesh.var.where, function()
 			    if lesh.var.once == '1' then lesh.var.once = '' say('spin') spin() end
@@ -286,7 +291,8 @@ TEST(LuaLoopPty, CtrlCEndsABuiltin) {
 		SCOPED_TRACE(mode == nullptr ? "fiber" : mode);
 		shell_on_a_pty shell{home.dir.dir(), mode};
 		int n = 0;
-		for (const std::string line : {"spin", "off", "stubborn", "co", "runs", "x=$(spin >&2)", "(spin)"}) {
+		for (const std::string line : {"spin", "off", "stubborn", "co", "runs", "command='sleep 30'; commands",
+		                               "command=inner; commands", "command='sh -c :'; commands", "x=$(spin >&2)", "(spin)"}) {
 			SCOPED_TRACE(line);
 			ASSERT_TRUE(shell.run(line + "; echo not''-reached", "spinning ")) << shell.seen();
 			ASSERT_TRUE(shell.editing(false)) << shell.seen();

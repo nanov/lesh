@@ -204,6 +204,8 @@ private:
 	lesh::runtime::tree_walking_executor& _executor;
 	locations _where;
 	lua_State* _L = nullptr;
+	int _mark_ref = 0;  // `loaded` and `load_over` as Lua functions
+	int _lift_ref = 0;
 	lesh_registry* _registry = nullptr;
 	binding_host* _host = nullptr;
 	const prompt_abi* _prompt = nullptr;

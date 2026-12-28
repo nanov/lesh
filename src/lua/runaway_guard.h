@@ -35,6 +35,8 @@ struct guarded_slice {
 	bool timed = false;
 	bool expired = false;
 	bool stopped = false;
+	// Watched by a hook that stays, for want of a tick.
+	bool polled = false;
 };
 
 // Between these two, Lua on `L`'s state that runs past `slice.budget` of the
@@ -42,7 +44,12 @@ struct guarded_slice {
 // `guard_disarm` answers whether it did. Not nested: `guard_arm` answers false
 // and guards nothing while another slice is armed.
 bool guard_arm(lua_State* L, guarded_slice& slice) noexcept;
-bool guard_disarm(lua_State* L, guarded_slice& slice) noexcept;
+bool guard_disarm(guarded_slice& slice) noexcept;
+
+#ifndef NDEBUG
+// Tests only: called between the writes a signal could come between.
+extern void (*g_guard_seam)();
+#endif
 
 // THE LUA OF ONE ENTRY RUNS, and Ctrl-C stops it: `interrupted` is raised, and
 // again at every instruction, so no `pcall` keeps it, until the entry returns.
@@ -68,7 +75,7 @@ private:
 };
 
 // SHELL CODE, A PROGRAM OR A READ RUNS INSIDE THE ENTRY, and Ctrl-C is theirs
-// to answer. One they left pending is the Lua's from there on, with its grace:
+// to answer. After one that ended them the Lua has its grace and ends too:
 // a loop around `lesh.run` ends at the second one cut.
 class lua_waiting {
 public:
@@ -77,9 +84,17 @@ public:
 	lua_waiting(const lua_waiting&) = delete;
 	lua_waiting& operator=(const lua_waiting&) = delete;
 
+	// Ctrl-C came before it: the Lua ends at once, and shell code that did start
+	// would run to its end first.
+	[[nodiscard]] bool refused() const noexcept { return _was_asked; }
+	// The shell code took a Ctrl-C itself, and the line around it ends.
+	void given_up() noexcept { _given_up = true; }
+
 private:
 	void (*_outer)() noexcept;
 	bool _was_pending;
+	bool _was_asked;
+	bool _given_up = false;
 };
 
 } // namespace lesh::lua

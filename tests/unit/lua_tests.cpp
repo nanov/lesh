@@ -1,5 +1,7 @@
 #include "lua/cache.h"
+#include "lua/key_bindings.h"
 #include "lua/locations.h"
+#include "lua/runaway_guard.h"
 #include "lua/runtime.h"
 #include "runtime/abi.h"
 #include "runtime/builtins.h"
@@ -11,6 +13,13 @@
 
 #include <gtest/gtest.h>
 
+extern "C" {
+#include "lauxlib.h"
+#include "lua.h"
+}
+
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
@@ -214,6 +223,168 @@ TEST_F(LuaRuntime, WhatACallbackRunsIsCompiled) {
 	EXPECT_EQ(traces("child"), 0);
 	EXPECT_EQ(traces("inner"), 0);
 }
+
+// Marking a chunk allocates, below no Lua: an allocation that fails there is the
+// load's error, and not a panic that ends the shell.
+TEST_F(LuaRuntime, ALoadThatRunsOutOfMemoryIsAnError) {
+	lesh::lua::runtime lua{state, executor, where()};
+	lua.set_reporting(false);
+	ASSERT_TRUE(lua.run_string("x = 0", "t"));
+	struct failing {
+		lua_Alloc real;
+		void* data;
+		int left;
+	} at{nullptr, nullptr, 0};
+	at.real = lua_getallocf(lua.lua(), &at.data);
+	const lua_Alloc fails = [](void* ud, void* block, std::size_t had, std::size_t want) -> void* {
+		auto& self = *static_cast<failing*>(ud);
+		if (want > had && --self.left == 0)
+			return nullptr;
+		return self.real(self.data, block, had, want);
+	};
+	int refused = 0;
+	for (int nth = 1; nth < 200; ++nth) {
+		at.left = nth;
+		lua_setallocf(lua.lua(), fails, &at);
+		const bool ran = lua.run_string("local function f() end x = x + 1", "t");
+		lua_setallocf(lua.lua(), at.real, at.data);
+		refused += static_cast<int>(!ran);
+		if (at.left > 0)
+			break;
+	}
+	EXPECT_GT(refused, 5);
+	EXPECT_TRUE(lua.run_string("assert(x > 0)", "t")) << lua.last_error();
+}
+
+// --- stopping Lua (#423) ---------------------------------------------------------
+
+class LuaGuard : public lua_fixture {
+protected:
+	LuaGuard() { lua.set_reporting(false); }
+	bool run(std::string_view code) { return lua.run_string(code, "t"); }
+
+	lesh::lua::runtime lua{state, executor, where()};
+};
+
+// Nothing a reactor or a provider may call enters Lua again (context.h refuses
+// what would), but the slice does not rest on that: an entry inside that ends
+// after the slice has expired does not take the hook away.
+TEST_F(LuaGuard, AnEntryInsideAnExpiredSliceLeavesItsHook) {
+	lua_State* const L = lua.lua();
+	lua_pushlightuserdata(L, &lua);
+	lua_pushcclosure(L, [](lua_State* at) -> int {
+		(void)static_cast<lesh::lua::runtime*>(lua_touserdata(at, lua_upvalueindex(1)))
+			->run_string("local t = os.clock() while os.clock() - t < 0.03 do end", "inner");
+		return 0;
+	}, 1);
+	lua_setglobal(L, "inner");
+	ASSERT_EQ(luaL_loadstring(L, "calls = 0 for i = 1, 20 do calls = calls + 1 inner() end"), 0);
+	lesh::lua::guarded_slice slice{std::chrono::milliseconds{5}, "ran %d ms"};
+	ASSERT_TRUE(lesh::lua::guard_arm(L, slice));
+	EXPECT_NE(lua_pcall(L, 0, 0, 0), 0);
+	EXPECT_TRUE(lesh::lua::guard_disarm(slice));
+	lua_settop(L, 0);
+	EXPECT_TRUE(run("assert(calls == 1, calls) assert(debug.gethook() == nil)")) << lua.last_error();
+}
+
+#ifndef NDEBUG
+
+// SIGINT and SIGPROF at every point between two writes of the guard, and at the
+// points of each other's handlers.
+class signals_at {
+public:
+	signals_at(int first, int nth, int second, int after) {
+		_signo[0] = first;
+		_signo[1] = second;
+		_left[0] = nth;
+		_left[1] = after;
+		_at = 0;
+		lesh::lua::g_guard_seam = &here;
+	}
+	~signals_at() { lesh::lua::g_guard_seam = nullptr; }
+	signals_at(const signals_at&) = delete;
+	signals_at& operator=(const signals_at&) = delete;
+	[[nodiscard]] static bool first_raised() { return _at > 0; }
+
+private:
+	static void here() {
+		if (_at > 1 || --_left[_at] > 0)
+			return;
+		const int signo = _signo[_at++];
+		struct sigaction now {};
+		if (::sigaction(signo, nullptr, &now) == 0 && now.sa_handler != SIG_DFL)
+			(void)::raise(signo);
+	}
+	static inline int _signo[2];
+	static inline int _left[2];
+	static inline int _at = 2;
+};
+
+class key_host final : public lesh::lua::binding_host {
+public:
+	[[nodiscard]] bool kitty_keyboard() const noexcept override { return true; }
+	[[nodiscard]] bool interrupt_is_a_key() const noexcept override { return true; }
+	void send_interrupts() noexcept override { ++asked; }
+	void binding_suspended() noexcept override {}
+	int asked = 0;
+};
+
+TEST_F(LuaGuard, ASignalBetweenAnyTwoWritesLeavesNoHook) {
+	key_host host;
+	ASSERT_TRUE(run("lesh.cmd('trap : INT')\n"
+	                "function burn(s) local t = os.clock() while os.clock() - t < s do end end"))
+		<< lua.last_error();
+	const auto slice_around = [&](std::string_view code) {
+		lesh::lua::guarded_slice slice{std::chrono::milliseconds{1}, "ran %d ms"};
+		(void)lesh::lua::guard_arm(lua.lua(), slice);
+		(void)run(code);
+		(void)lesh::lua::guard_disarm(slice);
+	};
+	struct scenario {
+		const char* name;
+		bool kitty;
+		bool trapped;
+		bool slice;
+		const char* code;
+	};
+	for (const scenario& one : {
+		     scenario{"entry", false, false, false, "burn(0.0005)"},
+		     scenario{"keyboard", true, false, false, "burn(0.03)"},
+		     scenario{"slice", false, false, true, "burn(0.012)"},
+		     scenario{"slice in time", false, false, true, "burn(0)"},
+		     scenario{"slice and keyboard", true, false, true, "burn(0.012)"},
+		     scenario{"polled slice", false, true, true, "burn(0.003)"},
+		     scenario{"wait", false, false, false, "burn(0) lesh.cmd(':') burn(0) lesh.cmd(':')"},
+	     }) {
+		SCOPED_TRACE(one.name);
+		ASSERT_TRUE(run(one.trapped ? "lesh.cmd('trap : PROF')" : "lesh.cmd('trap - PROF')"));
+		lua.attach_editor(nullptr, one.kitty ? &host : nullptr);
+		for (const int first : {SIGINT, SIGPROF}) {
+			for (int after = 1; after <= 4; ++after) {
+				for (int nth = 1; nth < 200; ++nth) {
+					{
+						const signals_at at{first, nth, first == SIGINT ? SIGPROF : SIGINT, after};
+						if (one.slice)
+							slice_around(one.code);
+						else
+							(void)run(one.code);
+						if (!signals_at::first_raised())
+							break;
+					}
+					state.signals().discard_pending(SIGINT);
+					ASSERT_TRUE(run("assert(debug.gethook() == nil) for i = 1, 150000 do end"))
+						<< "signal " << first << " at " << nth << ", the other " << after
+						<< " later: " << lua.last_error();
+				}
+			}
+		}
+	}
+	EXPECT_GT(host.asked, 0);
+	lua.attach_editor(nullptr, nullptr);
+	EXPECT_TRUE(run("lesh.cmd('trap - PROF INT')"));
+}
+
+#endif
 
 TEST_F(LuaRuntime, LeshJitIsTheIdentityAndRefusesACFunction) {
 	lesh::lua::runtime lua{state, executor, where()};

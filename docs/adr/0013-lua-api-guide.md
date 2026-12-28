@@ -304,6 +304,8 @@ one, 5.6 interpreted, 0.9 compiled), so the hook is set only when Lua is to stop
   then every instruction raises until the callback returns. A `pcall` cannot keep
   it. A builtin's status is 130 and the rest of the line is dropped; a key binding
   is abandoned and the line stays; a `preexec` hook takes the command with it.
+  Shell code that took the Ctrl-C (`lesh.cmd`) counts too, and once it has come
+  no more shell code starts: a loop around `lesh.cmd('sleep 30')` would sleep on.
 - A deadline: a one-shot CPU timer (`ITIMER_PROF`, 5 ms) looks at the slice's
   budget, so a slice is stopped at the first tick past it. It is armed only while
   a slice runs, never in an idle shell, and is stopped before an `exec` in place,

@@ -504,7 +504,7 @@ bool completion_providers::call_function(record& one, int fn_ref, void* call,
 		rc = protected_call(L, 1, 1);
 		cut = lua_running::interrupted();
 	}
-	const bool stopped = pause && guard_disarm(L, slice);
+	const bool stopped = pause && guard_disarm(slice);
 	one.slow = stopped || tl::steady_clock::now() - started > kPauseWall;
 	bool answered = false;
 	if (stopped) {
