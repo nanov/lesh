@@ -801,8 +801,12 @@ TEST_F(LeshniciUtilitiesTest, TheLongFormatDropsAColumnForMinusGAndMinusOAndNumb
 	const std::string no_owner = capture("ls -g " + file);
 	const std::string no_group = capture("ls -o " + file);
 
-	const std::string uid = std::to_string(static_cast<long long>(::geteuid()));
-	const std::string gid = std::to_string(static_cast<long long>(::getegid()));
+	// The file's own: on macOS a new file takes its folder's group, which under
+	// /tmp is not the process's.
+	struct stat info{};
+	ASSERT_EQ(::stat(file.c_str(), &info), 0);
+	const std::string uid = std::to_string(static_cast<long long>(info.st_uid));
+	const std::string gid = std::to_string(static_cast<long long>(info.st_gid));
 	EXPECT_NE(numeric.find(" " + uid + " " + gid + " "), std::string::npos) << numeric;
 	// Dropping a column shortens the row by exactly that column and its space.
 	EXPECT_LT(no_owner.size(), owner.size()) << owner << no_owner;
