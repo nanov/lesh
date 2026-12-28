@@ -1234,6 +1234,7 @@ add_executable(lesh_tests
 	tests/unit/pipeline_lane_tests.cpp
 	tests/unit/pipeline_status_tests.cpp
 	tests/unit/env_file_tests.cpp
+	tests/unit/path_builtin_tests.cpp
 	tests/unit/last_in_place_tests.cpp
 	tests/unit/stack_room_tests.cpp
 	tests/unit/script_host_tests.cpp
