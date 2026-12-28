@@ -1246,6 +1246,14 @@ struct marked_repository {
 	~marked_repository() { ::close(gate); }
 	// One `git status` goes on.
 	void open_the_gate() const { EXPECT_EQ(::write(gate, "go\n", 3), 3); }
+	// It has gone through. One that the next line kills in front of the open gate would
+	// leave it open for the question after.
+	void wait_until_through() const {
+		int left = 1;
+		for (int i = 0; i < 2000 && ::ioctl(gate, FIONREAD, &left) == 0 && left > 0; ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds{5});
+		EXPECT_EQ(left, 0);
+	}
 	[[nodiscard]] std::size_t asked() const {
 		std::ifstream in{home.path() + "/asked"};
 		return static_cast<std::size_t>(std::count(std::istreambuf_iterator<char>{in}, {}, '\n'));
@@ -1300,12 +1308,14 @@ TEST(UiPtyGitMarks, TheMarkComesWhileTypingAndGoesAfterACommit) {
 		shell.type("for i in 1 2\rdo echo v$i\r");
 		ASSERT_TRUE(shell.wait_for_uncoloured("more>")) << shell.seen();
 		in.open_the_gate();
+		in.wait_until_through();
 		shell.type("done\r");
 		ASSERT_TRUE(shell.wait_for("v2")) << shell.seen();
 		ASSERT_TRUE(in.wait_until_asked(shell, 4)) << shell.seen();
 
 		// And with a list open.
 		in.open_the_gate();
+		in.wait_until_through();
 		shell.drain_for(std::chrono::milliseconds{50});
 		shell.type("git commit -qam two\r");
 		ASSERT_TRUE(in.wait_until_asked(shell, 5)) << shell.seen();
