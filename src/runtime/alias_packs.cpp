@@ -42,7 +42,7 @@ gbD=git branch --delete --force
 gbm=git branch --move
 gbnm=git branch --no-merged
 gbr=git branch --remotes
-gbg=git branch -vv | grep ": gone\]"
+gbg=LC_ALL=C git branch -vv | grep ": gone\]"
 gbgd=git for-each-ref --format="%(if:equals=[gone])%(upstream:track)%(then)%(refname:short)%(end)" refs/heads | grep . | xargs git branch --delete
 gbgD=git for-each-ref --format="%(if:equals=[gone])%(upstream:track)%(then)%(refname:short)%(end)" refs/heads | grep . | xargs git branch --delete --force
 ggsup=git branch --set-upstream-to="origin/$(git_current_branch)"

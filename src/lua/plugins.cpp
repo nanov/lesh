@@ -24,19 +24,25 @@ namespace packs = ::lesh::runtime::alias_packs;
 
 constexpr const char* kExample = "as in lesh.plugins{ \"git\", docker = { except = { \"dr\" } } }";
 
-// `name` is none of `count` names: the message is pushed, with the nearest one and
-// all of them. `each(i)` is a name, or empty for one that is not a choice.
+// `name` is none of `count` names. ONE LINE OF ABOUT 200 BYTES, whatever it is about:
+// with a near name the message says that one alone, else all of them where they are
+// few, else that `lists` prints them. `each(i)` is a name, or empty for one that is
+// not a choice.
+constexpr std::size_t kFew = 100;
 template <typename Each>
 [[noreturn]] void raise_unknown(lua_State* L, const char* what, std::string_view name,
-                                std::size_t count, Each each) {
+                                const char* lists, std::size_t count, Each each) {
 	std::string_view near;
 	std::size_t best = 3;  // as the prelude's hints
+	std::size_t all = 0;
 	for (std::size_t i = 0; i < count; ++i)
-		if (const std::string_view one = each(i); !one.empty())
+		if (const std::string_view one = each(i); !one.empty()) {
+			all += one.size() + 2;
 			if (const std::size_t d = tl::edit_distance(name, one); d < best) {
 				best = d;
 				near = one;
 			}
+		}
 	luaL_Buffer b;
 	luaL_buffinit(L, &b);
 	luaL_addstring(&b, "lesh.plugins: ");
@@ -48,16 +54,19 @@ template <typename Each>
 		luaL_addstring(&b, " (did you mean '");
 		luaL_addlstring(&b, near.data(), near.size());
 		luaL_addstring(&b, "'?)");
+	} else if (all > kFew) {
+		luaL_addstring(&b, "; `");
+		luaL_addstring(&b, lists);
+		luaL_addstring(&b, "` lists them");
+	} else {
+		const char* before = "; there are: ";
+		for (std::size_t i = 0; i < count; ++i)
+			if (const std::string_view one = each(i); !one.empty()) {
+				luaL_addstring(&b, before);
+				before = ", ";
+				luaL_addlstring(&b, one.data(), one.size());
+			}
 	}
-	luaL_addstring(&b, "; there are: ");
-	bool first = true;
-	for (std::size_t i = 0; i < count; ++i)
-		if (const std::string_view one = each(i); !one.empty()) {
-			if (!first)
-				luaL_addstring(&b, ", ");
-			first = false;
-			luaL_addlstring(&b, one.data(), one.size());
-		}
 	luaL_pushresult(&b);
 	raise_at_user(L, lua_tostring(L, -1));
 }
@@ -68,7 +77,8 @@ std::size_t pack_of(lua_State* L, int at) {
 	const std::string_view name{text, length};
 	const std::size_t pack = packs::pack_named(name);
 	if (pack == packs::kNone)
-		raise_unknown(L, "no pack", name, packs::kPacks, [](std::size_t i) { return packs::pack(i).name; });
+		raise_unknown(L, "no pack", name, "leshper plugins", packs::kPacks,
+		              [](std::size_t i) { return packs::pack(i).name; });
 	return pack;
 }
 
@@ -90,10 +100,12 @@ void read_except(lua_State* L, std::size_t pack, ::lesh::runtime::shell_state* s
 		const std::size_t row = packs::find(alias);
 		if (row == packs::kNone || packs::row(row).pack != pack) {
 			lua_pushfstring(L, "%s: except: no alias", name);
-			raise_unknown(L, lua_tostring(L, -1), alias, packs::rows(), [pack](std::size_t i) {
-				const packs::row_info one = packs::row(i);
-				return one.pack == pack ? one.name : std::string_view{};
-			});
+			lua_pushfstring(L, "leshper plugins %s", name);
+			raise_unknown(L, lua_tostring(L, -2), alias, lua_tostring(L, -1), packs::rows(),
+			              [pack](std::size_t i) {
+				              const packs::row_info one = packs::row(i);
+				              return one.pack == pack ? one.name : std::string_view{};
+			              });
 		}
 		if (shell != nullptr)
 			shell->hide_pack_row(row);
@@ -124,7 +136,7 @@ packs::pack_set read_packs(lua_State* L, ::lesh::runtime::shell_state* shell) {
 				std::size_t length = 0;
 				const char* const field = lua_tolstring(L, -2, &length);
 				if (std::string_view{field, length} != "except")
-					raise_unknown(L, "no field", {field, length}, 1,
+					raise_unknown(L, "no field", {field, length}, "", 1,
 					              [](std::size_t) { return std::string_view{"except"}; });
 				read_except(L, pack, shell);
 			}

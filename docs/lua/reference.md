@@ -42,7 +42,7 @@ digits and underscores.
 | `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277, `9` since #316, `10` since #486, `11` since #519) |
 | `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
 | `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config; each trigger costs what one binding, builtin or hook of its kind costs until it fires | raises on a bad spec (no trigger, a bad key, an unknown event with did-you-mean, a core builtin's name as a command), or when called after config time; an unknown field warns | available |
-| `lesh.plugins` | `lesh.plugins{ "git", docker = { except = { "dr" } } }` | config, one crossing; no alias is made | raises on an unknown pack, an unknown alias in `except` (both list what there is, with did-you-mean) and a value of the wrong type, before anything applies | available (since `api = 11`). See [alias packs](#leshplugins-alias-packs). |
+| `lesh.plugins` | `lesh.plugins{ "git", docker = { except = { "dr" } } }` | config, one crossing; no alias is made | raises on an unknown pack, an unknown alias in `except` (both with did-you-mean, else with what there is) and a value of the wrong type, before anything applies | available (since `api = 11`). See [alias packs](#leshplugins-alias-packs). |
 | `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` (`"init.lua:12: msg"`) when the file raised or is missing; every table is then as it was before the reload. Raises while a config is loading, in a prompt module and in a reactor. | available |
 | `lesh.banner` | `lesh.banner()` prints the banner; `lesh.banner.text() -> string` returns the same bytes | one write to stdout; `text()` builds one Lua string | none | available. The function `lesh --banner` calls: truecolor where `COLORTERM` says so, the nearest 256 colours otherwise, plain under `NO_COLOR`, a dumb or unset `TERM`, or when stdout is not a terminal. Call `lesh.banner()` in init.lua to show it at startup. |
 
@@ -1638,7 +1638,7 @@ A function of yours with one of these names is used instead, by the aliases too.
 | `gbD` | `git branch --delete --force` |
 | `gba` | `git branch --all` |
 | `gbd` | `git branch --delete` |
-| `gbg` | `git branch -vv \| grep ": gone\]"` |
+| `gbg` | `LC_ALL=C git branch -vv \| grep ": gone\]"` |
 | `gbgD` | `git for-each-ref --format="%(if:equals=[gone])%(upstream:track)%(then)%(refname:short)%(end)" refs/heads \| grep . \| xargs git branch --delete --force` |
 | `gbgd` | `git for-each-ref --format="%(if:equals=[gone])%(upstream:track)%(then)%(refname:short)%(end)" refs/heads \| grep . \| xargs git branch --delete` |
 | `gbl` | `git blame -w` |

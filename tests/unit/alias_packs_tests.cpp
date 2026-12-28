@@ -253,16 +253,21 @@ TEST_F(AliasPacksShell, AFunctionIsDefinedUnderTheNameAndGivesItBack) {
 
 TEST_F(AliasPacksShell, ErrorsNameTheLineAndWhatThereIs) {
 	EXPECT_EQ(error_of("\nlesh.plugins{ 'gti' }"),
-	          "t:2: lesh.plugins: no pack 'gti' (did you mean 'git'?); there are: brew, docker, "
-	          "docker-compose, git, kubectl, npm");
+	          "t:2: lesh.plugins: no pack 'gti' (did you mean 'git'?)");
 	EXPECT_EQ(error_of("lesh.plugins{ nothere = {} }"),
 	          "t:1: lesh.plugins: no pack 'nothere'; there are: brew, docker, docker-compose, git, kubectl, npm");
-	const std::string alias_error = error_of("lesh.plugins{ npm = { except = { 'npmgg' } } }");
-	EXPECT_TRUE(alias_error.starts_with("t:1: lesh.plugins: npm: except: no alias 'npmgg' "
-	                                    "(did you mean 'npmg'?); there are: npmD, npmF, ")) << alias_error;
-	EXPECT_EQ(alias_error.find("gst"), std::string::npos) << "of that pack only";
-	EXPECT_NE(error_of("lesh.plugins{ npm = { except = { 'gst' } } }").find("no alias 'gst'"), std::string::npos)
-		<< "another pack's";
+	EXPECT_EQ(error_of("lesh.plugins{ npm = { except = { 'npmgg' } } }"),
+	          "t:1: lesh.plugins: npm: except: no alias 'npmgg' (did you mean 'npmg'?)");
+	// Another pack's alias is none of this one's. No message is longer than a line or two.
+	EXPECT_EQ(error_of("lesh.plugins{ git = { except = { 'dcup' } } }"),
+	          "t:1: lesh.plugins: git: except: no alias 'dcup' (did you mean 'gcp'?)");
+	EXPECT_EQ(error_of("lesh.plugins{ git = { except = { 'nothing' } } }"),
+	          "t:1: lesh.plugins: git: except: no alias 'nothing'; `leshper plugins git` lists them");
+	for (std::size_t p = 0; p < packs::kPacks; ++p) {
+		const std::string error = error_of("lesh.plugins{ ['" + std::string{packs::pack(p).name}
+		                                   + "'] = { except = { 'nothing-of-the-sort' } } }");
+		EXPECT_LT(error.size(), 200u) << error;
+	}
 	EXPECT_NE(error_of("lesh.plugins{ git = { exept = {} } }")
 	              .find("t:1: lesh.plugins: no field 'exept' (did you mean 'except'?)"), std::string::npos);
 	for (const char* const wrong : {"lesh.plugins('git')", "lesh.plugins()", "lesh.plugins{ 1 }",

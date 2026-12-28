@@ -52,6 +52,8 @@ def calls(text):
     lexer.commenters = ""
     call = []
     for word in [*lexer, "&&"]:
+        if not call and re.match(r"[A-Z_]+=", word):
+            continue
         if word and set(word) <= set("|&"):
             if call:
                 yield call
