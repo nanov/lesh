@@ -3508,6 +3508,9 @@ private:
 			if (!_aliases->lookup_alias(name, value) &&
 			    (!Suffix || !_aliases->lookup_suffix_alias(name, value)))
 				return;
+			// `gst() { ... }` with the git pack on defines gst (#519).
+			if (_aliases->gives_way_to_function(value) && at_function_definition())
+				return;
 
 			// Cycle guard: `alias a=b; alias b=a` must terminate. POSIX says an
 			// alias is not re-substituted while its own expansion is being read,

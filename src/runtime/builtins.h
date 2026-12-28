@@ -361,7 +361,7 @@ inline constexpr std::array<builtin_descriptor, 116> kBuiltinTable = {{
 	// key is bound to with `bind -x`. Reported by name for `bind`'s reason, and
 	// described by its synopsis because its verbs are operands, not options.
 	{"leshper", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "leshper accept-line|convert [file] [--stdout] [-o dir]|prompt [theme]|reset-prompt|import atuin|zoxide [path]|lua check [file]|lua reload|lua types [--luarc]"},
+	 "leshper accept-line|convert [file] [--stdout] [-o dir]|plugins [pack]|prompt [theme]|reset-prompt|import atuin|zoxide [path]|lua check [file]|lua reload|lua types [--luarc]"},
 	// `print` (#294) is zsh's, and every zsh test corpus writes with it. Reported
 	// by name: there is no `/usr/bin/print` it could stand in for. A new name, so
 	// no sh script can have meant anything else by it.

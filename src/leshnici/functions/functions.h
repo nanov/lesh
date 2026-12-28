@@ -31,5 +31,8 @@ void usage_copyfile(const args::sink& out);
 void usage_copypath(const args::sink& out);
 void usage_extract(const args::sink& out);
 void usage_take(const args::sink& out);
+void usage_git_current_branch(const args::sink& out);
+void usage_git_develop_branch(const args::sink& out);
+void usage_git_main_branch(const args::sink& out);
 
 } // namespace lesh::leshnici

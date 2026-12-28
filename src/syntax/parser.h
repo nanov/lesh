@@ -110,6 +110,12 @@ public:
 	[[nodiscard]] virtual bool loops_end_with_end() const noexcept { return false; }
 	// zsh's aliasfuncdef: `f() { }` may define what the alias f stands for.
 	[[nodiscard]] virtual bool aliases_name_functions() const noexcept { return true; }
+	// Whether `value`, which a lookup answered, stands for its word only where the
+	// word does not name a function being defined: an alias pack's (#519), which a
+	// user's function of the name replaces.
+	[[nodiscard]] virtual bool gives_way_to_function(std::string_view /*value*/) const noexcept {
+		return false;
+	}
 	[[nodiscard]] virtual bool reserved_word_disabled(std::string_view) const noexcept {
 		return false;
 	}

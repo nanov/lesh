@@ -478,6 +478,8 @@ add_library(lesh_runtime STATIC
 	src/runtime/job_report.cpp
 	src/runtime/job_report.h
 	src/runtime/pattern.cpp
+	src/runtime/alias_packs.cpp
+	src/runtime/alias_packs.h
 	src/runtime/builtin_alias.cpp
 	src/runtime/builtin_disable.cpp
 	src/runtime/builtin_datetime.cpp
@@ -812,6 +814,8 @@ add_library(lesh_lua STATIC
 	src/lua/themes.cpp
 	src/lua/themes.h
 	src/lua/locations.h
+	src/lua/plugins.cpp
+	src/lua/plugins.h
 	src/lua/prelude.h
 	src/lua/prelude.lua
 	src/lua/protected.cpp

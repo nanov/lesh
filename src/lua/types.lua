@@ -302,6 +302,23 @@ lesh.env = {}
 ---@overload fun(aliases: table<string, string|false>)
 lesh.alias = {}
 
+---An alias pack lesh ships. `leshper plugins` lists them, `leshper plugins git`
+---what one holds.
+---@alias lesh.PackName
+--@each packs ---| $q
+
+---@class lesh.PackOptions
+---@field except? string[] Aliases of this pack to leave out.
+
+---@class lesh.Packs
+---@field [integer] lesh.PackName
+--@each packs ---@field $f? lesh.PackOptions
+
+---Turns alias packs on: `lesh.plugins{ "git", docker = { except = { "dr" } } }`.
+---Your own alias or function of a name wins, and so does your `unalias`.
+---@param packs lesh.Packs
+function lesh.plugins(packs) end
+
 --- Keys and actions ----------------------------------------------------------------
 
 ---Base keys and modifiers. `K(K.ctrl, K.g)` makes a chord; a capital is shift and

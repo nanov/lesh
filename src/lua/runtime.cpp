@@ -566,6 +566,7 @@ bool runtime::run_init() {
 	// an error stands here - what ran before it stays applied.
 	_generation = 1;
 	_bindings->set_config_load(_generation);
+	_state.note_packs_before_config();
 	(void)run_file(file, "init.lua");
 	_bindings->set_config_load(0);
 	return true;
@@ -648,6 +649,9 @@ int runtime::reload(tl::small_string& error, bool report) {
 	_bindings->set_journal(&j);
 	_bindings->set_config_load(j.generation());
 	prelude_undo_begin(_L);
+	// A PACK THE NEW CONFIG DOES NOT NAME IS GONE (#519), unlike an alias it does not
+	// set: `lesh.plugins` says which are on.
+	j.undo([this, was = _state.forget_packs()]() mutable { _state.restore_packs(std::move(was)); });
 	const bool reporting = _report;
 	_report = report;
 	const bool ok = run_file(file, "init.lua");

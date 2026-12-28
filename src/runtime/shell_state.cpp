@@ -1,4 +1,5 @@
 #include "runtime/shell_state.h"
+#include "runtime/alias_packs.h"
 #include "runtime/bash_tables.h"
 #include "runtime/builtins.h"
 
@@ -642,13 +643,17 @@ void shell_state::clear_aliases() noexcept {
 	if (layer_depth() != 0) [[unlikely]]
 		_aliases.for_each([&](std::string_view name, alias_entry&) { save_alias(name); });
 	if (_suffix_aliases) [[unlikely]] {
+		if (_packs_on != 0)
+			set_packs(0);
 		for (const alias_row& row : aliases())
-			(void)unset_alias(row.name);
+			(void)erase_alias(row.name);
 		return;
 	}
 	_aliases.for_each([&](std::string_view, alias_entry& entry) { release_alias_text(entry); });
 	_aliases.clear();
 	_global_aliases = 0;
+	if (_packs_on != 0) [[unlikely]]
+		set_packs(0);
 }
 
 namespace {
@@ -830,6 +835,16 @@ bool shell_state::set_option(std::string_view name, bool enable, origin where) {
 }
 
 bool shell_state::unset_alias(std::string_view name) {
+	const bool shown = _pack_letters != 0 && shown_pack_row(name) != alias_packs::kNone;
+	const bool had = erase_alias(name);
+	// A PACK TURNED ON LATER does not bring it back, so a prompt's shell notes a name
+	// of any pack. A script has none (lesh.plugins is init.lua's).
+	if ((_packs_on != 0 || _interactive) && alias_packs::may_have(alias_packs::kLetters, name))
+		hide_pack_row(alias_packs::find(name));
+	return had || shown;
+}
+
+bool shell_state::erase_alias(std::string_view name) {
 	note_alias_write(name);
 	alias_entry* const found = _aliases.find(name);
 	if (found == nullptr)
@@ -838,6 +853,70 @@ bool shell_state::unset_alias(std::string_view name) {
 	release_alias_text(*found);
 	_aliases.erase(found);
 	return true;
+}
+
+// --- the alias packs (#519) ----------------------------------------------------
+
+void shell_state::set_packs(uint16_t on) noexcept {
+	_packs_on = on;
+	_pack_letters = alias_packs::letters_of(on);
+	bool wanted = false;
+	for (size_t p = 0; p < alias_packs::kPacks; ++p)
+		wanted = wanted || (pack_is_on(p) && alias_packs::pack(p).wants_functions);
+	show_pack_builtins(wanted);
+}
+
+bool shell_state::pack_row_hidden(size_t row) const noexcept {
+	return std::find(_packs_hidden.begin(), _packs_hidden.end(), row) != _packs_hidden.end();
+}
+
+void shell_state::hide_pack_row(size_t row) {
+	if (row != alias_packs::kNone && !pack_row_hidden(row))
+		_packs_hidden.push_back(static_cast<uint16_t>(row));
+}
+
+bool shell_state::pack_row_shows(size_t row) const noexcept {
+	const alias_packs::row_info one = alias_packs::row(row);
+	return pack_is_on(one.pack) && !pack_row_hidden(row) && _functions.find(one.name) == nullptr &&
+	       registered_builtin(one.name) == nullptr;
+}
+
+size_t shell_state::shown_pack_row(std::string_view name) const noexcept {
+	if (!alias_packs::may_have(_pack_letters, name))
+		return alias_packs::kNone;
+	const size_t row = alias_packs::find(name);
+	return row != alias_packs::kNone && pack_row_shows(row) ? row : alias_packs::kNone;
+}
+
+[[gnu::noinline]] bool shell_state::find_pack_alias(std::string_view name,
+                                                    std::string_view& value) const noexcept {
+	const size_t row = shown_pack_row(name);
+	if (row == alias_packs::kNone)
+		return false;
+	// The program's own bytes: no parse can outlive them.
+	value = alias_packs::row(row).text;
+	return true;
+}
+
+shell_state::pack_marks shell_state::forget_packs() {
+	pack_marks was;
+	was.on = _packs_on;
+	was.hidden = std::move(_packs_hidden);
+	_packs_hidden.clear();
+	for (size_t i = 0; i < _packs_hidden_by_rc && i < was.hidden.size(); ++i)
+		_packs_hidden.push_back(was.hidden[i]);
+	if (_packs_on != 0)
+		set_packs(0);
+	return was;
+}
+
+void shell_state::restore_packs(pack_marks marks) noexcept {
+	_packs_hidden = std::move(marks.hidden);
+	set_packs(marks.on);
+}
+
+bool shell_state::gives_way_to_function(std::string_view value) const noexcept {
+	return _packs_on != 0 && alias_packs::owns(value);
 }
 
 void shell_state::set_alias_global(std::string_view name, bool global) noexcept {
@@ -883,6 +962,11 @@ tl::vector<shell_state::alias_row> shell_state::aliases(alias_kind kind) const {
 		rows.push_back({name, entry.value()});
 		entry.lent = true;
 	});
+	if (_packs_on != 0 && kind == alias_kind::command) [[unlikely]]
+		for (size_t row = 0; row < alias_packs::rows(); ++row)
+			if (const alias_packs::row_info one = alias_packs::row(row);
+			    pack_row_shows(row) && _aliases.find(one.name) == nullptr)
+				rows.push_back({one.name, one.text});
 	std::sort(rows.begin(), rows.end(),
 	          [](const alias_row& a, const alias_row& b) { return a.name < b.name; });
 	return rows;
@@ -925,7 +1009,7 @@ bool shell_state::aliases_name_functions() const noexcept {
 bool shell_state::find_alias(std::string_view name, std::string_view& value) const {
 	const alias_entry* const found = _aliases.find(name);
 	if (found == nullptr)
-		return false;
+		return alias_packs::may_have(_pack_letters, name) && find_pack_alias(name, value);
 	value = found->value();
 	found->lent = true;
 	return true;
@@ -7016,6 +7100,8 @@ bool shell_state::enter_layer() {
 	f.array_mark = static_cast<uint32_t>(_layer_arrays.size());
 	f.function_mark = static_cast<uint32_t>(_layer_functions.size());
 	f.alias_mark = static_cast<uint32_t>(_layer_aliases.size());
+	f.packs_on = _packs_on;
+	f.packs_hidden = static_cast<uint16_t>(_packs_hidden.size());
 	f.positional_depth = _positional.depth();
 	f.options = option_state_now();
 	monitor_is_the_shells();
@@ -7106,11 +7192,15 @@ shell_state::layer_exit shell_state::leave_layer() noexcept {
 			set_alias_global(name, saved.global);
 			_aliases.find(name)->where = saved.where;
 		} else {
-			(void)unset_alias(name);
+			(void)erase_alias(name);
 		}
 		restamp(_layer_alias_stamps, name, saved.prior_stamp);
 		_layer_aliases.pop_back();
 	}
+	while (_packs_hidden.size() > f.packs_hidden)
+		_packs_hidden.pop_back();
+	if (_packs_on != f.packs_on) [[unlikely]]
+		set_packs(f.packs_on);
 
 	if (f.ties_saved)
 		_ties = std::move(f.ties);

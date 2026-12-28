@@ -8,6 +8,7 @@
 #include "lua/check.h"
 #include "lua/context.h"
 #include "lua/key_bindings.h"
+#include "lua/plugins.h"
 #include "lua/prelude.h"
 #include "lua/protected.h"
 #include "lua/runtime.h"
@@ -43,7 +44,8 @@ namespace {
 // 9: one handle shape, :close() and :alive(), on hooks, timers, jobs, builtins
 //    and reactors; :off, :stop and :running are gone (#316).
 // 10: lesh.source (#486).
-constexpr int kApiLevel = 10;
+// 11: lesh.plugins (#519).
+constexpr int kApiLevel = 11;
 
 runtime& owner(lua_State* L) {
 	return *static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
@@ -200,6 +202,9 @@ int lesh_index(lua_State* L) {
 	} else if (key == "in_subshell") {
 		lua_pushlightuserdata(L, &self);
 		lua_pushcclosure(L, in_subshell, 1);
+	} else if (key == "plugins") {
+		// `lesh.plugins` (#519): built in C, without the prelude.
+		push_plugins(L, self.shell(), *self.bindings());
 	} else if (std::ranges::find(kPreludeNames, key) != std::end(kPreludeNames)) {
 		push_prelude(L, self);
 		lua_pushvalue(L, 2);

@@ -19,6 +19,7 @@
 #include "leshper/abi.h"
 #include "lua/themes.h"
 #include "ui/prompt/themes.h"
+#include "runtime/alias_packs.h"
 #include "runtime/builtins.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -215,7 +216,7 @@ tl::unique<spec::command_spec> build_leshper() {
 		const spec::index node = b.subcommand(parent, one.name, one.description);
 		made.push_back(node);
 		if (!one.operand.empty())
-			b.positional(node, b.value(one.operand == "THEME" ? 0 : spec::file, one.operand));
+			b.positional(node, b.value(one.operand == "THEME" || one.operand == "PACK" ? 0 : spec::file, one.operand));
 		b.rest(node, nothing);
 	}
 	return b.finish();
@@ -224,10 +225,17 @@ tl::unique<spec::command_spec> build_leshper() {
 const spec_provider kLeshperSpec{&build_leshper};
 
 // `leshper prompt THEME` (#514) names the shipped themes and the user's, which are
-// files; the rest is the spec's.
+// files, and `leshper plugins PACK` (#519) the alias packs; the rest is the spec's.
 class leshper_provider final : public completion_provider {
 public:
 	bool complete(const provider_request& request, provider_sink& sink) const override {
+		if (request.current == 2 && request.word(1) == "plugins" && !starts_with(request.prefix, "-")) {
+			for (std::size_t p = 0; p < runtime::alias_packs::kPacks; ++p) {
+				const runtime::alias_packs::pack_info one = runtime::alias_packs::pack(p);
+				sink.add(one.name, pager_kind::word, one.about);
+			}
+			return true;
+		}
 		if (request.current != 2 || request.word(1) != "prompt" || starts_with(request.prefix, "-"))
 			return kLeshperSpec.complete(request, sink);
 		tl::vector<tl::small_string> own;

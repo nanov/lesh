@@ -72,4 +72,21 @@ void usage_take(const args::sink& out) {
 	    "and goes into that.\n");
 }
 
+void usage_git_current_branch(const args::sink& out) {
+	out("usage: git_current_branch\n"
+	    "Writes the branch, or the short commit where none is checked out.\n");
+}
+
+void usage_git_develop_branch(const args::sink& out) {
+	out("usage: git_develop_branch\n"
+	    "Writes which of dev, devel, develop and development is a branch here; develop,\n"
+	    "with status 1, when none is.\n");
+}
+
+void usage_git_main_branch(const args::sink& out) {
+	out("usage: git_main_branch\n"
+	    "Writes which of main, trunk, mainline, default, stable and master is a branch\n"
+	    "here, or of origin or upstream; master, with status 1, when none is.\n");
+}
+
 } // namespace lesh::leshnici

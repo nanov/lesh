@@ -30,7 +30,7 @@ namespace {
 // thirteen rows, which is cheaper than any structure that would make the order
 // matter; when this list is long enough for that to be false it wants a sorted
 // table and a binary search, not a rearrangement.
-constexpr std::array<runtime::extension_builtin, 13> kExtensionBuiltins = {{
+constexpr std::array<runtime::extension_builtin, 16> kExtensionBuiltins = {{
 	// The coreutils and grep are READERS (#433): they change nothing in the shell,
 	// so one may stream as a pipeline's first stage without a fork.
 	{.name = "cat", .fn = &coreutils::builtin_cat, .usage = &coreutils::usage_cat, .reader = true,
@@ -63,7 +63,16 @@ constexpr std::array<runtime::extension_builtin, 13> kExtensionBuiltins = {{
 	// with the same visibility rule, so the same table.
 	{"z", &builtin_z, &usage_z},
 	{"zi", &builtin_zi, &usage_zi},
+	// LAST, and here only while the git pack is on (#519): what its aliases call,
+	// under the names oh-my-zsh users know.
+	{.name = "git_current_branch", .fn = &only_a_function, .usage = &usage_git_current_branch,
+	 .own_function = true},
+	{.name = "git_develop_branch", .fn = &only_a_function, .usage = &usage_git_develop_branch,
+	 .own_function = true},
+	{.name = "git_main_branch", .fn = &only_a_function, .usage = &usage_git_main_branch,
+	 .own_function = true},
 }};
+constexpr std::size_t kPackFunctions = 3;
 
 } // namespace
 
@@ -87,8 +96,9 @@ void install_builtins(runtime::shell_state& state) {
 	// already reported by the time it answers false, so there is nothing to add -
 	// and nothing to abort, either. A shell that could not install the extension
 	// set is a POSIX shell, which is a working shell.
-	(void)state.set_extension_builtins(std::span<const runtime::extension_builtin>{
-		kExtensionBuiltins});
+	const std::span<const runtime::extension_builtin> all{kExtensionBuiltins};
+	(void)state.set_extension_builtins(all.first(all.size() - kPackFunctions),
+	                                   all.last(kPackFunctions));
 }
 
 } // namespace lesh::leshnici

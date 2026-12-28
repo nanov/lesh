@@ -12,6 +12,7 @@
 #include "lua/spec_compile.h"
 #include "lua/types.h"
 #include "runtime/abi.h"
+#include "runtime/alias_packs.h"
 #include "runtime/shell_state.h"
 #include "ui/consoles.h"
 #include "ui/prompt/themes.h"
@@ -125,6 +126,9 @@ public:
 		} else if (which == "themes") {
 			for (const prompt::shipped_theme& one : prompt::kShippedThemes)
 				into.emplace_back(one.name);
+		} else if (which == "packs") {
+			for (std::size_t p = 0; p < runtime::alias_packs::kPacks; ++p)
+				into.emplace_back(runtime::alias_packs::pack(p).name);
 		} else if (which == "roles") {
 			for (const leshper::role_row& row : leshper::role_rows)
 				into.emplace_back(row.name);

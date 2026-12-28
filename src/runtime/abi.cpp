@@ -1,4 +1,5 @@
 #include "runtime/abi.h"
+#include "runtime/alias_packs.h"
 
 #include "runtime/builtins.h"
 #include "runtime/shell_state.h"
@@ -297,7 +298,10 @@ int32_t lesh_alias_set(lesh_shell* shell, const char* const* names, const size_t
 		if (!is_alias_name(name))
 			result = LESH_ERR_INVAL;
 		else if (values[i] == nullptr)
-			result = state.unset_alias(name) ? LESH_OK : LESH_ERR_NOTFOUND;
+			// Before `lesh.plugins` turns its pack on there is no such alias yet, and
+			// taking the name away counts (#519).
+			result = state.unset_alias(name) || state.pack_row_hidden(alias_packs::find(name))
+			             ? LESH_OK : LESH_ERR_NOTFOUND;
 		else {
 			state.set_alias(name, entry(values, value_lens, i), where, count - i);
 			// A regular alias, as `alias name=value` leaves one that was global.

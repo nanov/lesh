@@ -29,6 +29,7 @@
 #include "lua/spec_compile.h"
 #include "lua/themes.h"
 #include "runtime/abi.h"
+#include "runtime/alias_packs.h"
 #include "runtime/shell_state.h"
 
 #include <chrono>
@@ -317,6 +318,10 @@ void remember_texts(journal& j, lesh_shell* shell, ::lesh::runtime::shell_state&
 			one.array = state.save_value(one.name);
 			continue;
 		}
+		// An alias of a pack (#519) is not one to put back: the pack still has it.
+		if (std::string_view now; aliases && state.find_alias(one.name, now) &&
+		                          ::lesh::runtime::alias_packs::owns(now))
+			continue;
 		one.had = read_text(aliases ? &lesh_alias_get : &lesh_var_get, shell, b.names[i],
 		                    b.name_lens[i], one.value);
 		tl::small_string ignored;

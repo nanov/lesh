@@ -1,4 +1,5 @@
 #include "runtime/builtins.h"
+#include "runtime/alias_packs.h"
 #include "substrate/unwind_canary.h"
 
 #include "runtime/arithmetic.h"
@@ -6731,10 +6732,65 @@ builtin_result leshper_prompt(shell_state& state, char** operands) {
 	return {0};
 }
 
+// `leshper plugins [PACK]` (#519): the alias packs with a `*` for those that are on,
+// or what one holds. It turns none on; `lesh.plugins` in init.lua does.
+builtin_result leshper_plugins(shell_state& state, char** operands) {
+	if (operands[0] != nullptr && operands[1] != nullptr) {
+		report("leshper: plugins: too many operands");
+		return {2};
+	}
+	output_sink out{state.captured_output()};
+	const auto column = [&](std::string_view text, size_t width) {
+		out.put(text);
+		for (size_t i = text.size(); i < width + 2; ++i)
+			out.put(' ');
+	};
+	size_t width = 0;
+	if (operands[0] == nullptr) {
+		for (size_t p = 0; p < alias_packs::kPacks; ++p)
+			width = std::max(width, alias_packs::pack(p).name.size());
+		for (size_t p = 0; p < alias_packs::kPacks; ++p) {
+			const alias_packs::pack_info one = alias_packs::pack(p);
+			out.put(state.pack_is_on(p) ? "* " : "  ");
+			column(one.name, width);
+			tl::small_string count{std::string_view{tl::decimal{one.aliases}}};
+			count += " aliases";
+			column(count, 11);
+			out.put(one.about);
+			out.put('\n');
+		}
+		return {0};
+	}
+	const size_t pack = alias_packs::pack_named(operands[0]);
+	if (pack == alias_packs::kNone) {
+		report("leshper: plugins: no pack '%s'; `leshper plugins` lists them", operands[0]);
+		return operational_failure();
+	}
+	const bool on = state.pack_is_on(pack);
+	for (size_t row = 0; row < alias_packs::rows(); ++row)
+		if (const alias_packs::row_info one = alias_packs::row(row); one.pack == pack)
+			width = std::max(width, one.name.size());
+	for (size_t row = 0; row < alias_packs::rows(); ++row) {
+		const alias_packs::row_info one = alias_packs::row(row);
+		if (one.pack != pack)
+			continue;
+		column(one.name, width);
+		out.put(one.text);
+		std::string_view now;
+		if (on && state.pack_row_hidden(row))
+			out.put("  (left out)");
+		else if (on && (!state.find_alias(one.name, now) || !alias_packs::owns(now)))
+			out.put("  (yours of this name wins)");
+		out.put('\n');
+	}
+	return {0};
+}
+
 // A row stands after the one it is under. One without `run` is an editor's verb,
 // or an option its command reads.
 constexpr leshper_command kLeshperCommands[] = {
 	{"", "accept-line", "run the line when the bound function ends", "", nullptr, "accept_line"},
+	{"", "plugins", "list the alias packs, or what one holds", "PACK", &leshper_plugins},
 	{"", "prompt", "list the prompt themes, or show one", "THEME", &leshper_prompt},
 	{"", "reset-prompt", "draw the prompt again when the bound function ends"},
 	{"", "convert", "turn a .zshrc into an init.lua", "FILE", &leshper_convert},
@@ -6771,7 +6827,7 @@ builtin_result builtin_leshper(shell_state& state, char** argv) {
 	// THE COMMAND LINE FIRST, `bind`'s order: a wrong command line is wrong in
 	// every shell, editing or not.
 	if (at[0] == nullptr) {
-		report("leshper: missing verb (accept-line, convert, prompt, reset-prompt, import or lua)");
+		report("leshper: missing verb (accept-line, convert, plugins, prompt, reset-prompt, import or lua)");
 		return {2};
 	}
 	const std::string_view verb{at[0]};
@@ -8032,13 +8088,43 @@ bool shell_state::set_extension_builtins(std::span<const extension_builtin> tabl
 	if (collided)
 		return false;
 	_shipped_builtins = table;
-	if (_registered_builtins.empty()) {
-		_extension_builtins = table.data();
-		_extension_builtin_count = table.size();
+	_pack_builtins = nullptr;
+	_pack_builtin_count = 0;
+	install_extension_builtins();
+	return true;
+}
+
+bool shell_state::set_extension_builtins(std::span<const extension_builtin> table,
+                                         std::span<const extension_builtin> for_packs) {
+	if (!set_extension_builtins(table))
+		return false;
+	_pack_builtins = for_packs.data();
+	_pack_builtin_count = static_cast<uint8_t>(for_packs.size());
+	return true;
+}
+
+std::span<const extension_builtin> shell_state::pack_builtins() const noexcept {
+	return {_pack_builtins, _pack_builtins_on ? _pack_builtin_count : std::size_t{0}};
+}
+
+// THE PACKS' ROWS come and go (#519), and no shell without a pack compares a word
+// with them. Where they stand right behind the shipped ones the table only grows.
+void shell_state::show_pack_builtins(bool on) {
+	if (on == _pack_builtins_on)
+		return;
+	_pack_builtins_on = on;
+	install_extension_builtins();
+}
+
+void shell_state::install_extension_builtins() {
+	const std::span<const extension_builtin> packs = pack_builtins();
+	if (_registered_builtins.empty() &&
+	    (packs.empty() || packs.data() == _shipped_builtins.data() + _shipped_builtins.size())) {
+		_extension_builtins = _shipped_builtins.data();
+		_extension_builtin_count = _shipped_builtins.size() + packs.size();
 	} else {
 		merge_extension_builtins();
 	}
-	return true;
 }
 
 // THE MERGE (#260). Registered rows first, so the lookup's first match is the
@@ -8046,16 +8132,14 @@ bool shell_state::set_extension_builtins(std::span<const extension_builtin> tabl
 // rebuilt on a registration, never on a lookup.
 void shell_state::merge_extension_builtins() {
 	_merged_builtins.clear();
-	_merged_builtins.reserve(_registered_builtins.size() + _shipped_builtins.size());
+	_merged_builtins.reserve(_registered_builtins.size() + _shipped_builtins.size() +
+	                         pack_builtins().size());
 	for (const extension_builtin& one : _registered_builtins)
 		_merged_builtins.push_back(one);
-	for (const extension_builtin& one : _shipped_builtins) {
-		bool shadowed = false;
-		for (const extension_builtin& mine : _registered_builtins)
-			shadowed = shadowed || mine.name == one.name;
-		if (!shadowed)
-			_merged_builtins.push_back(one);
-	}
+	for (const std::span<const extension_builtin> rows : {_shipped_builtins, pack_builtins()})
+		for (const extension_builtin& one : rows)
+			if (registered_builtin(one.name) == nullptr)
+				_merged_builtins.push_back(one);
 	_extension_builtins = _merged_builtins.data();
 	_extension_builtin_count = _merged_builtins.size();
 }
@@ -8128,9 +8212,9 @@ namespace {
 // or when no row matches.
 [[nodiscard]] const extension_builtin* find_extension(const shell_state& state,
                                                       std::string_view name) noexcept {
-	if (!state.extension_builtins_enabled())
-		return nullptr;
-	for (const extension_builtin& one : state.extension_builtins())
+	const bool enabled = state.extension_builtins_enabled();
+	// With `leshnici` off a pack's aliases still call these (#519).
+	for (const extension_builtin& one : enabled ? state.extension_builtins() : state.pack_builtins())
 		if (one.name == name)
 			return &one;
 	return nullptr;

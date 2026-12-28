@@ -1990,7 +1990,31 @@ public:
 	void set_alias_global(std::string_view name, bool global) noexcept;
 	[[nodiscard]] bool alias_is_global(std::string_view name) const noexcept;
 	// False when there was no such alias, which POSIX makes an error for `unalias`.
+	// The name is gone from the packs too, those turned on later as well.
 	bool unset_alias(std::string_view name);
+
+	// THE ALIAS PACKS THAT ARE ON (#519, alias_packs.h). Turning one on makes no
+	// alias: find_alias looks a word up there when the user has no alias, no
+	// function and no builtin of his own by that name, and did not take it away.
+	// What lists aliases adds the rows of the packs at that moment.
+	void turn_packs_on(uint16_t packs) { set_packs(static_cast<uint16_t>(_packs_on | packs)); }
+	void hide_pack_row(size_t row);
+	[[nodiscard]] bool pack_is_on(size_t pack) const noexcept { return (_packs_on >> pack & 1) != 0; }
+	// Whether row `row` of the packs' table stands for its alias right now.
+	[[nodiscard]] bool pack_row_shows(size_t row) const noexcept;
+	// The rows taken away, for whoever says what is on.
+	[[nodiscard]] bool pack_row_hidden(size_t row) const noexcept;
+	struct pack_marks {
+		uint16_t on = 0;
+		lesh::tl::vector<uint16_t> hidden;
+	};
+	// For a config that is loaded again: what the rc file took away stays, the rest
+	// starts over. The caller keeps what it answers and may put it back.
+	void note_packs_before_config() noexcept { 
+		_packs_hidden_by_rc = static_cast<uint16_t>(_packs_hidden.size());
+	}
+	[[nodiscard]] pack_marks forget_packs();
+	void restore_packs(pack_marks marks) noexcept;
 	// `unalias -a`.
 	void clear_aliases() noexcept;
 	// The parser's lookups answer nothing under zsh's noaliases; `find_alias`
@@ -2258,6 +2282,7 @@ public:
 	[[nodiscard]] bool lookup_token_alias(std::string_view name, std::string_view& value,
 	                                      bool anywhere) const override;
 	[[nodiscard]] bool aliases_name_functions() const noexcept override;
+	[[nodiscard]] bool gives_way_to_function(std::string_view value) const noexcept override;
 	[[nodiscard]] bool loops_end_with_end() const noexcept override;
 	[[nodiscard]] std::string_view keep_text(std::string_view text) const override;
 	[[nodiscard]] bool lookup_suffix_alias(std::string_view word,
@@ -2861,7 +2886,14 @@ public:
 	// Returns false when a name collides; the table is not installed and the
 	// caller reports. Defined in builtins.cpp, where `kBuiltinRegistry` is - the
 	// same place `classify_builtin` is defined and for the same reason.
+	//
+	// `for_packs`: rows that are there only while an alias pack wants them (#519),
+	// so that no command word is compared with them before.
+	[[nodiscard]] bool set_extension_builtins(std::span<const extension_builtin> table,
+	                                          std::span<const extension_builtin> for_packs);
 	[[nodiscard]] bool set_extension_builtins(std::span<const extension_builtin> table);
+	// Those rows while they are there, for a shell with the rest turned off.
+	[[nodiscard]] std::span<const extension_builtin> pack_builtins() const noexcept;
 	[[nodiscard]] std::span<const extension_builtin> extension_builtins() const noexcept;
 
 	// A ROW ADDED ONE AT A TIME (#260), `lesh_builtin_register`'s body: MERGED
@@ -3706,6 +3738,20 @@ private:
 	[[nodiscard, gnu::cold]] directory_base base_by_function(std::string_view path,
 	                                                         directory_base best) const;
 	lesh::tl::name_table<alias_entry> _aliases;
+	// The packs that are on, a bit each, and the first letters of their aliases: 0
+	// for none, which is all a shell without one reads.
+	uint32_t _pack_letters = 0;
+	uint16_t _packs_on = 0;
+	uint16_t _packs_hidden_by_rc = 0;
+	// Rows taken away by `unalias` or `except`. It only grows, so a layer goes back
+	// to its length.
+	lesh::tl::vector<uint16_t> _packs_hidden;
+	void set_packs(uint16_t on) noexcept;
+	void show_pack_builtins(bool on);
+	// The user's alias `name` out of the table, and no word to the packs.
+	bool erase_alias(std::string_view name);
+	[[nodiscard]] size_t shown_pack_row(std::string_view name) const noexcept;
+	[[nodiscard]] bool find_pack_alias(std::string_view name, std::string_view& value) const noexcept;
 	bool _suffix_aliases = false;  // `alias -s` was used, ever
 	uint16_t _rare_grammar = 0;    // words_disabled, suffix_aliases and token_aliases
 	disabled_tables* _disabled = nullptr;  // null until `disable` is used
@@ -3926,6 +3972,10 @@ private:
 	void compact_hooks() noexcept;
 	[[nodiscard]] static std::uint8_t hook_bit(std::string_view name) noexcept;
 	std::span<const extension_builtin> _shipped_builtins;
+	const extension_builtin* _pack_builtins = nullptr;
+	uint8_t _pack_builtin_count = 0;
+	bool _pack_builtins_on = false;
+	void install_extension_builtins();
 	lesh::tl::vector<extension_builtin> _registered_builtins;
 	lesh::tl::stable_bytes _registered_names;
 	lesh::tl::vector<extension_builtin> _merged_builtins;
@@ -4157,6 +4207,8 @@ private:
 		uint32_t array_mark = 0;        // _layer_arrays's
 		uint32_t function_mark = 0;     // _layer_functions's
 		uint32_t alias_mark = 0;        // _layer_aliases's
+		uint16_t packs_on = 0;
+		uint16_t packs_hidden = 0;      // _packs_hidden's
 		size_t positional_depth = 0;    // the frame `set --` and `shift` write
 		option_state options;
 		uint32_t sticky = 0;
