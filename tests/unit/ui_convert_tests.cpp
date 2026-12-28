@@ -371,6 +371,7 @@ TEST_F(UiConvert, TheReportSaysWhatBecameOfEveryLine) {
 4 converted, 3 passed through, 1 dropped.
 Written to ~/.config/lesh: init.lua init.zsh.
 A new lesh reads init.lua by itself.
+Scripts and `lesh -c` do not read init.lua. The PATH and the exports they need go, as shell code, into the file `env` in ~/.config/lesh.
 )");
 }
 

@@ -14,6 +14,7 @@ in [reference.md](reference.md). The decisions behind both pages are in
 
 | Path | What |
 |---|---|
+| `$XDG_CONFIG_HOME/lesh/env` | What every lesh needs, scripts included, in shell code: PATH and exports. See [The env file](#the-env-file). |
 | `$XDG_CONFIG_HOME/lesh/init.lua` | Your config. `~/.config/lesh/init.lua` when `XDG_CONFIG_HOME` is unset or not absolute. |
 | `<config>/lua/` | Your modules. `require("git")` loads `<config>/lua/git.lua`, then `<config>/lua/git/init.lua`. Nothing else is searched: not the current directory, not C modules. |
 | `$XDG_CACHE_HOME/lesh/luac/` | The bytecode cache, `~/.cache/lesh/luac/` by default. Safe to delete at any time. |
@@ -28,18 +29,61 @@ files load from source and nothing is printed.
 
 ## Load order
 
-1. `init.lua`, if it exists.
-2. The shell rc: `$ENV` if set, otherwise `~/.leshrc`.
+1. `env`, if it exists. Every lesh reads it: a prompt, a script, `lesh -c` and
+   piped input.
+2. `init.lua`, if it exists. Interactive shells only.
+3. The shell rc: `$ENV` if set, otherwise `~/.leshrc`. Interactive shells only.
 
-Interactive shells only. `lesh -c`, scripts and piped input read neither.
+`lesh -f` reads none of them.
 
-When both files exist, both run, init.lua first, so a line left in `.leshrc`
+When init.lua and the rc both exist, both run, init.lua first, so a line left in `.leshrc`
 wins over init.lua. A shell without an init.lua never starts Lua and pays one
 `stat` for the check.
 
-Both run before the first prompt, after lesh has taken the terminal. Keymaps,
+These two run before the first prompt, after lesh has taken the terminal. Keymaps,
 actions and the prompt are already set up when they run, so either file can
 change them.
+
+## The env file
+
+`~/.config/lesh/env` is shell code, and lesh's counterpart of zsh's `~/.zshenv`.
+Programs that run `$SHELL -c` (editors, tmux, ssh, fzf) get their PATH from it:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+. "$HOME/.cargo/env"
+export EDITOR=vim
+[[ -o login ]] && ulimit -n 4096
+```
+
+Every script pays for what is in it, so keep it to what scripts need. Aliases,
+the prompt and keys belong in `init.lua` or `~/.leshrc`. A key bound in `env` is
+gone at the prompt, which makes its keymaps later.
+
+- **Who reads it.** Every lesh in the lesh preset. Not `lesh --emulate sh`,
+  `bash` or `zsh`, not a lesh started under such a name, and not `lesh -f`. A
+  `( )`, a `$( )` and a pipeline do not read it again. There is no second file for
+  login shells and none in `/etc`.
+- **What stays.** Exports, variables, functions, aliases, options and traps, as if
+  the script had set them itself. The last status, `$_`, `$0`, the arguments and
+  `$LINENO` are the script's own. `set -e` and `set -n` end with the file, or a
+  forgotten one would break every script.
+- **A mistake** is printed with its file and line. A syntax error, a pattern
+  without a match or a `${x?}` ends the file, a command that fails does not, and
+  the shell starts either way. Only `exit` ends the shell. `lesh -f` starts one
+  without the file, to repair it.
+- **PATH.** Each lesh started inside another reads the file again. So lesh drops
+  repeats from PATH once, right after the file, and keeps the first of each.
+  Without an `env` file PATH is left alone.
+- **A file that starts lesh**, or a script lesh runs, starts itself. The third one
+  inside the other does not read it and says so. Start that lesh with `-f`.
+- **What is no plain file** (a folder, a FIFO, a device) or cannot be read counts
+  as absent, without a message. A lesh that runs with another user's rights
+  (setuid) does not read it.
+- **`XDG_CONFIG_HOME`** exported there moves `init.lua`, as `ZDOTDIR` in a
+  `.zshenv` moves `.zshrc`.
+- **`lesh.reload`** runs init.lua again and not this file. Open a new shell, or
+  source it: `. ~/.config/lesh/env`.
 
 ## Coming from zsh
 
@@ -51,6 +95,8 @@ ways to have it run yours, oh-my-zsh and all:
 | `init.lua` | `lesh.source("~/.zshrc")` | You move over and want your lesh settings in Lua. |
 | `~/.leshrc` | `. ~/.zshrc` | You keep everything in shell code. |
 | a terminal | `ENV=~/.zshrc lesh` | You want to try it once and change no file. |
+
+Your `~/.zshenv` is not read either: put `. ~/.zshenv` into `~/.config/lesh/env`.
 
 All three run the file as `. ~/.zshrc` does: its aliases, functions, options and
 variables stay. `$ZSH_VERSION` is `5.9` in lesh, so code that tests for zsh takes
@@ -108,6 +154,9 @@ shell file.
 The report has a line for each command of the original: converted, passed
 through or dropped, and why. It names variables, aliases and options and never
 prints a value. The new files are readable by you alone.
+
+Everything goes to the prompt's files, `PATH` and exports too. Scripts and
+`lesh -c` do not read those: copy what they need into [`env`](#the-env-file).
 
 No file is written over. If you have an `init.lua`, the conversion is called
 `converted.lua`; to use it, replace the line that sources your `.zshrc` with

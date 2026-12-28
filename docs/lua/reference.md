@@ -85,7 +85,8 @@ pieces short enough that typing does not wait for them. A config that calls
 `collectgarbage("stop")` keeps the collector stopped.
 
 **`lesh.reload`** runs init.lua again in the same Lua state, as Neovim
-re-sources its config. Every write the file makes through `lesh.*` is
+re-sources its config. It does not read the
+[env file](README.md#the-env-file) again. Every write the file makes through `lesh.*` is
 journalled first, and the reload commits only if the file runs to its end. If
 it raises, each write is undone and every table is as it was: options,
 variables and the environment (export flags included), aliases, the theme,

@@ -1424,6 +1424,12 @@ Every entry is a protected call, so a Lua error is one `lesh: file:line: msg`
 line and never ends the shell. It runs on the host stack only, for now.
 _Avoid_: "the interpreter" when the shell's own executor is also in the sentence.
 
+**Env file** _[lesh]_:
+`${XDG_CONFIG_HOME:-~/.config}/lesh/env` (#355, ADR-0027): shell code every lesh
+in the lesh preset reads first, a script and `-c` too, for PATH and exports. zsh's
+`.zshenv` role. `lesh -f` skips it.
+_Avoid_: "the rc" for it; `$ENV`, which names the shell rc.
+
 **init.lua** _[lesh]_:
 `${XDG_CONFIG_HOME:-~/.config}/lesh/init.lua`, the Lua config an interactive
 shell runs before its **shell rc** (`$ENV`, else `~/.leshrc`). When both exist,

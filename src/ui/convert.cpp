@@ -2532,6 +2532,8 @@ bool convert_config_file(const runtime::shell_state& shell, std::string_view fil
 		append_string(report, main_file);
 		report += ")` in it, in place of the line that sources the old file.\n";
 	}
+	report += "Scripts and `lesh -c` do not read init.lua. The PATH and the exports they need go, as "
+	          "shell code, into the file `env` in ~/.config/lesh.\n";
 	return true;
 }
 
