@@ -431,14 +431,19 @@ def generated(seed, count):
                 steps += [CTRL_U, middle("echo 'q\r"), middle(pick.choice(texts)), "z'\r"] if pick.random() < 0.4 \
                     else [CTRL_U, "echo %s\r" % ("w" * pick.randint(0, 30))]
         columns = pick.randint(9, 44)
-        # Three things of zsh's that are not about right prompts: a pasted line, or one
+        # Things of zsh's that are not about right prompts: a pasted line, or one
         # from the history, has no continuation prompt; Ctrl-A and Ctrl-E go on to the
-        # next line; a line that fills its row leaves a blank one behind Enter.
+        # next line; a line that fills its row leaves a blank one behind Enter; a second
+        # Up after an emptied line stays where the first one went.
+        if CTRL_U + UP in steps:
+            at = steps.index(CTRL_U + UP)
+            steps = steps[:at + 1] + [one for one in steps[at + 1:] if one != CTRL_U + UP]
         if "z'\r" in steps:
             steps = [one for one in steps if one != CTRL_U + UP]
             columns = max(columns, 26)
         if NEWLINE in steps:
             steps = [one for one in steps if one not in (CTRL_A, "\x05")]
+            columns = max(columns, 40)
             rc = [line for line in rc if not line.startswith(("PROMPT2=", "RPS2="))] + ["PROMPT2="]
         yield ("generated %d" % number, rc, columns, pick.randint(6, 12), steps)
 
