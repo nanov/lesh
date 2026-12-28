@@ -137,6 +137,28 @@ TEST_F(EnvFile, WhatIsNoFileCountsAsNone) {
 	}
 }
 
+// The shell with another group's rights than its user's: a copy that only its owner
+// may run, in another group the owner is in anyway, so it gives nobody anything.
+TEST_F(EnvFile, AShellWithOtherRightsThanItsUsersDoesNotReadIt) {
+	env_says("echo env\n");
+	gid_t groups[64];
+	const int count = ::getgroups(64, groups);
+	const std::string copy = scratch.file("lesh");
+	std::filesystem::copy_file(LESH_BINARY, copy);
+	ASSERT_EQ(::chmod(copy.c_str(), 0700), 0);
+	EXPECT_EQ(sh("./lesh -c 'echo on'"), "env\non\n") << "the copy as it is";
+	for (int i = 0; i < count; ++i) {
+		if (groups[i] == ::getgid() || ::chown(copy.c_str(), static_cast<uid_t>(-1), groups[i]) != 0 ||
+		    ::chmod(copy.c_str(), 02700) != 0)
+			continue;
+		if (sh("./lesh -f -c '[ $GID = $EGID ] || echo other'") != "other\n")
+			continue;
+		EXPECT_EQ(sh("./lesh -c 'echo on'"), "on\n");
+		return;
+	}
+	GTEST_SKIP() << "no group to give it, or a file system without setgid";
+}
+
 // The file starting lesh: read once more inside itself, and then no more.
 TEST_F(EnvFile, AFileThatStartsLeshIsStopped) {
 	env_says("echo \"env $LESH_ENV_DEPTH\"; /usr/bin/env | grep LESH_ENV\n");
