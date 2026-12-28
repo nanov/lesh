@@ -135,7 +135,7 @@ bool editor_host::classify(std::string_view name, std::uint32_t& kind, bool read
 		found = _directories == nullptr ? resolves_on_path(path, name)
 		                                : _directories->find_command(path, name, reads);
 	}
-	if (!found.has_value())
+	if (!found.has_value() || (!*found && _knowledge->history_word(name)))
 		return false;
 	kind = *found ? LESH_COMMAND_EXTERNAL : LESH_COMMAND_UNKNOWN;
 	return true;

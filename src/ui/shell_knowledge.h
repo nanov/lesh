@@ -254,6 +254,13 @@ public:
 	// zsh's option of that name: `a{bc}` is `ab ac`, so what is inserted quotes it.
 	[[nodiscard]] virtual bool braceccl() const { return false; }
 
+	// Whether Enter may put something from the history in place of `word`, `!!`
+	// or `^a^b^`: it names no command yet, and no unknown one either.
+	[[nodiscard]] virtual bool history_word(std::string_view word) const {
+		(void)word;
+		return false;
+	}
+
 	// THE SHELL'S OWN EXECUTABLE, absolute (#409): what OSC 7577 tells a
 	// terminal to start again. Empty when unknown, and nothing is reported.
 	[[nodiscard]] virtual std::string_view own_path() const { return {}; }

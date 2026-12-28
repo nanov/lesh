@@ -79,6 +79,12 @@ public:
 	bool generation_known = false;
 	std::uint64_t settings_generation = 0;
 
+	// A shell whose prompt expands a `!`.
+	bool expands_history = false;
+	[[nodiscard]] bool history_word(std::string_view word) const override {
+		return expands_history && (word.find('!') != std::string_view::npos || word.starts_with('^'));
+	}
+
 	[[nodiscard]] ui::command_kind classify(std::string_view name) const override {
 		asked.push_back(std::string{name});
 		const auto found = _names.find(name);

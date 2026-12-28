@@ -23,6 +23,7 @@
 
 #include "ui/shell_knowledge.h"
 #include "runtime/builtins.h"
+#include "runtime/history_expand.h"
 #include "runtime/shell_state.h"
 #include "runtime/zsh_options.h"
 #include "substrate/assert.h"
@@ -108,6 +109,11 @@ public:
 	[[nodiscard]] bool braceccl() const override {
 		assert_readable();
 		return _state->opts().on(runtime::zsh_opt::opt::braceccl);
+	}
+
+	[[nodiscard]] bool history_word(std::string_view word) const override {
+		assert_readable();
+		return runtime::editor_expands_history(*_state, word);
 	}
 
 	[[nodiscard]] std::string_view own_path() const override { return _state->own_path(); }

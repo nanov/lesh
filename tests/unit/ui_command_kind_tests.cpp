@@ -463,6 +463,19 @@ TEST(UiCommandKind, WithAPathThatResolvesNothingACommandNameIsUnknown) {
 	EXPECT_TRUE(fixture.has("ls -l", "ls", "command.unknown"));
 }
 
+TEST(UiCommandKind, AnEventOfTheHistorysIsNoUnknownCommand) {
+	// #512: Enter puts a line in the place of `!!`, so nobody knows its command yet.
+	paint_fixture fixture;
+	fixture.shell.set_path("/nonexistent");
+	fixture.shell.expands_history = true;
+	EXPECT_FALSE(fixture.has("!!", "!!", "command.unknown"));
+	EXPECT_FALSE(fixture.has("!make x", "!make", "command.unknown"));
+	EXPECT_FALSE(fixture.has("^a^b^", "^a^b^", "command.unknown"));
+	EXPECT_TRUE(fixture.has("make !!", "make", "command.unknown"));
+	fixture.shell.expands_history = false;
+	EXPECT_TRUE(fixture.has("!!", "!!", "command.unknown"));
+}
+
 TEST(UiCommandKind, ACommandNameInsideASubstitutionIsClassifiedToo) {
 	// #104 parses interiors after the top level, so an interior command name is a
 	// node like any other and needs no second code path (#124).

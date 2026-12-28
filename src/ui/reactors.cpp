@@ -457,7 +457,9 @@ private:
 			if ((count == 0) != (role == word_role::command_name))
 				break;
 			const span at = _tree->span_of(w);
-			if (at.end() > _source.size() || (_tree->token_at(w.first_token).flags & flag_literal) == 0)
+			// `!$` is a word of the history's, whatever it will be.
+			if (at.end() > _source.size() || (_tree->token_at(w.first_token).flags & flag_literal) == 0 ||
+			    _source.substr(at.offset, at.length).find('!') != std::string_view::npos)
 				break;
 			words[count] = _source.substr(at.offset, at.length);
 			spans[count] = at;

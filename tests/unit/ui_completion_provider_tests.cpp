@@ -90,6 +90,10 @@ public:
 		return command_kind::unknown;
 	}
 	[[nodiscard]] bool path(std::string_view& out) const override { return variable("PATH", out); }
+	[[nodiscard]] bool history_word(std::string_view word) const override {
+		return expands_history && word.find('!') != std::string_view::npos;
+	}
+	bool expands_history = false;
 	[[nodiscard]] bool variable(std::string_view name, std::string_view& out) const override {
 		const auto found = _variables.find(std::string{name});
 		if (found == _variables.end())
@@ -848,6 +852,19 @@ TEST(UiCompleteOnAPause, TextIsNotCompletedAndEverythingElseIs) {
 	}
 	EXPECT_FALSE(f.run("ls \"al").candidates.empty()) << "Tab still does";
 	EXPECT_FALSE(f.pause("echo \"a\"; ls al").candidates.empty());
+}
+
+TEST(UiCompletionProviders, APauseOnAnEventOfTheHistorysOpensNothing) {
+	// #512: Enter replaces the `!`, and files whose name holds one are no answer to it.
+	fixture f;
+	f.directories.file("", "alpha!x");
+	EXPECT_FALSE(f.pause("ls alpha!").candidates.empty());
+	f.shell.expands_history = true;
+	for (const char* line : {"ls alpha!", "ls !", "ls !$", "!", "!!"})
+		EXPECT_TRUE(f.pause(line).candidates.empty()) << line;
+	EXPECT_FALSE(f.run("ls alpha!").candidates.empty()) << "Tab still asks";
+	EXPECT_FALSE(f.pause("ls alpha\\!").candidates.empty()) << "that one is a character";
+	EXPECT_FALSE(f.pause("ls !$ al").candidates.empty()) << "another word";
 }
 
 // ---------------------------------------------------------------------------

@@ -1216,6 +1216,20 @@ namespace {
 	       && longer[same - 1] != '\\';
 }
 
+// Whether the word that ends `line` holds a `!` that history expansion reads.
+[[gnu::noinline]] bool holds_event(const shell_knowledge& shell, std::string_view line) {
+	if (line.find('!') == std::string_view::npos || !shell.history_word("!"))
+		return false;
+	bool holds = false;
+	for (std::size_t at = 0; at < line.size(); ++at) {
+		if (line[at] == '\\')
+			++at;
+		else if (line[at] == '!' || line[at] == ' ')
+			holds = line[at] == '!';
+	}
+	return holds;
+}
+
 } // namespace
 
 bool shell_completer::speaks_for(const completion_query& query, token_under_cursor& found) const {
@@ -1413,6 +1427,9 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	into.replace_from = found.from;
 	into.replace_to = cursor;
 	_held.live = false;
+	// `!!` is Enter's to replace, and a list of names beside it says nothing.
+	if (query.automatic && _knowledge != nullptr && holds_event(*_knowledge, query.buffer.substr(0, cursor)))
+		return;
 	const completion_reply* told = nullptr;
 	if (_functions != nullptr && at) {
 		switch (_functions->ask(query, *at)) {
