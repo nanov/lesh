@@ -5704,13 +5704,13 @@ bool expander::combine_arrays(std::string_view spec, std::string_view name, bool
 		if (!other_array)
 			other.truncate(0);
 		size_t kept = 0;
-		for (size_t i = 0; i < words.size(); ++i) {
-			bool in_other = false;
-			for (size_t j = 0; j < other.size() && !in_other; ++j)
-				in_other = other[j] == words[i];
-			if (in_other == (op == '*'))
-				words[kept++] = words[i];
-		}
+		for_each_in_other(
+			static_cast<uint32_t>(words.size()), [&](uint32_t i) { return words[i]; },
+			static_cast<uint32_t>(other.size()), [&](uint32_t i) { return other[i]; },
+			[&](uint32_t i, bool in_other) {
+				if (in_other == (op == '*'))
+					words[kept++] = words[i];
+			});
 		words.truncate(kept);
 		return true;
 	}

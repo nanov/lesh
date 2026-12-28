@@ -1,7 +1,7 @@
 #pragma once
 
 // THE FIRST OF EQUAL ELEMENTS KEPT (#479): `typeset -U`, a tied scalar with -U
-// and `${(u)a}`.
+// and `${(u)a}`. And which elements of one list are in another.
 
 #include "leshtl/hash.h"
 #include "leshtl/vector.h"
@@ -49,31 +49,50 @@ void compare_all(uint32_t count, uint32_t first, uint32_t last, const At& at,
 			repeats.push_back(i);
 }
 
+// Positions of a list, found by the element there.
 template <typename At>
-void look_up_all(uint32_t count, const At& at, lesh::tl::vector<uint32_t>& repeats) {
-	// Half the hash beside the position, plus one; zero is a free bucket.
-	lesh::tl::vector<uint64_t> table;
-	size_t size = 16;
-	while (size < size_t{count} * 2)
-		size *= 2;
-	table.resize(size);
-	uint64_t steps = count;
-	for (uint32_t i = 0; i < count; ++i) {
-		const std::string_view value = at(i);
+class position_table {
+public:
+	position_table(uint32_t count, const At& at) : _at(at) {
+		size_t size = 16;
+		while (size < size_t{count} * 2)
+			size *= 2;
+		_table.resize(size);
+	}
+
+	// Whether an element equal to `value` is in; if not, position `i` goes in,
+	// which holds it, unless `i` is `none`.
+	static constexpr uint32_t none = UINT32_MAX;
+	bool holds(std::string_view value, uint32_t i = none) noexcept {
 		const uint64_t hash = lesh::tl::hash_bytes(value);
 		const uint64_t half = hash & 0xffffffff00000000u;
-		size_t b = hash & (size - 1);
-		while (table[b] != 0 && ((table[b] & 0xffffffff00000000u) != half ||
-		                         at(static_cast<uint32_t>(table[b]) - 1) != value)) {
-			b = (b + 1) & (size - 1);
+		size_t b = hash & (_table.size() - 1);
+		uint64_t steps = 1;
+		while (_table[b] != 0 && ((_table[b] & 0xffffffff00000000u) != half ||
+		                          _at(static_cast<uint32_t>(_table[b]) - 1) != value)) {
+			b = (b + 1) & (_table.size() - 1);
 			++steps;
 		}
-		if (table[b] != 0)
-			repeats.push_back(i);
-		else
-			table[b] = half | (i + 1);
+		g_unique_steps += steps;
+		if (_table[b] != 0)
+			return true;
+		if (i != none)
+			_table[b] = half | (i + 1);
+		return false;
 	}
-	g_unique_steps += steps;
+
+private:
+	const At& _at;
+	// Half the hash beside the position, plus one; zero is a free bucket.
+	lesh::tl::vector<uint64_t> _table;
+};
+
+template <typename At>
+void look_up_all(uint32_t count, const At& at, lesh::tl::vector<uint32_t>& repeats) {
+	position_table<At> table{count, at};
+	for (uint32_t i = 0; i < count; ++i)
+		if (table.holds(at(i), i))
+			repeats.push_back(i);
 }
 
 } // namespace unique_detail
@@ -92,6 +111,24 @@ void find_repeats(uint32_t count, uint32_t first, uint32_t last, const At& at,
 		unique_detail::compare_all(count, first, last, at, repeats);
 	else
 		unique_detail::look_up_all(count, at, repeats);
+}
+
+// `keep(i, in)` for each of the first list's elements in order, and whether the
+// second list has one equal to it: `${a:|b}` and `${a:*b}`. `keep` may move
+// earlier elements of the first list, which are not looked at again.
+template <typename At, typename Other, typename Keep>
+void for_each_in_other(uint32_t count, const At& at, uint32_t others, const Other& other,
+                       Keep&& keep) {
+	if (uint64_t{count} * others <= kUniqueComparisons * (uint64_t{count} + others)) {
+		for (uint32_t i = 0; i < count; ++i)
+			keep(i, unique_detail::among(other, 0, others, at(i)));
+		return;
+	}
+	unique_detail::position_table<Other> table{others, other};
+	for (uint32_t i = 0; i < others; ++i)
+		(void)table.holds(other(i), i);
+	for (uint32_t i = 0; i < count; ++i)
+		keep(i, table.holds(at(i)));
 }
 
 } // namespace lesh::runtime

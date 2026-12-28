@@ -27,3 +27,6 @@ set -- $(seq 1 3000); for i do set -- a b; done; echo $i $#
 
 --- a function called with the words
 f() { for i in "$@"; do last=$i; done; echo $# $last $1; }; f $(seq 1 3000)
+
+--- ${a:|b} and ${a:*b} of short and long lists, repeats and empty words kept
+a=(x '' y x z y); b=(y '' q); print -rl -- "${(@)a:|b}" -- "${(@)a:*b}"; b=(); print ${#${a:|b}} ${#${(@)a:*b}}; a=({1..300} 7 7 ''); b=({5..290} '' {5..9}); print -r -- ${a:|b}; print ${#${(@)a:*b}} "${(@)${(@)a:*b}[-3,-1]}|"
