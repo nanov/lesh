@@ -6,6 +6,7 @@
 #include "substrate/unwind_canary.h"
 #include "leshtl/heap.h"
 #include "runtime/expander.h"
+#include "runtime/history_expand.h"
 #include "runtime/jobs.h"
 #include "runtime/regex_cache.h"
 #include "runtime/shell_state.h"
@@ -278,6 +279,12 @@ public:
 	// zsh's interactive shell on such input (#347): each line `run_input` reads
 	// goes into the history, its `!` expanded first.
 	void set_typed_on_pipe(bool on) noexcept { _typed_on_pipe = on; }
+	// What a line typed at the terminal is with its `!` expanded, when
+	// `editor_expands_history` says it may hold one.
+	[[nodiscard]] history_answer expand_typed(std::string_view line, tl::string& run,
+	                                          tl::string& shown, bool trial = false) {
+		return expand_history(_state, _runner, _pool, line, run, shown, trial);
+	}
 	// $PROMPT_COMMAND on its own: the terminal session's, before each prompt.
 	void run_prompt_command();
 

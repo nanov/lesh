@@ -48,11 +48,20 @@ remembered& memory() {
 
 bool is_blank(char c) noexcept { return c == ' ' || c == '\t'; }
 bool is_digit(char c) noexcept { return c >= '0' && c <= '9'; }
+bool has_directory(std::string_view path) noexcept {
+	while (path.ends_with('/'))
+		path.remove_suffix(1);
+	return path.find('/') != std::string_view::npos;
+}
+bool has_extension(std::string_view path) noexcept {
+	const size_t dot = path.rfind('.');
+	return dot != std::string_view::npos && path.find('/', dot) == std::string_view::npos;
+}
 
 class history_line {
 public:
-	history_line(shell_state& state, command_runner& runner, tl::buffer_pool& pool, std::string_view line)
-		: _state(state), _runner(runner), _pool(pool), _in(line) {}
+	history_line(shell_state& state, command_runner& runner, tl::buffer_pool& pool, std::string_view line, bool trial)
+		: _state(state), _runner(runner), _pool(pool), _marks(state.history_marks()), _trial(trial), _in(line) {}
 
 	history_answer read(tl::string& run, tl::string& shown);
 
@@ -74,14 +83,16 @@ private:
 		return _at + ahead < _in.size() ? _in.view()[_at + ahead] : '\0';
 	}
 
-	static bool refuse(const char* what, std::string_view subject = {}) {
+	bool refuse(const char* what, std::string_view subject = {}) const {
+		if (_trial)
+			return false;
 		report_zsh({}, "%s%.*s", what, static_cast<int>(subject.size()), subject.data());
 		return false;
 	}
-	static bool no_event(std::string_view name) {
+	bool no_event(std::string_view name) const {
 		return refuse("event not found: ", name);
 	}
-	static bool no_such_event(std::string_view name) {
+	bool no_such_event(std::string_view name) const {
 		return refuse("no such event: ", name);
 	}
 
@@ -96,6 +107,13 @@ private:
 	bool quick_substitution(tl::string& text);
 	bool find_event(char c, tl::string& event, char& after, bool& taken);
 	bool word_number(int argc, int& out);
+	// `x=!#:1`: the word the `!` is in is none of the line's yet.
+	void split(std::string_view event, tl::vector<std::string_view>& all) const {
+		shell_words(event, all);
+		if (_unfinished && !all.empty() &&
+		    all.back().data() + all.back().size() == event.data() + event.size())
+			all.pop_back();
+	}
 	bool words(std::string_view event, int first, int last, tl::string& out);
 	bool modify(tl::string& text, bool colon, bool braced);
 	bool read_sides(bool& all, bool& colon);
@@ -113,13 +131,18 @@ private:
 	shell_state& _state;
 	command_runner& _runner;
 	tl::buffer_pool& _pool;
+	const shell_state::history_characters _marks;
+	const bool _trial;
 	tl::string _in;
 	size_t _at = 0;
 	size_t _frozen = 0;  // before it, `_in` is history's and is not expanded
 	bool _past = false;
 	bool _print_only = false;
+	bool _unfinished = false;  // the event is `!#`, whose last word may go on
+	bool _named = false;  // the event of this `!` has a name: no `%` for it
 	tl::string _default;  // the event a bare `!$` names: the last one named
 	bool _has_default = false;
+	bool _default_is_line = false;  // that was `!#`, and it is longer by now
 	tl::string _nesting;  // `"`, a `(` of `$( )` or a backquote, from the outside
 	tl::vector<tl::small_string> _here;  // the here-documents whose bodies are to come
 	const tl::string* _so_far = nullptr;
@@ -166,10 +189,16 @@ int64_t history_line::events() const {
 // Its words are what `!!:2` counts: the shell's, operators too.
 bool history_line::words(std::string_view event, int first, int last, tl::string& out) {
 	tl::vector<std::string_view> all;
-	shell_words(event, all);
+	split(event, all);
 	const int count = static_cast<int>(all.size());
 	if (last < first || first >= count || last >= count)
 		return refuse("no such word in event");
+	// Blanks before the first word included, as in zsh: a line kept out of the
+	// history by its space stays out of it.
+	if (first == 0 && last == count - 1) {
+		out.assign(event);
+		return true;
+	}
 	// A newline's word is a `;` of the shell's own.
 	const auto inside = [event](std::string_view w) {
 		return w.data() >= event.data() && w.data() + w.size() <= event.data() + event.size();
@@ -190,6 +219,7 @@ bool history_line::words(std::string_view event, int first, int last, tl::string
 // The event of `!!`, `!-2`, `!12`, `!str`, `!?str?`, `!#` and of none.
 bool history_line::find_event(char c, tl::string& event, char& after, bool& taken) {
 	remembered& kept = memory();
+	_named = _unfinished = false;
 	tl::string name;
 	if (c == '?') {
 		for (c = next(); c != '?' && c != '\n' && !_past; c = next())
@@ -216,7 +246,7 @@ bool history_line::find_event(char c, tl::string& event, char& after, bool& take
 		if (!name.empty() && (name.view()[0] == '-' || is_digit(name.view()[0])) && !is_digit(c))
 			break;
 		name.push_back(c);
-		const bool whole = c == '#' || c == '!';
+		const bool whole = c == '#' || c == _marks.bang;
 		c = next();
 		if (whole)
 			break;
@@ -233,15 +263,18 @@ bool history_line::find_event(char c, tl::string& event, char& after, bool& take
 		}
 		if (!_has_default)
 			return no_such_event("0");
-		event = _default;
+		_unfinished = _default_is_line;
+		event = _unfinished ? *_so_far : _default;
 		return true;
 	}
+	_named = true;
 	const std::string_view as = name.view();
-	if (as == "!") {
+	if (as.size() == 1 && as[0] == _marks.bang) {
 		if (!event_back(1, event))
 			return no_such_event("0");
 	} else if (as[0] == '#') {
 		event = *_so_far;
+		_unfinished = true;
 	} else if (const numeric_result n = parse_integer(as, numeric_site::fc_event);
 	           n.status == numeric_parse::ok && n.value != 0) {
 		const int64_t count = events() + 1;
@@ -269,6 +302,8 @@ bool history_line::word_number(int argc, int& out) {
 	} else if (c == '$') {
 		out = argc;
 	} else if (c == '%') {
+		if (_named)
+			return refuse("Ambiguous history reference");
 		if (memory().word < 0)
 			return refuse("% with no previous word matched");
 		out = memory().word;
@@ -297,15 +332,19 @@ bool history_line::expand(tl::string& text, bool& taken) {
 		return true;
 	_default = event;
 	_has_default = true;
+	_default_is_line = _unfinished;
 	tl::vector<std::string_view> all;
-	shell_words(event.view(), all);
+	split(event.view(), all);
 	const int argc = static_cast<int>(all.size()) - 1;
 	bool colon = false;
 	if (c == ':') {
 		colon = true;
 		c = next();
-		if (c == '%' && memory().word >= 0)
+		if (c == '%' && memory().word >= 0) {
+			if (_named)
+				return refuse("ambiguous history reference");  // zsh's other spelling
 			event = memory().event;
+		}
 	}
 	int first = -1;
 	int last = -1;
@@ -342,7 +381,7 @@ bool history_line::quick_substitution(tl::string& text) {
 	bool all = false;
 	bool colon = false;
 	if (!event_back(1, text))
-		return no_event("!");
+		return no_event({&_marks.bang, 1});
 	return read_sides(all, colon) && substitute(text, all) && modify(text, colon, false);
 }
 
@@ -471,10 +510,25 @@ bool history_line::modify(tl::string& text, bool colon, bool braced) {
 		}
 		switch (c) {
 			case 'p': _print_only = true; break;
-			case 'h': keep(modifier::head(text.view(), count())); break;
-			case 't': keep(modifier::tail(text.view(), count())); break;
-			case 'r': keep(modifier::root(text.view())); break;
-			case 'e': keep(modifier::extension(text.view())); break;
+			// Unlike `${x:t}`, one that finds nothing to take off is an error.
+			case 'h': {
+				const int64_t parts = count();
+				if (parts == 0 && !has_directory(text.view()))
+					return refuse("modifier failed: h");
+				keep(modifier::head(text.view(), parts));
+				break;
+			}
+			case 't':
+				if (!has_directory(text.view()))
+					return refuse("modifier failed: t");
+				keep(modifier::tail(text.view(), count()));
+				break;
+			case 'r':
+			case 'e':
+				if (!has_extension(text.view()))
+					return refuse(c == 'r' ? "modifier failed: r" : "modifier failed: e");
+				keep(c == 'r' ? modifier::root(text.view()) : modifier::extension(text.view()));
+				break;
 			case 'a': case 'A': case 'P': path(text, c); break;
 			case 'l': case 'u': {
 				tl::arena_array<char> out{_pool, text.size() + 1};
@@ -483,6 +537,8 @@ bool history_line::modify(tl::string& text, bool colon, bool braced) {
 				break;
 			}
 			case 'c': {
+				if (_trial)
+					break;
 				tl::string found;
 				if (text.view().find('/') != std::string_view::npos || !_runner.command_path(text.view(), found))
 					return refuse("modifier failed: c");
@@ -611,7 +667,6 @@ void history_line::step(char c, tl::string& run, tl::string& shown) {
 history_answer history_line::read(tl::string& run, tl::string& shown) {
 	bool changed = false;
 	bool bare = false;  // a `\!` between double quotes
-	const bool comments = _state.zsh_option_on(static_cast<size_t>(zsh_opt::row("interactivecomments")));
 	_so_far = &shown;
 	if (event_back(1, _default))
 		_has_default = true;
@@ -625,7 +680,7 @@ history_answer history_line::read(tl::string& run, tl::string& shown) {
 	};
 	while (_at < _in.size() && is_blank(peek()))
 		copy(1, run, shown);
-	if (peek() == '^') {
+	if (_marks.hat != '\0' && peek() == _marks.hat) {
 		tl::string text;
 		if (!quick_substitution(text))
 			return history_answer::failed;
@@ -635,23 +690,30 @@ history_answer history_line::read(tl::string& run, tl::string& shown) {
 	while (_at < _in.size()) {
 		const char c = peek();
 		const bool quoted = !_nesting.empty() && _nesting.view().back() == '"';
-		if (_at < _frozen || stopped) {
+		if (stopped) {
 			step(c, run, shown);
 			continue;
 		}
-		if (c == '\\' && quoted && peek(1) == '!') {
-			shown.append("\\!");
-			run.push_back('!');
+		if (c == '\\' && quoted && peek(1) == _marks.bang) {
+			shown.push_back('\\');
+			shown.push_back(_marks.bang);
+			run.push_back(_marks.bang);
 			_at += 2;
 			bare = true;
 			continue;
 		}
-		if (c == '#' && comments && _nesting.empty() &&
+		if (_at < _frozen) {
+			step(c, run, shown);
+			continue;
+		}
+		// A comment, which this shell has at a prompt with and without
+		// interactivecomments.
+		if (c == '#' && _nesting.empty() &&
 		    (shown.empty() || is_blank(shown.view().back()) || shown.view().back() == '\n')) {
 			copy(std::min(_in.view().find('\n', _at), _in.size()) - _at, run, shown);
 			continue;
 		}
-		if (c != '!') {
+		if (c != _marks.bang) {
 			step(c, run, shown);
 			continue;
 		}
@@ -683,8 +745,14 @@ history_answer history_line::read(tl::string& run, tl::string& shown) {
 } // namespace
 
 history_answer expand_history(shell_state& state, command_runner& runner, tl::buffer_pool& pool,
-                              std::string_view line, tl::string& run, tl::string& shown) {
-	return history_line{state, runner, pool, line}.read(run, shown);
+                              std::string_view line, tl::string& run, tl::string& shown,
+                              bool trial) {
+	if (!trial)
+		return history_line{state, runner, pool, line, false}.read(run, shown);
+	const remembered before = memory();
+	const history_answer answer = history_line{state, runner, pool, line, true}.read(run, shown);
+	memory() = before;
+	return answer;
 }
 
 } // namespace lesh::runtime

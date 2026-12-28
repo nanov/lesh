@@ -463,3 +463,53 @@ echo q; echo q
 ^Q^&&^
 ^
 __
+
+--- modifiers that fail, and a word that is not there
+t() { PS1= PS2= PROMPT_EOL_MARK= HISTFILE= $TESTEE -fis 2>&1 | tr -d '\r' | sed -E 's/^ *//; /^$/d; s/^[^ ]*(zsh|lesh):/X:/'; echo "--"; }
+t <<'__'
+echo abc
+echo !$:h
+echo !!:$:t
+echo !$:r !$:e
+echo $?
+__
+t <<'__'
+echo ABC D
+echo !?ABC?:%
+echo !ec:%
+__
+t <<'__'
+echo a b !#:1 !#:2* !:1
+echo x=!#:0 "c d!#:1" e\ f!#:1
+echo a !#:1-2= !:2*=
+__
+
+--- a nested quote is one word
+print -rl -- ${(z)${:-'"$(p "a b")" "`p "c d"`" "${x:-"e f"}" g'}}
+
+--- histchars
+t() { PS1= PS2= PROMPT_EOL_MARK= HISTFILE= $TESTEE -fis 2>&1 | tr -d '\r' | sed -E 's/^ *//; /^$/d; s/^[^ ]*(zsh|lesh):/X:/'; echo "--"; }
+t <<'__'
+echo one two
+histchars=@+
+echo !! @$
++two+six
+echo $histchars $HISTCHARS
+unset histchars
+echo x !$
+__
+t <<'__'
+echo one two
+HISTCHARS=
+echo !! !$
+^one^two
+__
+print -r - $histchars $HISTCHARS ${(t)histchars}
+
+--- nothing but a typed line is expanded
+print -r - 'echo script !! a!b' > s.sh; . ./s.sh; $TESTEE -f ./s.sh; $TESTEE -fc 'echo c !! a!b'; eval 'echo eval !! !$'
+setopt banghist; echo on !! !$; [[ -o banghist ]] && echo yes
+
+--- how a listing quotes the !
+x='a!b'; print -r - ${(q)x} ${(qq)x} ${(q+)x}; typeset -p x; alias z='p !x'; alias z
+unsetopt banghist; print -r - ${(q)x} ${(q+)x}; typeset -p x; alias z

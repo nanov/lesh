@@ -3886,7 +3886,7 @@ tree tree_walking_executor::next_typed(std::string_view source, size_t& at, tl::
 	history_console* const history = _state.history();
 	if (history != nullptr)
 		history->run_typed({});  // the last line runs no more
-	if (may_expand_history(line) && zsh_opt::bang_is_special())
+	if (_state.interactive() && expands_history(_state, line))
 		answer = expand_history(_state, _runner, _pool, line, typed, shown);
 	if (answer != history_answer::unchanged)
 		line = shown.view();

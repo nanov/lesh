@@ -3,15 +3,17 @@
 #include "leshtl/arena.h"
 #include "leshtl/string.h"
 
+#include "runtime/shell_state.h"
+
 #include <cstdint>
 #include <string_view>
 
 // History expansion, `!!`, `!$` and `^a^b^`, of a line typed at the prompt:
 // zsh's hist.c, histsubchar and what it calls (#347). Under banghist only, and
-// only for a line that holds a `!` or starts with a `^`.
+// only for a line that holds a `!` or starts with a `^`, or with what $histchars
+// has in their place.
 namespace lesh::runtime {
 
-class shell_state;
 class command_runner;
 
 enum class history_answer : std::uint8_t {
@@ -24,13 +26,31 @@ enum class history_answer : std::uint8_t {
 
 // Whether the line can hold an expansion at all: the one test a line without
 // one pays.
-[[nodiscard]] inline bool may_expand_history(std::string_view line) noexcept {
-	return line.find('!') != std::string_view::npos || line.starts_with('^') ||
-	       (line.starts_with(' ') && line.find('^') != std::string_view::npos);
+[[nodiscard]] inline bool may_expand_history(
+	std::string_view line, shell_state::history_characters marks) noexcept {
+	if (marks.bang == '\0') [[unlikely]]
+		return false;
+	return line.find(marks.bang) != std::string_view::npos ||
+	       (marks.hat != '\0' && (line.starts_with(marks.hat) ||
+	                              (line.starts_with(' ') && line.find(marks.hat) != std::string_view::npos)));
 }
 
+// The same with the shell's options: banghist, and what $histchars says.
+[[nodiscard]] inline bool expands_history(const shell_state& state, std::string_view line) noexcept {
+	constexpr auto banghist = static_cast<size_t>(zsh_opt::row("banghist"));
+	return state.zsh_option_on(banghist) && may_expand_history(line, state.history_marks());
+}
+// And for a line of the editor's, where the bash preset has no expansion.
+[[nodiscard]] inline bool editor_expands_history(const shell_state& state,
+                                                 std::string_view line) noexcept {
+	return state.current_emulation().shell != emulation::bash && expands_history(state, line);
+}
+
+// A `trial` reports nothing and leaves nothing for the next line: what `:&` and
+// `!%` go by stays as it was.
 [[nodiscard]] history_answer expand_history(shell_state& state, command_runner& runner,
                                             tl::buffer_pool& pool, std::string_view line,
-                                            tl::string& run, tl::string& shown);
+                                            tl::string& run, tl::string& shown,
+                                            bool trial = false);
 
 } // namespace lesh::runtime
