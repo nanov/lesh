@@ -43,6 +43,20 @@ as `lesh.opt.vi`, `lesh.opt.autosuggest` and so on. History lives in
 `$LESH_HISTDIR` (default `~/.local/share/lesh`), and `SAVEHIST` caps what is kept
 on disk; `HISTFILE` is not read.
 
+`!!`, `!$`, `!str`, `^old^new^` and the rest of history expansion work as in zsh.
+Enter replaces them, prints the line it is about to run, and keeps that line in the
+history; nothing changes while you type. Only a typed line is read this way, never a
+script, `-c`, `eval`, a sourced file or init.lua. A `!` in single quotes, behind a
+backslash or right before a closing double quote (`"done!"`) is a plain character,
+and so is one in a comment. As in zsh, `$!` with something right behind it, `$!)` or
+`$!|cat`, is taken for an event: write `${!}` there. `setopt histverify` puts the new line on the prompt first.
+`unsetopt banghist` turns it all off.
+
+`rm *` and `rm dir/*` typed at the prompt ask first: `sure you want to delete all 12
+files in /tmp/x [yn]?`. `n`, Enter and Ctrl-C remove nothing and drop the rest of
+the line. It asks in functions as well, and not in scripts, sourced files or subshells.
+`setopt rmstarsilent` turns the question off.
+
 A `.zshrc`'s key bindings carry over: `bindkey` takes zsh's key strings
 (`^R`, `\e[A`, `\C-x`), keymap names (`main`, `viins`, `vicmd`, `isearch`) and
 widget names, and maps each widget to a lesh action when the binding is made.

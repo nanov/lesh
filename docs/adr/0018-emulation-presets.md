@@ -220,6 +220,23 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   readonly, an array, a hash" test one word more. One that names itself in a
   function, `local -n x=x`, is reported and unset, where bash reaches the
   outer x.
+- **`banghist` is on and `rmstarsilent` off in the lesh preset, as in zsh, and
+  both now act at the prompt** (#512). Until then only a shell on a pipe
+  (`lesh -fis`) expanded a `!`. The terminal session expands an accepted line
+  before it is recorded, so the history, `preexec` and the shell see the result;
+  `next_typed` does it for the pipe. Neither is on the way of `-c`, a script,
+  `eval`, `.` or `lesh.cmd`. The bash preset's editor still expands nothing,
+  although its `banghist` is on. Where lesh parts from zsh:
+  - A `!` before a closing `"` is text (`"hi!"`), where zsh reads on into the
+    next line. A `!` in a comment is text with `interactivecomments` off too,
+    because lesh always reads comments at a prompt.
+  - An event's number is its place in `history`, where lesh lists a repeated
+    line once.
+  - After an event that is not there, lesh prints the message alone; zsh also
+    prints what it had expanded so far.
+  - `rm *` in an empty folder fails with "no matches found" and no question.
+    `rm {a,b}/*` asks once and shows the folder as typed. Ctrl-C at the question
+    is status 130, in zsh 1.
 - `emulate -l` lists lesh's seven options too, so its line counts are seven more
   than zsh's; tests/spec_zsh_native/emulate.spec records that as a divergence.
 - Conformance runs the testee as `sh`, whose preset differs from the old
