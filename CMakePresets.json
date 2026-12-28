@@ -44,6 +44,14 @@
         "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON",
         "LESH_TRACE_LOGGING": "OFF"
       }
+    },
+    {
+      "name": "order",
+      "inherits": "release",
+      "displayName": "Release in which each function reports its first call, for tools/order_file.py",
+      "cacheVariables": {
+        "LESH_FUNCTION_TRACE": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -58,6 +66,10 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "order",
+      "configurePreset": "order"
     }
   ],
   "testPresets": [

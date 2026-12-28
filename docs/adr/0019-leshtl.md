@@ -1125,12 +1125,19 @@ would stop lesh from launching.
 
 ### Function order
 
-`src/lesh.order` lists the 374 functions that a few ordinary scripts reach, and
-the release link lays them side by side. A page of code first touched is a page
+`src/lesh.order` lists the functions that a few ordinary scripts and a prompt
+reach, and the release link lays them side by side. A page of code first touched is a page
 fault of about 6k instructions, and by source file a ten-line script touched 59
-pages of code. `tools/order_file.py` rewrites the list from the release binary.
-The linker ignores a name that is gone, so a stale list costs page faults and
-nothing else.
+pages of code. The linker ignores a name that is gone, so a stale list costs page
+faults and nothing else.
+
+`tools/order_file.py` mends the list from the `order` preset's build, a release
+build in which each function reports its first call. It used lldb before, which
+needs macOS's Developer Mode. The report goes in after inlining, so the two
+builds have the same functions, all 7,273 of them. Assembly and thunks report
+nothing and keep their places. A thunk's name has its offset in the class: a pointer
+added to one base of `shell_state` renamed three that every start calls, and each cost a
+page.
 
 Since #418 the constants of a start are laid the same way. `lesh -c true` read
 strings from nine pages and tables from eight, and how many of them it hit

@@ -165,6 +165,17 @@ endif()
 
 # testing
 add_subdirectory("include/googletest")
+
+# A release build in which each function reports its first call, for
+# tools/order_file.py (the `order` preset). The call is put in after inlining, so
+# the functions are the ones the release binary has.
+option(LESH_FUNCTION_TRACE "Report the first call of each function" OFF)
+if(LESH_FUNCTION_TRACE)
+	add_library(lesh_function_trace STATIC tools/function_trace.c)
+	target_compile_options(lesh_function_trace PRIVATE -fno-lto)
+	link_libraries(lesh_function_trace)
+	add_compile_options(-finstrument-function-entry-bare)
+endif()
 enable_testing()
 
 # ---------------------------------------------------------------------------
@@ -686,6 +697,11 @@ set(LUAJIT_XCFLAGS "-DLUAJIT_DISABLE_PROFILE -DLUAJIT_DISABLE_FFI -DLUAJIT_ENABL
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 	string(APPEND LUAJIT_XCFLAGS " -DLUA_USE_APICHECK -DLUA_USE_ASSERT")
 endif()
+# Not XCFLAGS, which its host tools are built with too.
+set(LUAJIT_TRACE "")
+if(LESH_FUNCTION_TRACE)
+	set(LUAJIT_TRACE "TARGET_FLAGS=-finstrument-function-entry-bare")
+endif()
 set(LUAJIT_ENV "")
 if(APPLE)
 	set(LUAJIT_DEPLOYMENT_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}")
@@ -711,7 +727,7 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E env ${LUAJIT_ENV}
 		${LESH_MAKE} -C "${LUAJIT_BUILD_DIR}/src" -j8 --no-print-directory -s
 		libluajit.a luajit.h BUILDMODE=static
-		"CC=${CMAKE_C_COMPILER}" "XCFLAGS=${LUAJIT_XCFLAGS}"
+		"CC=${CMAKE_C_COMPILER}" "XCFLAGS=${LUAJIT_XCFLAGS}" ${LUAJIT_TRACE}
 	DEPENDS ${LUAJIT_VENDORED} "${CMAKE_BINARY_DIR}/luajit-flags.txt"
 	COMMENT "Building vendored LuaJIT"
 	VERBATIM)
