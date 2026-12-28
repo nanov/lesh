@@ -62,6 +62,8 @@ TEST(AliasPacks, EveryRowIsFoundByItsNameAndNoOtherWordIs) {
 	EXPECT_EQ(packs::pack_named("gi"), packs::kNone);
 	EXPECT_FALSE(packs::may_have(0, "gst"));
 	EXPECT_FALSE(packs::may_have(packs::kLetters, ""));
+	for (const std::string_view word : {"./x", "/bin/ls", "'gst'", "true", "echo"})
+		EXPECT_FALSE(packs::may_have(packs::kLetters, word)) << word;
 	EXPECT_FALSE(packs::owns(""));
 }
 

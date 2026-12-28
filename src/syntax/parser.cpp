@@ -2016,7 +2016,7 @@ private:
 	// `name ( ) compound-command`. There is no keyword, so this is recognised by
 	// SHAPE: a word in command position followed by `(` then `)`. It must be
 	// checked before parse_command consumes the name as a command.
-	[[nodiscard]] bool at_function_definition() noexcept {
+	[[nodiscard]] [[gnu::always_inline]] bool at_function_definition() noexcept {
 		if (peek().kind != token_kind::word || peek_reserved() != reserved::none)
 			return false;
 		token after[2];
@@ -2030,6 +2030,10 @@ private:
 		return after[0].kind == token_kind::lparen &&
 		       after[1].kind == token_kind::rparen;
 	}
+	// The same, for an alias of a pack: apart, so that the test above stays inside
+	// parse_command_or_compound, which every command goes through.
+	[[nodiscard]] [[gnu::noinline, gnu::cold]] bool defines_function() noexcept { return at_function_definition(); }
+
 
 	// Lexes the next tokens WITHOUT consuming them, from wherever the next token
 	// would actually come from: the innermost alias body first, the ones outside it
@@ -3509,7 +3513,7 @@ private:
 			    (!Suffix || !_aliases->lookup_suffix_alias(name, value)))
 				return;
 			// `gst() { ... }` with the git pack on defines gst (#519).
-			if (_aliases->gives_way_to_function(value) && at_function_definition())
+			if (_aliases->gives_way_to_function(value) && defines_function())
 				return;
 
 			// Cycle guard: `alias a=b; alias b=a` must terminate. POSIX says an

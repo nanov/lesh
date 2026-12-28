@@ -3751,6 +3751,8 @@ private:
 	// The user's alias `name` out of the table, and no word to the packs.
 	bool erase_alias(std::string_view name);
 	[[nodiscard]] size_t shown_pack_row(std::string_view name) const noexcept;
+	bool find_own_alias(std::string_view name, std::string_view& value) const;
+	bool find_alias_or_packs(std::string_view name, std::string_view& value) const;
 	[[nodiscard]] bool find_pack_alias(std::string_view name, std::string_view& value) const noexcept;
 	bool _suffix_aliases = false;  // `alias -s` was used, ever
 	uint16_t _rare_grammar = 0;    // words_disabled, suffix_aliases and token_aliases

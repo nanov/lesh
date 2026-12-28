@@ -1007,12 +1007,25 @@ bool shell_state::aliases_name_functions() const noexcept {
 }
 
 bool shell_state::find_alias(std::string_view name, std::string_view& value) const {
+	// Without a pack this test is all that the packs cost.
+	if (_pack_letters != 0) [[unlikely]]
+		return find_alias_or_packs(name, value);
+	return find_own_alias(name, value);
+}
+
+inline bool shell_state::find_own_alias(std::string_view name, std::string_view& value) const {
 	const alias_entry* const found = _aliases.find(name);
 	if (found == nullptr)
-		return alias_packs::may_have(_pack_letters, name) && find_pack_alias(name, value);
+		return false;
 	value = found->value();
 	found->lent = true;
 	return true;
+}
+
+[[gnu::noinline]] bool shell_state::find_alias_or_packs(std::string_view name, std::string_view& value) const {
+	if (!alias_packs::may_have(_pack_letters, name)) [[likely]]
+		return find_own_alias(name, value);
+	return find_own_alias(name, value) || find_pack_alias(name, value);
 }
 
 void shell_state::define_function(std::string_view name, const syntax::tree& t,

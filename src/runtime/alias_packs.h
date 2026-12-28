@@ -40,7 +40,11 @@ struct pack_info {
 // shift, and most command words stop there.
 [[nodiscard]] std::uint32_t letters_of(pack_set on) noexcept;
 [[nodiscard]] inline bool may_have(std::uint32_t letters, std::string_view name) noexcept {
-	return letters != 0 && !name.empty() && (letters >> (static_cast<unsigned char>(name[0]) & 31) & 1) != 0;
+	if (letters == 0 || name.empty())
+		return false;
+	// `>> 6` is 0 for what is before the letters, so `./x` is not taken for an `n`.
+	const auto first = static_cast<unsigned char>(name[0]);
+	return (letters >> (first & 31) & (first >> 6) & 1) != 0;
 }
 // Those of all packs, for a caller that must not read the table to know them.
 inline constexpr std::uint32_t kLetters = 1u << ('b' & 31) | 1u << ('d' & 31) | 1u << ('g' & 31)
