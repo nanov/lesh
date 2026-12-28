@@ -410,14 +410,14 @@ load: no Lua runs and no variable is looked up while completing.
 |---|---|---|---|
 | `case` | `"sensitive"`, `"insensitive"`, `"smart"` | `"smart"` | How typed letters match names. `smart` ignores case until the typed text holds an uppercase letter, zsh's `matcher-list 'm:{a-z}={A-Z}'`. Only ASCII letters fold. When a match ignored case, a Tab that inserts the candidates' agreement writes it in their case: `cd do` Tab over `Documents` and `Downloads` gives `cd Do`. |
 | `fuzzy` | `true`, `false` | `true` | When no name starts with the typed text, offer names that contain it, and when none do, names that contain its letters in order (`gco` finds `git-checkout`). fish's fallback order. A Tab whose prefix matches never runs the fallbacks. |
-| `menu` | `"select"` (or `"below"`), `"cycle"`, `"list"`, `"popup"` | `"select"` | What an ambiguous Tab opens. `select` is a navigable menu on the first entry: Tab and the arrows move, Enter takes the entry (zsh's `menu select`). `cycle` writes each entry into the line as Tab moves to it, and Enter adds the trailer (zsh's `menu_complete`). `list` shows the candidates with nothing selected; the next key closes the list and then does what it does on the line, so Enter runs the line and Tab lists again (bash). These three draw the menu below the line. `popup` draws a small list at the start of the word being completed instead: by default a kind glyph (`lesh.theme.kinds`; the letters `c` command, `v` variable, `d` directory, `f` file, `x` executable, `l` link), the name with the matched letters highlighted, and a dim description (until a source supplies descriptions, the table a command came from: `builtin`, `function`, `alias`). `popup` below sets its columns, size and placement. See `preselect` and `enter` for what is highlighted on open and what Enter does. Up and Down move (from nothing highlighted, Down or Tab picks the first entry and Up or Shift-Tab the last), Tab and Shift-Tab move to the next and previous entry, wrapping, and count as a move for `enter = "moved"`, Ctrl-Y takes the highlighted entry, typing narrows the list, and Esc closes it, leaving the line exactly as it was when the popup opened. In every menu, a key the list has no use for closes it and then does what it does without one: Ctrl-U clears the line, and a key you bound runs your function. After an entry was inserted, one undo restores the text from before it. It opens below the word, shrunk to the free rows under it when it does not fit, but never under three rows; only the rows it still lacks scroll the screen. `popup = { placement = "above" }` keeps the older rule. To know how many rows are free, lesh asks the terminal for the cursor's row (`CSI ? 6 n`) once per prompt while `menu = "popup"` or `auto` is on, and at the first paint of a popup opened by `complete_popup` otherwise. A terminal that does not answer gets the whole popup below, which may scroll the screen by all of it. |
+| `menu` | `"select"` (or `"below"`), `"cycle"`, `"list"`, `"popup"` | `"select"` | What an ambiguous Tab opens. `select` is a navigable menu on the first entry (zsh's `menu select`). `cycle` does the same. Both write the entry you are on into the line; see "The name in the line" below. `list` shows the candidates with nothing selected; the next key closes the list and then does what it does on the line, so Enter runs the line and Tab lists again (bash). These three draw the menu below the line. `popup` draws a small list at the start of the word being completed instead: by default a kind glyph (`lesh.theme.kinds`; the letters `c` command, `v` variable, `d` directory, `f` file, `x` executable, `l` link), the name with the matched letters highlighted, and a dim description (until a source supplies descriptions, the table a command came from: `builtin`, `function`, `alias`). `popup` below sets its columns, size and placement. See `preselect` and `enter` for what is highlighted on open and what Enter does. Up and Down move (from nothing highlighted, Down or Tab picks the first entry and Up or Shift-Tab the last), Tab and Shift-Tab move to the next and previous entry, wrapping, and count as a move for `enter = "moved"`, and Ctrl-Y keeps the highlighted entry whatever `enter` says. The highlighted entry stands in the line, see "The name in the line" below. With nothing highlighted, typing narrows the list. Esc closes it and gives back the line exactly as you typed it. In every menu, a key the list has no use for closes it and then does what it does without one: Ctrl-U clears the line, and a key you bound runs your function. After an entry was inserted, one undo restores the text from before it. It opens below the word, shrunk to the free rows under it when it does not fit, but never under three rows; only the rows it still lacks scroll the screen. `popup = { placement = "above" }` keeps the older rule. To know how many rows are free, lesh asks the terminal for the cursor's row (`CSI ? 6 n`) once per prompt while `menu = "popup"` or `auto` is on, and at the first paint of a popup opened by `complete_popup` otherwise. A terminal that does not answer gets the whole popup below, which may scroll the screen by all of it. |
 | `auto` | `true`, `false` | `false` | Open the popup by itself while you type a word. It is the popup whatever `menu` says. Tab opens it too when it fills in a common part (see below), and otherwise opens what `menu` says. See "Opening it as you type" below. |
 | `colors` | `"ls"`, `"none"` | `"ls"` | `ls` paints file names from `LS_COLORS` or `LSCOLORS`, or from the defaults `ls` uses when neither is set, the same palette lesh's `ls` builtin resolves and caches. `none` paints nothing. |
 | `groups` | `true`, `false` | `false` | A header row above each kind: `commands`, `builtins`, `functions`, `aliases`, `variables`, `directories`, `files`, in that order (zsh's `group-name ''` with a `format`). Directories therefore come before files. |
 | `dirs_first` | `true`, `false` | `false` | Directories before everything else, each half sorted (zsh's `list-dirs-first`). With `groups` on, the groups already order them. |
-| `preselect` | `true`, `false` | `true` | Only for `menu = "popup"`. Whether the first row is highlighted when Tab or `complete_popup` opens the popup, and again after typing re-lists it. The key that opened it counts as the move into it, so Enter takes that row. `false` opens on nothing (nvim-cmp's `select = false`): Down or Tab highlights the first entry, Up the last. |
+| `preselect` | `true`, `false` | `true` | Only for `menu = "popup"`. Whether Tab or `complete_popup` opens the popup on its first row, with that name in the line. The key that opened it counts as the move into it, so Enter keeps the name. `false` opens on nothing (nvim-cmp's `select = false`): Down or Tab highlights the first entry, Up the last. |
 | `popup` | a table, below | | The popup's look. A call changes only the fields it names. |
-| `enter` | `"moved"`, `"accept"`, `"line"` | `"moved"` | Only for `menu = "popup"`. What Enter does. `moved` inserts the highlighted row when Tab or `complete_popup` opened the popup on it or you moved to it, and otherwise runs the line. After more letters it runs the line until you move again. `accept` inserts the highlighted row if there is one, and otherwise runs the line. `line` always closes the popup and runs the line as typed. |
+| `enter` | `"moved"`, `"accept"`, `"line"` | `"moved"` | Only for `menu = "popup"`. What Enter does. `moved` keeps the highlighted row when Tab or `complete_popup` opened the popup on it or you moved to it, closes the popup, and does not run the line. Otherwise it runs the line. `accept` does the same for any highlighted row. `line` always closes the popup and runs the line as it stands, with the name in it. |
 
 **What you use most comes first** (#461). Up to five candidates you have used
 move to the top, and the others keep their order. `cd pr` starts with the
@@ -606,17 +606,41 @@ lesh.keymap.set("viins", "ctrl+k", "complete_popup")
 
 With `menu = "popup"`, Tab opens the same popup.
 
-**One Tab fills in and opens.** Often all names share more letters than you
-typed. Tab then inserts those letters and opens the popup in the same step, on
-the first row: Enter takes it, and the next Enter runs the line. With
-`preselect = false` nothing is selected, Enter runs the line, Up is still
-history, and the next Tab selects the first row. This happens with
-`menu = "popup"`, with `complete_popup`, and with any `menu` while `auto` is on.
-In all other cases `select`, `cycle` and `list` keep zsh's two steps: the first
-Tab inserts, and the second opens.
+**The name in the line.** When Tab opens the list, the first name goes into the
+line right away. The next Tab swaps it for the next name. zsh's menu and fish
+do the same one Tab later: their first Tab only shows the list. A name comes with what lesh adds behind it, a space or a folder's `/`, and
+with its special characters escaped. While a name can still be swapped, no grey
+suggestion is shown behind it.
 
-When there is nothing to insert, Tab opens the menu as `menu`, `preselect` and
-`enter` say. When only one name is left, Tab inserts it and opens nothing.
+| Key | With a name from the list in the line |
+|---|---|
+| Tab, Down | the next name |
+| Shift-Tab, Up | the name before |
+| Enter, Ctrl-Y | keeps the name and closes the list; the next Enter runs the line |
+| Esc, Ctrl-G | closes the list and gives back exactly what you typed |
+| a letter | keeps the name and closes the list; the letter starts the next word, or the next part of the path |
+| space | keeps the name and closes the list; no second space |
+| `/` behind a folder | no second slash; the list shows what the folder holds, with nothing selected |
+| `;`, `&`, `\|` | keeps the name and closes the list; takes the place of the added space |
+| Backspace | takes away the added space or `/`, and closes the list |
+| Ctrl-E | keeps the name, closes the list and goes to the end of the line |
+
+One undo takes back the whole completion, however many names went by. Swapping
+does not ask the sources again. In the menus below the line, Down and Up go by
+rows, and Right and Left by names.
+
+With `menu = "list"` or `preselect = false` nothing is selected when the list
+opens, and nothing is written. The first move writes a name. With
+`preselect = false` a popup first fills in the letters all names share, Enter
+runs the line, and Up is still history.
+
+Without the popup, `select`, `cycle` and `list` keep zsh's two steps when all
+names share more letters than you typed: the first Tab fills in those letters,
+and the second opens the list.
+
+When only one name is left, Tab inserts it and closes the list. If it is a
+folder, the list shows what the folder holds, with nothing selected, and Enter
+runs the line.
 
 **Opening it as you type.** `lesh.complete{ auto = true }` opens the popup 100 ms
 after the last key, when the cursor is at the end of a word. It is the popup
@@ -626,22 +650,22 @@ after the last key, when the cursor is at the end of a word. It is the popup
 lesh.complete{ auto = true }
 ```
 
-It opens with nothing selected. Until you move into it, the keys work on the
-line:
+It opens with nothing selected and writes nothing into the line. Until you move
+into it, the keys work on the line:
 
 | Key | While the popup is open and not entered |
 |---|---|
 | Enter | runs the line as typed, whatever `enter` says |
-| Tab, Down, `complete_popup` | move into it and select the first row; no second popup opens |
-| Shift-Tab | moves into it and selects the last row |
+| Tab, Down, `complete_popup` | move into it and write the first name into the line; no second popup opens |
+| Shift-Tab | moves into it and writes the last name |
 | Up | history, as without the popup |
 | Right | accepts the grey suggestion, unless the popup hides part of it |
 | Esc | closes it until the next word or the next Tab; in vi insert mode it also leaves insert mode |
 | a typed character, Backspace | edits the line and narrows or widens the list |
 | anything else | does what it does on the line, and closes the popup; Ctrl-E goes to the end of the line, and takes the grey suggestion if the popup did not hide part of it |
 
-Once you have moved into it, the keys are those of a popup Tab opened. Typing
-gives them back to the line. A key typed before the popup was on the screen
+Once you have moved into it, the keys are those of a popup Tab opened. After a
+letter the popup may open again for the new word. A key typed before the popup was on the screen
 always goes to the line. The keys above are in the `pager_auto` keymap.
 
 While the popup is open, each letter and each Backspace updates the list at

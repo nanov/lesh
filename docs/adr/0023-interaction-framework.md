@@ -686,7 +686,8 @@ word being completed. Its parts:
   to the popup's right edge, or its left edge when there is no room right. Its
   text comes from the async provider lane, so a slow man-page read never
   blocks a key.
-- **Keys.** Up/Down move, Tab and Enter accept, Esc closes. Typing keeps
+- **Keys.** (What each key does with a name in the line is in B6, *The name in
+  the line*.) Up/Down move, Tab and Enter accept, Esc closes. Typing keeps
   filtering live, because the layer is non-modal: a printable edits the
   buffer and re-runs the completer over the grown word, #230's existing rule.
 - **Placement.** Below the word by default, shrunk at the screen's bottom
@@ -740,11 +741,12 @@ section left open:
 - **Keys** are the `pager` layer's, which is unrenamed. Up and Down move.
   Tab and Shift-Tab move, wrapping, and count as a move; with one candidate
   no popup opens, because the completion inserts it. Enter takes
-  the selection by the `enter` setting (B6). Esc closes and leaves the
-  line as it was. Ctrl-E is not the list's: it closes the list and goes to the
+  the selection by the `enter` setting (B6). Esc closes and gives back the
+  line as it was typed. Ctrl-E is not the list's: it closes the list and goes to the
   end of the line, or takes the suggestion if the list did not hide it (owner,
-  2026-12-26, as zsh and fish do); Ctrl-Y takes the highlighted row (Tab never accepts). Typing re-lists, and
-  a re-list forgets the move and follows `preselect`. "Esc closes
+  2026-12-26, as zsh and fish do); Ctrl-Y takes the highlighted row (Tab never
+  accepts). With no row highlighted typing re-lists, and a re-list is on no
+  row. Behind a name that is in the line a letter closes the list (B6). "Esc closes
   until the next word" is `auto`'s (#453).
 - **The selection band** covers the list area. The popup's one-cell
   padding keeps the panel pen.
@@ -1288,16 +1290,17 @@ B6. **Popup as-you-type details.** *Recommend:*
     - two options (owner, 2026-12-21). `preselect` (default true) says
       whether the first row is highlighted on open; false is cmp's
       `select = false`: Down or Tab highlights the first entry, Up the last,
-      and a typed re-list goes back to nothing. `enter` (default `moved`):
+      and a typed re-list is on nothing in either case. `enter` (default `moved`):
       `moved` inserts only after the user moved the highlight, and a Tab or
       `complete_popup` that opened the popup on its first row is that move
       (owner, 2026-12-26; a re-list after typing is not), `accept`
       inserts the highlighted row if any, `line` always runs the line. With
       nothing highlighted Enter runs the line in every mode, so a habitual
       Enter never inserts an unseen candidate;
-    - abort: Esc closes the popup and leaves the line as it was
-      when it opened (the popup writes nothing while moving); Ctrl-Y takes
-      the highlighted row; an inserted candidate is undone in one step;
+    - abort: Esc closes the popup and gives back the line as it was typed;
+      Ctrl-Y takes the highlighted row; an inserted candidate is undone in one
+      step. (The popup used to write nothing while moving. The owner changed
+      that on 2026-12-28, see *The name in the line*;)
     - Tab accepts or cycles, and Esc closes until the next word.
     **Built: as you type (#453).** The popup is the one Tab opens, with a flag
     (`pager_state::automatic`). `step()` ends by looking at what the event did:
@@ -1336,12 +1339,37 @@ B6. **Popup as-you-type details.** *Recommend:*
       the last letter left nothing to show. Whether the popup had been painted
       does not matter, so a loaded machine behaves the same.
     - *Tab.* A Tab that inserts the common part opens this same popup on what is
-      left, with nothing selected (`lesh_pager_auto_ask`). It lives with `auto`
+      left (`lesh_pager_auto_ask`), on the row `preselect` says. It lives with `auto`
       off too. Its keymap is there at once and does not wait for the paint,
       because the user asked for this popup. So a second Tab moves in, however
       fast it follows.
     - *Placement.* The popup keeps its side while it has room there. Its width
       counts the rows a letter took out.
+    **Built: the name in the line (owner, 2026-12-28).** The row a completion's
+    list is on stands in the line, in every menu but `list`. So the first name is
+    there when Tab opens the list, and each move swaps it. zsh 5.9 (`menu select`)
+    and fish were driven over a pty, and their common behaviour was taken, but for
+    one thing: their first Tab only shows the list, and the second writes a name.
+    - *Suffix.* The name is written escaped and with its space or `/` at once, as
+      in both shells. So Enter only closes the list.
+    - *Typing.* A letter keeps the name, closes the list and follows the name, as
+      in both. `cycle` and `select` narrowed the list before; now a list is
+      narrowed only while no row is highlighted. A space or `/` that is already
+      there is not doubled, and `;`, `&` and `|` replace the space. That is zsh's
+      answer; fish doubles them and keeps the space.
+    - *Undo.* All names passed through are one step. A swap undoes the last name
+      and writes the next over the typed text, so the undo memory does not grow
+      while Tab is held down, and Esc is that same undo.
+    - *Suggestion.* None is drawn behind a name that can be swapped. Each name has
+      another suggestion, and it would come one frame later (fish does that).
+    - *Automatic popup.* It writes nothing by itself. A swap is not typing: it
+      does not open, filter or ask.
+    - *Folder.* After Tab completed the only match, a folder, its contents are
+      listed on no row, so Enter runs `cd src/`.
+    - *Late answers.* A list that comes in parts (#475) is asked about the text as
+      typed, and keeps its row.
+    - *Somebody else's edit.* If the line changed under the list by other hands,
+      the next move closes the list and writes nothing.
 
 B7. **Where the history query lives.** On the edit line (today's Ctrl-R) or in
     the panel (atuin). *Recommend:* an action option; `history_up` defaults to
