@@ -5477,7 +5477,7 @@ TEST(UiPtyExecution, AConfigsAsyncSleepLoadsAModuleBehindTheFirstPromptInBothMod
 		                  "lesh.builtin('late', function() print('order=[' .. lesh.var.order .. ']') return 0 end)\n");
 		home.write_config("init.lua",
 		                  "lesh.async(function() lesh.sleep(0); require('late') end)\n"
-		                  "lesh.var.order = 'init'\n");
+		                  "lesh.var.order = lesh.var.order .. ',init'\n");
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
@@ -5486,7 +5486,7 @@ TEST(UiPtyExecution, AConfigsAsyncSleepLoadsAModuleBehindTheFirstPromptInBothMod
 		for (int asked = 1; asked <= 50 && !found; ++asked) {
 			shell.type("late | /usr/bin/tr i I\r");
 			ASSERT_TRUE(shell.wait_for(kPrompt, asked + 1)) << mode_name(execution) << ": saw: " << shell.seen();
-			found = shell.seen().find("order=[InIt,rc,late]") != std::string::npos;
+			found = shell.seen().find("order=[,rc,InIt,late]") != std::string::npos;
 		}
 		EXPECT_TRUE(found) << mode_name(execution) << ": saw: " << shell.seen();
 	}

@@ -423,6 +423,8 @@ TEST_F(UiSlowHome, FishesFilesAndTheCacheAreReadInAWaitedAnswer) {
 	write_file(path);
 	std::ofstream{path} << "complete -c tool -l verbose\n";
 	shell.set_variable("HOME", far);
+	// Else the test program's own answers for it.
+	shell.set_variable("XDG_CONFIG_HOME", far + "/.config");
 	shell.set_variable("XDG_CACHE_HOME", far + "/.cache");
 	fish_completions fish;
 	fish.defer_stores([](void*) noexcept {}, nullptr);
@@ -463,6 +465,7 @@ TEST_F(UiSlowPaths, AHomeOnALocalDiskIsReadAtOnce) {
 	write_file(path);
 	std::ofstream{path} << "complete -c tool -l verbose\n";
 	shell.set_variable("HOME", near);
+	shell.set_variable("XDG_CONFIG_HOME", near + "/.config");
 	fish_completions fish;
 	slow.begin(false, true, patience::may_wait);
 	EXPECT_NE(fish.spec("tool", &shell, &slow), nullptr);
