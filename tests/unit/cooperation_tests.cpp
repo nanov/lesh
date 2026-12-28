@@ -535,6 +535,27 @@ TEST_F(CooperationTest, AReadWithAPipeOfItsOwnTakesBlocks) {
 	EXPECT_LE(host.awaits, 200u);  // of 32001 bytes
 }
 
+// zsh's precommand modifiers are words of the same stage (#510), so the pipe is
+// still its own. `time` is a command around it: read there takes a byte at a
+// time, and sets the same value.
+TEST_F(CooperationTest, AReadBehindAModifierTakesBlocksToo) {
+	state.set_cooperation(host);
+	const auto awaits_of = [&](std::string_view words) {
+		const std::string line = "v=0123456789abcdef; v=$v$v$v$v$v; v=$v$v$v$v$v; x=; echo $v | " +
+		                         std::string{words} + " read x; test $x = $v";
+		host.awaits = 0;
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, line, &state);
+		EXPECT_EQ(ex.run(parsed), 0) << words;
+		return host.awaits;
+	};
+	for (const char* words : {"", "noglob", "-", "builtin", "noglob -", "- noglob"}) {
+		EXPECT_GE(awaits_of(words), 1u) << words;
+		EXPECT_LE(awaits_of(words), 20u) << words;  // of 401 bytes
+	}
+	EXPECT_GE(awaits_of("time"), 401u);
+}
+
 // What follows the line is another's wherever there is one: the next command of a
 // group, a loop's next turn, a trap that runs while `read` waits.
 TEST_F(CooperationTest, AReadThatSharesItsPipeTakesNoMoreThanItsLine) {
