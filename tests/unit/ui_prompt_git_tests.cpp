@@ -98,8 +98,10 @@ struct prompt_git_fixture : ::testing::Test {
 	const git_facts& answer() {
 		while (asker.owed()) {
 			lesh::lua::run_spec spec;
-			if (!asker.put(path, paths, stand_ins, spec))
-				break;
+			if (!asker.put(path, paths, stand_ins, spec)) {
+				asker.answered(nullptr, stand_ins);  // as the session does
+				continue;
+			}
 			std::vector<std::string> words;
 			for (const auto& one : spec.argv)
 				words.emplace_back(std::string_view{one});

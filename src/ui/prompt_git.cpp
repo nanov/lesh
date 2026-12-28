@@ -160,9 +160,11 @@ void prompt_git::answered(const lua::run_outcome* outcome, git_stand_ins& stand_
 	if (outcome != nullptr && !ran && outcome->signal == 0)
 		stand_ins.forget(_stand_in);
 	_facts = {};
-	if (outcome == nullptr && was != stage::none)
-		_program.clear();  // it may be gone
-	else if (outcome->timed_out) {
+	if (outcome == nullptr) {
+		// Nothing was asked, or the program would not start: it may be gone.
+		if (was != stage::none)
+			_program.clear();
+	} else if (outcome->timed_out) {
 		_slow = _top;
 		_rests_until = _now() + k_rest;
 	}
