@@ -17,6 +17,12 @@
 // lines that set the same kind of thing share a table where their order cannot
 // matter.
 //
+// OH-MY-ZSH STAYS (#519). The line that loads it is shell code like every other
+// `source`, so its plugins make their aliases as before and no alias pack is turned
+// on: everything would be there twice. Where lesh has packs for them, init.lua says
+// in a comment before that line which `lesh.plugins` could stand there instead, and
+// the report says what else of the plugins lesh has by itself.
+//
 // From a line on that can end the file early (`return`), or that changes how
 // later lines read (`setopt rcquotes`, `emulate sh`, an alias of `export`), the
 // rest is one companion file: only there does it mean what it meant.

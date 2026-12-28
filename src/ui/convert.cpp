@@ -4,6 +4,7 @@
 #include "leshper/keymap.h"
 #include "leshtl/arena.h"
 #include "leshtl/decimal.h"
+#include "runtime/alias_packs.h"
 #include "runtime/builtins.h"
 #include "runtime/shell_state.h"
 #include "runtime/zle.h"
@@ -562,6 +563,37 @@ constexpr std::string_view kGuards[] = {
 	"case $- in *i*) ;; *) return;; esac",
 	"case $- in *i*) ;; *) return ;; esac"};
 
+// The plugins oh-my-zsh users name that lesh does the work of, beside those with an
+// alias pack, a line each: the name, and after a colon what to know. docs/research/
+// omz-native.md has the comparison.
+constexpr std::string_view kBuiltIn = R"(
+copybuffer:the action copy_to_clipboard, on no key
+copyfile
+copypath
+extract
+fast-syntax-highlighting
+fzf:Ctrl-R only
+history-substring-search
+sudo:the action toggle_sudo, on no key
+vi-mode:lesh.opt.vi = true
+z
+zsh-autosuggestions
+zsh-history-substring-search
+zsh-syntax-highlighting
+)";
+
+// The line of `plugin`, or nothing.
+[[nodiscard]] constexpr std::string_view built_in(std::string_view plugin) noexcept {
+	for (std::size_t at = 1; at < kBuiltIn.size();) {
+		const std::size_t end = kBuiltIn.find('\n', at);
+		const std::string_view line = kBuiltIn.substr(at, end - at);
+		if (line.substr(0, line.find(':')) == plugin)
+			return line;
+		at = end + 1;
+	}
+	return {};
+}
+
 // ---------------------------------------------------------------------------
 // The converter
 // ---------------------------------------------------------------------------
@@ -742,6 +774,8 @@ private:
 	[[nodiscard]] bool judge(const syntax::tree& t, const node& program, unit& one, text& error) {
 		const std::string_view written = _source.substr(one.begin, one.end - one.begin);
 		name_unit(t, program, one);
+		if (!_reads_differently && !_loads_omz)
+			note_plugins(t, program);
 		const node& last = t[t.child_of(program, program.children_count - 1)];
 		one.calm = !_rest && is_calm(t, t.root());
 		one.leaves_word = last.kind == node_kind::simple_command && last.children_count != 0 &&
@@ -817,6 +851,106 @@ private:
 		if (one.moves_main)
 			_main.clear();
 		return true;
+	}
+
+	// --- oh-my-zsh ---------------------------------------------------------------------
+
+	// `plugins=(...)`, `plugins+=(...)` and the line that loads oh-my-zsh, which reads
+	// them as they are there. Words the shell works out are left out.
+	void note_plugins(const syntax::tree& t, const node& program) {
+		for (uint32_t i = 0; i < program.children_count; ++i) {
+			const node& n = t[t.child_of(program, i)];
+			if (n.kind != node_kind::simple_command)
+				continue;
+			for (uint32_t k = 0; k < n.children_count; ++k) {
+				const node& list = t[t.child_of(n, k)];
+				if (list.kind != node_kind::extended_assignment)
+					continue;
+				const std::string_view written = t.text_of(list);
+				const bool adds = written.starts_with("plugins+=(");
+				if (!adds && !written.starts_with("plugins=("))
+					continue;
+				if (!adds)
+					_plugins.clear();
+				for (uint32_t w = 0; w < list.children_count; ++w) {
+					value is;
+					if (t[t.child_of(list, w)].kind == node_kind::word &&
+					    word_reader{is, false}.read(t.text_of(t[t.child_of(list, w)])) == nullptr &&
+					    is.plain() && is_plain(is.literal()) && !has(_plugins, is.literal()))
+						_plugins.emplace_back(is.literal());
+				}
+			}
+		}
+		for (node_index i = 0; i < t.node_count() && !_loads_omz; ++i) {
+			const node& n = t[i];
+			if (n.kind != node_kind::simple_command || n.children_count < 2)
+				continue;
+			const std::string_view command = word_text(t, n, 0);
+			std::string_view file = word_text(t, n, 1);
+			while (file.ends_with('"') || file.ends_with('\''))
+				file.remove_suffix(1);
+			if ((command == "source" || command == ".") && file.ends_with("/oh-my-zsh.sh") && !in_function(t, i)) {
+				_loads_omz = true;
+				_omz_unit = _units.size() - 1;
+			}
+		}
+	}
+
+	// `lesh.plugins{ "git", "docker" }` for the plugins there are packs for, or nothing.
+	[[nodiscard]] text pack_call() const {
+		text out;
+		for (const text& name : _plugins)
+			if (runtime::alias_packs::pack_named(name) != runtime::alias_packs::kNone) {
+				out += out.empty() ? "lesh.plugins{ " : ", ";
+				append_string(out, name);
+			}
+		return out.empty() ? out : out += " }";
+	}
+
+	// Before the run of shell lines that loads oh-my-zsh.
+	void write_pack_hint(std::size_t first, std::size_t end) {
+		if (!_loads_omz || _omz_unit < first || _omz_unit >= end)
+			return;
+		const text call = pack_call();
+		if (call.empty())
+			return;
+		lua().append("-- Line ").append(tl::decimal{_units[_omz_unit].first_line})
+			.append(" loads oh-my-zsh. Without it, lesh has these aliases itself:\n-- ")
+			.append(call).append("\n");
+	}
+
+	void report_plugins() {
+		if (_plugins.empty())
+			return;
+		text& out = _into.report;
+		if (const text call = pack_call(); !call.empty()) {
+			out += "Alias packs: none is turned on, because ";
+			if (_loads_omz)
+				out.append("line ").append(tl::decimal{_units[_omz_unit].first_line})
+					.append(" still loads oh-my-zsh. In its place");
+			else
+				out += "no line here loads oh-my-zsh. For its aliases";
+			out.append(", write ").append(call).append(".\n");
+		}
+		text have;
+		text none;
+		for (const text& name : _plugins) {
+			if (runtime::alias_packs::pack_named(name) != runtime::alias_packs::kNone)
+				continue;
+			const std::string_view line = built_in(name);
+			text& into = line.empty() ? none : have;
+			into.append(into.empty() ? "" : ", ").append(name);
+			if (const std::size_t colon = line.find(':'); colon != std::string_view::npos)
+				into.append(" (").append(line.substr(colon + 1)).append(")");
+		}
+		if (have.empty() && none.empty())
+			return;
+		out += "Other plugins: ";
+		if (!have.empty())
+			out.append("built into lesh: ").append(have);
+		if (!none.empty())
+			out.append(have.empty() ? "" : "; ").append("nothing in lesh for: ").append(none);
+		out += ".\n";
 	}
 
 	// Whether a line above that stays shell code may have to do with the name.
@@ -2165,12 +2299,14 @@ private:
 			if (stands_inline(i, end)) {
 				write_trivia(trivia, i == 0);
 				flush();
+				write_pack_hint(i, end);
 				write_inline(i, end);
 				i = end;
 				continue;
 			}
 			flush();
 			blank_line();
+			write_pack_hint(i, end);
 			_main_written = false;
 			const unit& last = _units[end - 1];
 			const std::size_t to = end == _units.size() ? _source.size() : last.end;
@@ -2260,6 +2396,7 @@ private:
 			++(passed ? _into.passed : one.what == fate::dropped ? _into.dropped : _into.converted);
 		}
 		report_comments(_tail, _source.size());
+		report_plugins();
 	}
 
 	void report_lines(uint32_t first, uint32_t last, std::string_view what) {
@@ -2327,6 +2464,9 @@ private:
 	bool _tame_broken = false;  // a word of `kTame` is something else now
 	bool _ran_code = false;  // a command that could do anything to a variable
 	bool _prompt_seen = false;
+	tl::vector<text> _plugins;  // oh-my-zsh's, as far as its line
+	bool _loads_omz = false;
+	std::size_t _omz_unit = 0;
 	bool _rest = false;               // every line from here stays shell code
 	bool _reads_differently = false;  // and lesh's own reading of it proves nothing
 	const char* _rest_why = nullptr;

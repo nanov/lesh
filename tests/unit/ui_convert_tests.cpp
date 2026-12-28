@@ -691,6 +691,53 @@ TEST_F(UiConvert, AFewLinesStandInPlace) {
 	}
 }
 
+// #519: oh-my-zsh stays loaded, so its plugins make their aliases and no pack does.
+// What could stand there instead is a comment, and the report has a line for the rest.
+TEST_F(UiConvert, TheLineThatLoadsOhMyZshIsToldItsAliasPacks) {
+	// A stand-in whose aliases a pack would put in twice.
+	write_all(home + "/omz/oh-my-zsh.sh", "alias gst='from omz'\n");
+	const std::string head = "export ZSH=\"$HOME/omz\"\nZSH_THEME=x\n";
+	const auto converted = [&](std::string_view source) {
+		round_trip(source);
+		for (std::size_t at = 0; (at = file("init.lua").find("lesh.plugins{", at)) != std::string::npos; ++at)
+			EXPECT_EQ(file("init.lua").substr(at - 3, 3), "-- ") << files();
+	};
+	converted(head + "plugins=(git docker z sudo foo)\nplugins+=(npm git 'extract')\n"
+	                 "source $ZSH/oh-my-zsh.sh\nunalias gst\nalias gco=mine\n");
+	EXPECT_NE(file("init.lua").find(R"(
+-- Line 5 loads oh-my-zsh. Without it, lesh has these aliases itself:
+-- lesh.plugins{ "git", "docker", "npm" }
+)"), std::string::npos) << files();
+	EXPECT_NE(report.view().find(R"(
+Alias packs: none is turned on, because line 5 still loads oh-my-zsh. In its place, write lesh.plugins{ "git", "docker", "npm" }.
+Other plugins: built into lesh: z, sudo (the action toggle_sudo, on no key), extract; nothing in lesh for: foo.
+)"), std::string_view::npos) << report;
+
+	// Quotes, `.`, a test before it, and a function in the way of the inline form.
+	for (const std::string& line : std::vector<std::string>{". \"$ZSH/oh-my-zsh.sh\"", "[[ -r $ZSH/oh-my-zsh.sh ]] && source \"$ZSH\"/oh-my-zsh.sh",
+	                               "if true; then source '" + home + "/omz/oh-my-zsh.sh'; fi", "f() { :; }; source $ZSH/oh-my-zsh.sh"}) {
+		converted(head + "plugins=(\n\tgit # mine\n\tdocker-compose\n)\n" + line + "\nB=1\n");
+		EXPECT_NE(file("init.lua").find("-- lesh.plugins{ \"git\", \"docker-compose\" }\n"), std::string::npos) << files();
+	}
+	// What it reads is what was there: the last list, and no line behind it. A word the
+	// shell works out is no name.
+	converted(head + "plugins=(npm)\nplugins=(git $MORE \"x$Y\" d*)\nsource $ZSH/oh-my-zsh.sh\nplugins+=(brew)\n");
+	EXPECT_NE(file("init.lua").find("-- lesh.plugins{ \"git\" }\n"), std::string::npos) << files();
+	EXPECT_EQ(report.view().find("Other plugins"), std::string_view::npos) << report;
+
+	// Nothing to say in init.lua, or nothing loads it.
+	converted(head + "plugins=(z colored-man-pages)\nsource $ZSH/oh-my-zsh.sh\nB=1\n");
+	EXPECT_EQ(file("init.lua").find("lesh.plugins"), std::string::npos) << files();
+	EXPECT_NE(report.view().find("\nOther plugins: built into lesh: z; nothing in lesh for: colored-man-pages.\n"),
+	          std::string_view::npos) << report;
+	converted(head + "source $ZSH/oh-my-zsh.sh\nB=1\n");
+	EXPECT_EQ(report.view().find("lugins: "), std::string_view::npos) << report;
+	converted("plugins=(git)\nf() { source $ZSH/oh-my-zsh.sh; }\nB=1\n");
+	EXPECT_EQ(file("init.lua").find("lesh.plugins"), std::string::npos) << files();
+	EXPECT_NE(report.view().find("because no line here loads oh-my-zsh. For its aliases, write lesh.plugins{ \"git\" }.\n"),
+	          std::string_view::npos) << report;
+}
+
 // Each of these with a line after it: the converted file ends where the original does.
 TEST_F(UiConvert, AnErrorEndsTheConvertedFileToo) {
 	constexpr std::string_view lines[] = {
