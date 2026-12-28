@@ -13,6 +13,7 @@
 
 #include "leshtl/string.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -293,6 +294,8 @@ constexpr std::array<bool, 256> kSpecialByte = [] {
 					continue;
 				}
 			} else if (pc == '*') {
+				if (p + 1 == pattern.size())
+					return true;  // the last one takes the rest
 				star_p = p++;
 				star_t = t;
 				continue;
@@ -1040,94 +1043,6 @@ size_t first_end(std::string_view pattern, std::string_view text, size_t at, siz
 	return end == extended_pattern::no_end ? longest : end;
 }
 
-// Both trims try every split point - shortest wants the first hit, longest the
-// last, and both must consider zero length because `*` matches empty. On ASCII
-// every byte is a split point; otherwise only character boundaries are, found
-// forwards with character_length and backwards with character_before, so the
-// result never ends or starts inside a character.
-
-size_t match_prefix(std::string_view pattern, std::string_view text, bool longest) noexcept {
-	if (plain_affix p; p.read(pattern)) {
-		size_t at = 0;
-		if (!p.star_before)
-			at = text.starts_with(p.body) ? 0 : no_match;
-		else if (!longest || p.star_after)
-			at = text.find(p.body);
-		else
-			at = text.rfind(p.body);
-		if (at == std::string_view::npos)
-			return no_match;
-		return p.star_after && longest ? text.size() : at + p.body.size();
-	}
-	if (both_ascii(pattern, text)) {
-		for (size_t n = 0; n <= text.size(); ++n) {
-			const size_t len = longest ? text.size() - n : n;
-			bool grouped = false;
-			if (match_bytes(pattern, text.substr(0, len), false, &grouped))
-				return grouped && longest ? first_end(pattern, text, 0, len) : len;
-		}
-		return no_match;
-	}
-
-	size_t len = longest ? text.size() : 0;
-	for (;;) {
-		if (match_characters(pattern, text, len, false))
-			return longest && pattern.find('(') != std::string_view::npos
-			           ? first_end(pattern, text, 0, len)
-			           : len;
-		if (longest) {
-			if (len == 0)
-				return no_match;
-			len = grapheme::character_before(text, len);
-		} else {
-			if (len == text.size())
-				return no_match;
-			len += grapheme::character_length(text, len);
-		}
-	}
-}
-
-size_t match_suffix(std::string_view pattern, std::string_view text, bool longest) noexcept {
-	if (plain_affix p; p.read(pattern)) {
-		size_t at = 0;
-		if (!p.star_after)
-			at = text.ends_with(p.body) ? text.size() - p.body.size() : no_match;
-		else if (!longest || p.star_before)
-			at = text.rfind(p.body);
-		else
-			at = text.find(p.body);
-		if (at == std::string_view::npos)
-			return no_match;
-		return p.star_before && longest ? text.size() : text.size() - at;
-	}
-	if (both_ascii(pattern, text)) {
-		for (size_t n = 0; n <= text.size(); ++n) {
-			const size_t len = longest ? text.size() - n : n;
-			if (match_bytes(pattern, text.substr(text.size() - len), false))
-				return len;
-		}
-		return no_match;
-	}
-
-	// A suffix starting on a boundary reads exactly as it does inside the whole
-	// value - its end IS the value's end - so a view is safe here.
-	size_t start = longest ? 0 : text.size();
-	for (;;) {
-		const std::string_view tail = text.substr(start);
-		if (match_characters(pattern, tail, tail.size(), false))
-			return tail.size();
-		if (longest) {
-			if (start == text.size())
-				return no_match;
-			start += grapheme::character_length(text, start);
-		} else {
-			if (start == 0)
-				return no_match;
-			start = grapheme::character_before(text, start);
-		}
-	}
-}
-
 // ===========================================================================
 // Searching (#240)
 // ===========================================================================
@@ -1265,6 +1180,28 @@ uint64_t through_stars(uint64_t set, uint64_t stars) noexcept {
 	}
 }
 
+// The set after one more character of the text.
+[[gnu::always_inline]] inline uint64_t read_on(const token_program& prog, std::string_view pattern,
+                                               uint64_t set, uint64_t reading,
+                                               char32_t value) noexcept {
+	uint64_t next = set & prog.stars;
+	for (uint64_t live = set & reading; live != 0; live &= live - 1) {
+		const unsigned j = static_cast<unsigned>(__builtin_ctzll(live));
+		const search_token& token = prog.tokens[j];
+		bool hit = true;
+		if (token.what == search_token::kind::literal) {
+			hit = token.value == value;
+		} else if (token.what == search_token::kind::bracket) {
+			size_t past = token.at;
+			bool well_formed = true;
+			hit = match_char_bracket(pattern, past, value, well_formed);
+		}
+		if (hit)
+			next |= uint64_t{1} << (j + 1);
+	}
+	return through_stars(next, prog.stars);
+}
+
 // The longest match at `at`, or no_match. `tail_dead` is set when no later start
 // can match either - see the note above.
 size_t longest_one_pass(const token_program& prog, std::string_view pattern,
@@ -1279,22 +1216,7 @@ size_t longest_one_pass(const token_program& prog, std::string_view pattern,
 		character c{static_cast<unsigned char>(text[t]), 1};
 		if (!text_ascii)
 			c = read_character(text, t);
-		uint64_t next = set & prog.stars;
-		for (uint64_t live = set & reading; live != 0; live &= live - 1) {
-			const unsigned j = static_cast<unsigned>(__builtin_ctzll(live));
-			const search_token& token = prog.tokens[j];
-			bool hit = true;
-			if (token.what == search_token::kind::literal) {
-				hit = token.value == c.value;
-			} else if (token.what == search_token::kind::bracket) {
-				size_t past = token.at;
-				bool well_formed = true;
-				hit = match_char_bracket(pattern, past, c.value, well_formed);
-			}
-			if (hit)
-				next |= uint64_t{1} << (j + 1);
-		}
-		set = through_stars(next, prog.stars);
+		set = read_on(prog, pattern, set, reading, c.value);
 		t += c.length;
 		if ((set & accept) != 0)
 			best = t - at;
@@ -1316,7 +1238,301 @@ size_t characters_on(std::string_view text, size_t at, size_t count, bool ascii)
 	return at;
 }
 
+// --- the trims ---------------------------------------------------------------
+//
+// A trim that matched the whole pattern at every split point took the square of
+// the value's length. A pattern without a group is read in one of three ways:
+//
+// - text, with a `*` before or after it: plain_affix, above, a byte search.
+// - a BODY without a `*`, with one before or after it, `*[0-9]` and `[!a-z]*`:
+//   every match of the body has the same number of characters, so the first one
+//   met from the right end is the answer, and each place costs one attempt.
+// - a `*` between two others: one pass of the search above over the text, from
+//   the end backwards for a suffix.
+
+struct starred_body {
+	bool star_before = false;
+	bool star_after = false;
+	bool single = false;        // no `*` inside
+	std::string_view body;
+	size_t characters = 0;      // what the body spans, when `single`
+};
+
+// False when the pattern has a `(`, which may open a group. `ascii` is the
+// pattern's.
+bool cut_at_stars(std::string_view pattern, bool ascii, starred_body& out) noexcept {
+	while (!pattern.empty() && pattern.front() == '*') {
+		out.star_before = true;
+		pattern.remove_prefix(1);
+	}
+	size_t i = 0;
+	for (; i < pattern.size() && pattern[i] != '*'; ++out.characters) {
+		const char c = pattern[i];
+		if (c == '(')
+			return false;
+		if (c == '[') {
+			size_t past = i;
+			bool well_formed = true;
+			std::ignore = ascii ? match_byte_bracket(pattern, past, '\0', well_formed)
+			                    : match_char_bracket(pattern, past, 0, well_formed);
+			i = well_formed ? past : i + 1;
+		} else {
+			if (c == '\\' && i + 1 < pattern.size())
+				++i;
+			i += static_cast<unsigned char>(pattern[i]) < 0x80
+			         ? 1
+			         : grapheme::character_length(pattern, i);
+		}
+	}
+	out.body = pattern.substr(0, i);
+	const std::string_view rest = pattern.substr(i);
+	out.star_after = !rest.empty();
+	out.single = rest.find_first_not_of('*') == std::string_view::npos;
+	return out.single || rest.find('(') == std::string_view::npos;
+}
+
+// Where the match of a body without a `*` that starts at `at` ends, or no_match.
+template <bool Bytes>
+size_t body_end(std::string_view body, std::string_view text, size_t at) noexcept {
+	for (size_t p = 0; p < body.size();) {
+		if (at == text.size())
+			return no_match;
+		character c{static_cast<unsigned char>(text[at]), 1};
+		if constexpr (!Bytes)
+			c = read_character(text, at);
+		at += c.length;
+		if (body[p] == '?') {
+			++p;
+			continue;
+		}
+		if (body[p] == '[') {
+			size_t past = p;
+			bool well_formed = true;
+			bool ok = false;
+			if constexpr (Bytes)
+				ok = match_byte_bracket(body, past, static_cast<char>(c.value), well_formed);
+			else
+				ok = match_char_bracket(body, past, c.value, well_formed);
+			if (well_formed ? !ok : c.value != '[')
+				return no_match;
+			p = well_formed ? past : p + 1;
+			continue;
+		}
+		if (body[p] == '\\' && p + 1 < body.size())
+			++p;
+		character literal{static_cast<unsigned char>(body[p]), 1};
+		if constexpr (!Bytes)
+			literal = read_character(body, p);
+		if (literal.value != c.value)
+			return no_match;
+		p += literal.length;
+	}
+	return at;
+}
+
+template <bool Bytes>
+size_t match_body(const starred_body& b, std::string_view text, bool prefix, bool longest) noexcept {
+	const auto before = [&](size_t at) {
+		return Bytes ? at - 1 : grapheme::character_before(text, at);
+	};
+	const bool open_end = prefix ? b.star_after : b.star_before;  // may go on to the far end
+	const bool anchored = prefix ? !b.star_before : !b.star_after;
+	const auto answer = [&](size_t start, size_t end) {
+		return open_end && longest ? text.size() : prefix ? end : text.size() - start;
+	};
+	if (prefix && anchored) {
+		const size_t end = body_end<Bytes>(b.body, text, 0);
+		return end == no_match ? no_match : answer(0, end);
+	}
+	// From the start: the shortest prefix and the longest suffix. Where the match
+	// goes on to the far end any hit will do.
+	if (!anchored && prefix != longest) {
+		for (size_t at = 0;; at += Bytes ? 1 : grapheme::character_length(text, at)) {
+			const size_t end = body_end<Bytes>(b.body, text, at);
+			if (end != no_match)
+				return answer(at, end);
+			if (at == text.size())
+				return no_match;
+		}
+	}
+	size_t at = text.size();
+	for (size_t k = 0; k < b.characters; ++k) {
+		if (at == 0)
+			return no_match;
+		at = before(at);
+	}
+	for (;; at = before(at)) {
+		const size_t end = body_end<Bytes>(b.body, text, at);
+		if (end != no_match && (!anchored || end == text.size()))
+			return answer(at, end);
+		if (anchored || at == 0)
+			return no_match;
+	}
+}
+
+size_t match_in_one_pass(token_program& prog, std::string_view pattern, std::string_view text,
+                         bool prefix, bool longest, bool ascii) noexcept {
+	if (!prefix) {
+		std::reverse(prog.tokens, prog.tokens + prog.count);
+		prog.stars = 0;
+		for (size_t j = 0; j < prog.count; ++j)
+			if (prog.tokens[j].what == search_token::kind::star)
+				prog.stars |= uint64_t{1} << j;
+	}
+	const uint64_t accept = uint64_t{1} << prog.count;
+	const uint64_t reading = (accept - 1) & ~prog.stars;
+	uint64_t set = through_stars(1, prog.stars);
+	size_t best = no_match;
+	for (size_t read = 0;;) {
+		if ((set & accept) != 0) {
+			if (!longest)
+				return read;
+			if ((prog.stars & (accept >> 1)) != 0)
+				return text.size();  // its last `*` takes the rest
+			best = read;
+		}
+		if (read == text.size() || set == 0)
+			return best;
+		size_t at = read;
+		size_t next = 0;
+		if (!prefix) {
+			const size_t end = text.size() - read;
+			at = ascii ? end - 1 : grapheme::character_before(text, end);
+			next = text.size() - at;
+		}
+		const character c = ascii ? character{static_cast<unsigned char>(text[at]), 1}
+		                          : read_character(text, at);
+		if (prefix)
+			next = at + c.length;
+		set = read_on(prog, pattern, set, reading, c.value);
+		read = next;
+	}
+}
+
+// Whether the pattern was read in one of the two ways; `out` is then the answer.
+[[gnu::noinline]] bool trim_by_search(std::string_view pattern, std::string_view text, bool prefix, bool longest,
+                    bool ascii, size_t& out) noexcept {
+	starred_body b;
+	if (!cut_at_stars(pattern, ascii, b))
+		return false;
+	if (b.single) {
+		out = ascii ? match_body<true>(b, text, prefix, longest)
+		            : match_body<false>(b, text, prefix, longest);
+		return true;
+	}
+	token_program prog;
+	if (!compile_search(pattern, prog))
+		return false;
+	out = match_in_one_pass(prog, pattern, text, prefix, longest, ascii);
+	return true;
+}
+
 } // namespace
+
+namespace {
+
+// What is left, a group and a pattern of more than 63 elements, tries every split
+// point - shortest wants the first hit, longest the last, and both must consider
+// zero length because `*` matches empty. On ASCII every byte is a split point;
+// otherwise only character boundaries are, found forwards with character_length
+// and backwards with character_before, so the result never ends or starts inside
+// a character.
+[[gnu::cold, gnu::noinline]] size_t trim_by_trying(std::string_view pattern, std::string_view text,
+                                                   bool prefix, bool longest, bool ascii) noexcept {
+	size_t length = longest ? text.size() : 0;
+	for (;;) {
+		const size_t cut = text.size() - length;
+		// A suffix that starts on a boundary reads exactly as it does inside the
+		// whole value - its end IS the value's end - so a view is safe there.
+		const std::string_view part = prefix ? text : text.substr(cut);
+		if (ascii ? match_bytes(pattern, part.substr(0, length), false)
+		          : match_characters(pattern, part, length, false))
+			return prefix && longest && pattern.find('(') != std::string_view::npos
+			           ? first_end(pattern, text, 0, length)
+			           : length;
+		if (length == (longest ? 0 : text.size()))
+			return no_match;
+		if (ascii)
+			length = longest ? length - 1 : length + 1;
+		else if (prefix)
+			length = longest ? grapheme::character_before(text, length)
+			                 : length + grapheme::character_length(text, length);
+		else
+			length = text.size() - (longest ? cut + grapheme::character_length(text, cut)
+			                                : grapheme::character_before(text, cut));
+	}
+}
+
+[[gnu::noinline]] size_t trim_by_pattern(std::string_view pattern, std::string_view text,
+                                         bool prefix, bool longest, bool ascii) noexcept {
+	size_t length = 0;
+	return trim_by_search(pattern, text, prefix, longest, ascii, length)
+	           ? length
+	           : trim_by_trying(pattern, text, prefix, longest, ascii);
+}
+
+// At how many split points a pattern is tried before it is searched for: two, and
+// all of a short value, when it starts with neither `*` nor a group. A try that
+// fails there reads a character or two, and `${x%?}` or `${x%%[0-9]*}` is done
+// before a search would have been set up. Such a pattern matches no empty text.
+[[gnu::always_inline]] inline size_t tries_first(std::string_view pattern,
+                                                 std::string_view text) noexcept {
+	if (pattern.empty() || pattern.front() == '*' || pattern.front() == '(' ||
+	    !both_ascii(pattern, text))
+		return 0;
+	return text.size() < 16 ? text.size() + 1 : 2;
+}
+
+} // namespace
+
+size_t match_prefix(std::string_view pattern, std::string_view text, bool longest) noexcept {
+	if (plain_affix p; p.read(pattern)) {
+		size_t at = 0;
+		if (!p.star_before)
+			at = text.starts_with(p.body) ? 0 : no_match;
+		else if (!longest || p.star_after)
+			at = text.find(p.body);
+		else
+			at = text.rfind(p.body);
+		if (at == std::string_view::npos)
+			return no_match;
+		return p.star_after && longest ? text.size() : at + p.body.size();
+	}
+	const size_t tries = tries_first(pattern, text);
+	for (size_t n = longest ? 0 : 1; n < tries; ++n) {
+		const size_t len = longest ? text.size() - n : n;
+		bool grouped = false;
+		if (match_bytes(pattern, text.substr(0, len), false, &grouped))
+			return grouped && longest ? first_end(pattern, text, 0, len) : len;
+	}
+	return tries > text.size() ? no_match
+	                           : trim_by_pattern(pattern, text, true, longest,
+	                                             tries != 0 || both_ascii(pattern, text));
+}
+
+size_t match_suffix(std::string_view pattern, std::string_view text, bool longest) noexcept {
+	if (plain_affix p; p.read(pattern)) {
+		size_t at = 0;
+		if (!p.star_after)
+			at = text.ends_with(p.body) ? text.size() - p.body.size() : no_match;
+		else if (!longest || p.star_before)
+			at = text.rfind(p.body);
+		else
+			at = text.find(p.body);
+		if (at == std::string_view::npos)
+			return no_match;
+		return p.star_before && longest ? text.size() : text.size() - at;
+	}
+	const size_t tries = tries_first(pattern, text);
+	for (size_t n = longest ? 0 : 1; n < tries; ++n) {
+		const size_t len = longest ? text.size() - n : n;
+		if (match_bytes(pattern, text.substr(text.size() - len), false))
+			return len;
+	}
+	return tries > text.size() ? no_match
+	                           : trim_by_pattern(pattern, text, false, longest,
+	                                             tries != 0 || both_ascii(pattern, text));
+}
 
 search_pattern prepare_search(std::string_view pattern, char* scratch, uint8_t dialect) noexcept {
 	search_pattern p;

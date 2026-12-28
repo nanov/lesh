@@ -296,6 +296,65 @@ TEST(Pattern, APlainTrimIsWhatEverySplitPointGives) {
 		}
 }
 
+// Every pattern of up to four of these elements: a body beside a `*` is searched
+// for, a `*` between two others takes one pass. The texts are longer than
+// the ones tried at every split point first.
+TEST(Pattern, ATrimIsWhatEverySplitPointGives) {
+	const char* const texts[] = {"", "a", "b1", "a-b-1", "release-12.4.1-b", "/a-1/b.b//c1/aa-bb/1",
+	                             "\u00e9a-\u00e91b\u00e9", "aaaaaaaaaaaaaaaaaaaaaaab", "\u6f22\u5b57 1\u00e9a*[]-b1\u00e9\u00e9ab"};
+	const char* const elements[] = {"*", "?", "[a-c]", "[!a]", "[[:digit:]]", "a", "-", "\\*",
+	                                "\u00e9", "[\u00e0-\u00ff]", "[", "[.]]"};
+	constexpr size_t kinds = std::size(elements);
+	for (size_t n = 0; n < kinds * kinds * kinds * kinds; ++n) {
+		std::string pattern;
+		for (size_t rest = n, i = 0; i < 4 && (rest != 0 || i == 0); ++i, rest /= kinds)
+			pattern += elements[rest % kinds];
+		for (const std::string_view text : texts) {
+			size_t prefix[2] = {no_match, no_match};
+			size_t suffix[2] = {no_match, no_match};
+			for (size_t at = 0;; at += lesh::grapheme::character_length(text, at)) {
+				if (pattern_match(pattern, text.substr(0, at))) {
+					prefix[1] = at;
+					if (prefix[0] == no_match)
+						prefix[0] = at;
+				}
+				if (pattern_match(pattern, text.substr(at))) {
+					suffix[0] = text.size() - at;
+					if (suffix[1] == no_match)
+						suffix[1] = text.size() - at;
+				}
+				if (at == text.size())
+					break;
+			}
+			for (const bool longest : {false, true}) {
+				ASSERT_EQ(match_prefix(pattern, text, longest), prefix[longest])
+					<< text << " # " << pattern << ' ' << longest;
+				ASSERT_EQ(match_suffix(pattern, text, longest), suffix[longest])
+					<< text << " % " << pattern << ' ' << longest;
+			}
+		}
+	}
+}
+
+// The square of 200,000 characters would take minutes.
+TEST(Pattern, ATrimIsLinearInTheValue) {
+	const std::string text(200'000, 'a');
+	const std::string accented = [] {
+		std::string s;
+		for (int i = 0; i < 100'000; ++i)
+			s += "\u00e9";
+		return s;
+	}();
+	for (const char* const pattern : {"*[-]", "[!a]*", "*[-]*", "*[-]*[.]", "*a[-]", "[-]a*", "*\u00e8", "\u00e8*"})
+		for (const std::string_view value : {std::string_view{text}, std::string_view{accented}})
+			for (const bool longest : {false, true}) {
+				if (value == accented && std::string_view{pattern} == "[!a]*")
+					continue;
+				EXPECT_EQ(match_prefix(pattern, value, longest), no_match) << pattern;
+				EXPECT_EQ(match_suffix(pattern, value, longest), no_match) << pattern;
+			}
+}
+
 TEST(Pattern, SuffixMatchShortestAndLongest) {
 	// ${x%.*} versus ${x%%.*} on "a.b.c"
 	EXPECT_EQ(match_suffix(".*", "a.b.c", /*longest=*/false), 2u);
