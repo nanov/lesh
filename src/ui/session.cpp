@@ -584,6 +584,7 @@ private:
 	void ask_git();
 	void take_git(const lua::run_outcome* outcome);
 	void stop_git(bool hidden = true);
+	void kill_git(bool hidden = true);
 	void hide_git_child();
 	void source_rc(std::string_view path);
 	// Scores a visit when the logical `$PWD` is not the one the last boundary
@@ -1369,10 +1370,8 @@ void session::fill_prompt_facts() {
 	if ((needs & ui::prompt::need_git) != 0) {
 		if (_prompt_git.at_prompt(_prompt_facts.pwd, needs, std::exchange(_git_anew, false),
 		                          _slow.table())
-		    && _loop.aside_active(event_loop::aside_lane::prompt)) {
-			(void)_loop.stop_aside(event_loop::aside_lane::prompt);
-			hide_git_child();
-		}
+		    && _loop.aside_active(event_loop::aside_lane::prompt))
+			kill_git();
 		_prompt_facts.git = _prompt_git.facts();
 		if (_prompt_git.owed())
 			_loop.owe_idle_work();
@@ -1561,11 +1560,22 @@ void session::take_git(const lua::run_outcome* outcome) {
 // Nothing of a question outlives the prompt it was asked for.
 void session::stop_git(bool hidden) {
 	_prompt_git.drop();
-	if (_loop.aside_active(event_loop::aside_lane::prompt)) [[unlikely]] {
-		(void)_loop.stop_aside(event_loop::aside_lane::prompt);
-		if (hidden)
-			hide_git_child();
+	if (_loop.aside_active(event_loop::aside_lane::prompt)) [[unlikely]]
+		kill_git(hidden);
+}
+
+// Killed and not waited for: Enter would wait for git to go. Only a CHLD trap wants
+// it gone first, the one that is set or the one that the next line sets.
+void session::kill_git(bool hidden) {
+	if (_loop.stop_aside(event_loop::aside_lane::prompt))
+		return hidden ? hide_git_child() : void();
+	if (!_state.traps_sigchld()) {
+		runtime::before_sigchld_trap = &lua::collect_dropped;
+		return;
 	}
+	lua::collect_dropped();
+	if (hidden)
+		hide_git_child();
 }
 
 // A CHLD TRAP DOES NOT HEAR OF IT: the child's signal is taken off again, unless a

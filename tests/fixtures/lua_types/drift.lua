@@ -367,7 +367,11 @@ check_fields("lesh.BuiltinSpec", set(internal("builtin_fields")))
 check_fields("lesh.ProviderSpec", set(internal("provider_fields")))
 check_fields("lesh.LazySpec", set(internal("lazy_fields")))
 check_fields("lesh.SegmentOpts", set(internal("segment_options")))
-check_fields("lesh.RowOpts", set(internal("segment_options")))
+do  -- a row part has the prompt's options without the style after a failure
+	local row = set(internal("segment_options"))
+	row.failed = nil
+	check_fields("lesh.RowOpts", row)
+end
 check_fields("lesh.ChromeSettings", set(internal("chrome_keys")))
 check_fields("lesh.Chrome", set(internal("chrome_keys")))
 check_fields("lesh.TerminalSettings", set(internal("terminal_names")))

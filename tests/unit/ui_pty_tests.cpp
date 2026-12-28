@@ -1407,6 +1407,25 @@ TEST(UiPtyGitMarks, JobsWaitAndAChldTrapSeeNothingOfIt) {
 	}
 }
 
+TEST(UiPtyGitMarks, ATrapSetByTheLineThatEndsTheQuestionDoesNotHearOfIt) {
+	const lesh::testing::working_directory_guard back;
+	for (const char* execution : kGitMarkModes) {
+		SCOPED_TRACE(execution == nullptr ? "fiber" : execution);
+		const marked_repository in;
+		shell_on_a_pty shell{in.home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_until_editing());
+		shell.type("cd ~/repo\r");
+		for (std::size_t i = 1; i <= 5; ++i) {
+			ASSERT_TRUE(in.wait_until_asked(shell, 2 * i - 1)) << shell.seen();
+			shell.type("trap 'echo tra''pped' CHLD; for ((i = 0; i < 20000; ++i)); do :; done; trap - CHLD; echo set-$((" + std::to_string(i) + " + 10))\r");
+			ASSERT_TRUE(shell.wait_for("set-1" + std::to_string(i))) << shell.seen();
+			ASSERT_TRUE(in.wait_until_asked(shell, 2 * i)) << shell.seen();
+			shell.type("\r");
+		}
+		EXPECT_EQ(shell.count_of("trapped"), 0u) << shell.seen();
+	}
+}
+
 TEST(UiPtyGitMarks, AWidgetThatRunsAProgramIsAskedAfter) {
 	const lesh::testing::working_directory_guard back;
 	for (const char* execution : kGitMarkModes) {

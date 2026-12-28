@@ -851,6 +851,10 @@ private:
 // there the flag is set here.
 void await_sigchld() noexcept;
 
+// Called once, when a trap on SIGCHLD is set: the host has killed a child of its own
+// and not waited for it, and the trap is not to hear of that one (#515).
+inline void (*before_sigchld_trap)() noexcept = nullptr;
+
 // The parent of `pid` as the kernel says now, -1 when there is no such
 // process. Async-signal-safe once a window has been opened. Exposed for the
 // tests of spawn_signal_window.

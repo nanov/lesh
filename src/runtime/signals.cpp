@@ -1093,6 +1093,8 @@ void signal_state::set_trap(int signo, std::string_view command) {
 		_entries[signo].refused_ignore = false;
 		return;
 	}
+	if (signo == SIGCHLD && before_sigchld_trap != nullptr) [[unlikely]]
+		std::exchange(before_sigchld_trap, nullptr)();
 	_entries[signo].how = disposition::handler;
 	_entries[signo].hidden = false;
 	_entries[signo].command.assign(command);
@@ -1108,6 +1110,8 @@ void signal_state::set_trap(int signo, std::string_view command) {
 void signal_state::set_function_trap(int signo) {
 	if (signo < 0 || signo >= kTrapConditions || cannot_be_trapped(signo))
 		return;
+	if (signo == SIGCHLD && before_sigchld_trap != nullptr) [[unlikely]]
+		std::exchange(before_sigchld_trap, nullptr)();
 	_entries[signo].how = disposition::handler;
 	_entries[signo].hidden = false;
 	_entries[signo].command.clear();

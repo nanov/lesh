@@ -113,6 +113,9 @@ struct run_outcome {
 	}
 };
 
+// Waits for what `end_child` and `child_run::drop` left, 50 ms at most.
+void collect_dropped() noexcept;
+
 class child_run {
 public:
 	using clock = tl::steady_clock;
@@ -146,8 +149,8 @@ public:
 	// grace.
 	void terminate();
 	// Nobody wants the answer any more (#515): SIGKILL to the group, and the run is
-	// over. Waits for the child for a millisecond or two and else leaves it to be
-	// waited for later (`end_child`), with false.
+	// over. A child that has not ended at once is waited for by a later start, or by
+	// `collect_dropped`; then the answer is false.
 	bool drop() noexcept;
 	// `job:kill(sig)`: `signo` to the group. False once the child is reaped.
 	bool signal(int signo) noexcept;

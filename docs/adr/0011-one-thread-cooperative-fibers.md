@@ -531,10 +531,10 @@ what git said and what it is asked next.
 - The prompt has a lane of its own beside the one for completions, so a slow
   repository holds up no Tab. Each lane runs one program at a time, and the prompt's
   is served only while a line is being edited.
-- An accepted line kills the question's process group and waits at most two
-  milliseconds for it. A child that does not end in that time, stuck on a dead mount,
-  is waited for later. Its SIGCHLD is taken off again, so a CHLD trap sees only the
-  user's children, and the child is never in the job table.
+- An accepted line kills the question's process group and does not wait for it; the
+  child is collected later, also one that is stuck on a dead mount. Only with a CHLD
+  trap does the line wait, 50 ms at most, and the child's signal is taken off again.
+  So the trap sees only the user's children. The child is never in the job table.
 - Until the answer the prompt shows the last one of the same repository. Most commands
   change nothing, and a mark that went and came back at every Enter would flicker.
   Another repository starts with nothing.
