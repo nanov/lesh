@@ -2926,8 +2926,9 @@ local function meant(why, template)
 		return ""
 	end
 	local names = names_from(api.prompt_module_name)
+	names[#names + 1] = "right"
 	if not template then
-		for _, own in ipairs({ "text", "group", "space", "right" }) do
+		for _, own in ipairs({ "text", "group", "space" }) do
 			names[#names + 1] = own
 		end
 	end

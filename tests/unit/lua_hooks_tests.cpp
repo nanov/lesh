@@ -477,6 +477,7 @@ TEST_F(LuaPrompt, WhatFollowsRightStandsAtTheRightEdge) {
 		{"P.set(P(P.right({ prefix = 'x' })))", "right takes no style and no text"},
 		{"P.set(P(P.right({ failed = 'red' })))", "right takes no style and no text"},
 		{"P.set(P(P.right({ type = 'once' })))", "right has no type 'once'"},
+		{"P.set('{path}{rigth}')", "unknown module 'rigth' at byte 7 (did you mean 'right'?)"},
 		{"P.right('red')", "lesh.prompt.right: options must be a table, not string"},
 		{"P.module('right', function() end)", "right is the name of the prompt's right side"},
 	};
