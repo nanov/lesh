@@ -461,7 +461,7 @@ void tree_walking_executor::await_job(job& one) {
 // or ended, whichever says so first: a stage that stopped, wherever it stands,
 // ends the wait once no other stage runs (#161 left the middle one hanging).
 void tree_walking_executor::await_stages(pid_t group, std::span<const pid_t> pids,
-                                         std::span<int> ended) {
+                                         std::span<int> ended, bool timed) {
 	tl::arena_array<bool> settled{_pool, pids.size()};
 	for (size_t i = 0; i < pids.size(); ++i)
 		settled.push(false);
@@ -481,6 +481,8 @@ void tree_walking_executor::await_stages(pid_t group, std::span<const pid_t> pid
 			(void)reap(pids[which], WUNTRACED, &status);
 		}
 		ended[which] = status;
+		if (timed) [[unlikely]]
+			timed_stage_over(which);
 		left -= settled[which] ? 0 : 1;
 		settled[which] = true;
 	}

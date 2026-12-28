@@ -12809,6 +12809,8 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 [[gnu::noinline]] int tree_walking_executor::run_external_command(
 	const tree& t, node_index n, tl::arena_blocks& blocks, tl::arena_array<char*>& argv,
 	tl::arena_array<std::string_view>& assignments, const command_prefix& cmd) {
+	if (_timed != nullptr) [[unlikely]]
+		timed_process(t, n);
 	// zsh's autocd: at an interactive shell, a one-word command that names no
 	// command but a directory is `cd` to it. One bit test when it is off. Before
 	// the layer's spawn (#437): inside a layered `$( )` the `cd` is the layer's,
@@ -13607,6 +13609,8 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 
 		if (is_last && runs_last_here) {
 			const int status = run_last_stage_in_shell(t, t.child_of(self, i), input, place);
+			if (is_timed(t, n)) [[unlikely]]
+				timed_stage_over(i);
 			input = -1;
 			pids.push(0);
 			statuses.push(status);
@@ -13771,13 +13775,24 @@ int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n
 	uint64_t died_of = 0;
 	bool reaped = false;
 	const bool shells_last = runs_last_here && place == stage_place::shell;
+	const bool timed = is_timed(t, n);
+	tl::arena_array<int> ended{_pool, timed ? static_cast<uint32_t>(pids.size()) : 0};
+	if (timed) [[unlikely]] {
+		for (size_t i = 0; i < pids.size(); ++i)
+			ended.push(0);
+		await_timed({pids.data(), pids.size()}, {ended.data(), ended.size()});
+		report_timed_stages(t, n, runs_last_here);
+	}
 	for (size_t i = 0; i < pids.size(); ++i) {
 		if (shells_last && i + 1 == pids.size() && _stage_left == stage_left::nothing)
 			statuses[i] = last_status;
 		int status = statuses[i];
 		if (pids[i] > 0) {
 			int wait_status = 0;
-			(void)reap(pids[i], 0, &wait_status);
+			if (timed) [[unlikely]]
+				wait_status = ended[i];
+			else
+				(void)reap(pids[i], 0, &wait_status);
 			died_of |= death_bit(wait_status);
 			reaped = true;
 			status = status_from_wait(wait_status);
@@ -14005,6 +14020,8 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			    place == stage_place::shell ||
 			    (place == stage_place::layer && !_state.opts().pipefail)) {
 				in_shell_status = run_last_stage_in_shell(t, stage, input_fd, place);
+				if (is_timed(t, n)) [[unlikely]]
+					timed_stage_over(i);
 				break;
 			}
 		}
@@ -14181,6 +14198,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// time; here it takes the sleep. An executor that outlives the `exit` - a
 	// test's, an embedder's - would otherwise keep a zombie no one reaps, and
 	// a later wait with SIGCHLD ignored blocks on it for good.
+	const bool timed = is_timed(t, n);
 	int last_status = 0;
 	int rightmost_failure = 0;
 	// The WAIT status beside each derived one, for the interrupt note below. The
@@ -14195,11 +14213,15 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	for (size_t i = 0; i < pids.size(); ++i)
 		ended.push(0);
 	if (controlled)
-		await_stages(group, {pids.data(), pids.size()}, {ended.data(), ended.size()});
+		await_stages(group, {pids.data(), pids.size()}, {ended.data(), ended.size()}, timed);
+	else if (timed) [[unlikely]]
+		await_timed({pids.data(), pids.size()}, {ended.data(), ended.size()});
+	if (timed) [[unlikely]]
+		report_timed_stages(t, n, in_shell_status >= 0);
 	bool plain = true;  // every stage exited
 	for (size_t i = 0; i < pids.size(); ++i) {
 		int& wait_status = ended[i];
-		if (!controlled)
+		if (!controlled && !timed)
 			(void)reap(pids[i], 0, &wait_status);
 		plain = plain && WIFEXITED(wait_status);
 		const int status = WIFSTOPPED(wait_status) ? 128 + WSTOPSIG(wait_status)

@@ -7,16 +7,22 @@
 
 #include "runtime/diagnostic.h"
 #include "runtime/job_report.h"
+#include "leshtl/vector.h"
 #include "runtime/zsh_options.h"
+#include "syntax/deparse.h"
 #include "leshtl/decimal.h"
 
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <tuple>
+#include <utility>
 
 #include <cstdio>
 #include <ctime>
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -89,66 +95,165 @@ void note_shell_started() noexcept {
 		g_shell_started = now();
 }
 
-// `time pipeline`: the pipeline runs as it would have, and its status is the
-// keyword's; the report goes to standard error afterwards. The shell's own CPU
-// time is counted with its children's, so a builtin or a function reports
-// what it cost - zsh reports nothing for one, bash counts the shell too.
 namespace {
-// Whether zsh's `time` has nothing to say about `n` (#379): zsh times a job,
-// and a builtin, a function, a brace group or any other compound command run
-// in the shell itself is no job. A subshell and a pipeline are, and so is a
-// simple command that is neither a builtin nor a function - or whose name
-// only expansion can tell.
-bool runs_in_shell(const shell_state& state, const tree& t, node_index n) noexcept {
-	const node& self = t[n];
-	switch (self.kind) {
-		case node_kind::subshell:
-		case node_kind::pipeline:
-			return false;
-		case node_kind::negation:
-			return self.children_count != 0 && runs_in_shell(state, t, t.child_of(self, 0));
-		case node_kind::simple_command:
-			break;
-		default:
-			return true;
-	}
-	const bool zsh = state.opts().on(zsh_opt::opt::zshexpansion);
-	bool modified = false;
-	bool runs_program = false;  // behind zsh's `command`
-	for (uint32_t i = 0; i < self.children_count; ++i) {
-		const node& w = t[t.child_of(self, i)];
-		if (w.kind != node_kind::word)
-			continue;
-		const syntax::token& first = t.token_at(w.first_token);
-		if (w.first_token != w.last_token || (first.flags & syntax::flag_literal) == 0)
-			return false;
-		const std::string_view name = t.text_of_token(first);
-		// `command -v` is the builtin, and `command` else runs a program,
-		// whatever has its name.
-		if (runs_program)
-			return name.starts_with('-') && name.find_first_of("vV") != std::string_view::npos;
-		if (zsh && (name == "exec" || state.lookup_function(name) != nullptr))
-			return true;
-		if (zsh && name == "command" && !state.opts().on(zsh_opt::opt::posixbuiltins)) {
-			runs_program = true;
-			continue;
-		}
-		// The precommand modifiers that still run a command: what follows
-		// them decides.
-		if (name == "command" || name == "noglob" || name == "nocorrect" || name == "exec" ||
-		    name == "-") {
-			modified = true;
-			continue;
-		}
-		if (!modified && state.lookup_function(name) != nullptr)
-			return true;
-		return classify_builtin(state, name) != builtin_kind::none;
-	}
-	// Only assignments and redirections: nothing is run.
-	return true;
+// A `( )`, one with redirections behind it as well.
+bool is_subshell(const tree& t, node_index n) noexcept {
+	return t[n].kind == node_kind::subshell ||
+	       (t[n].kind == node_kind::brace_group && t[n].children_count != 0 &&
+	        t[t.child_of(t[n], 0)].kind == node_kind::subshell);
 }
 } // namespace
 
+// What run_timed_zsh measures: the pipeline's stages, as they end.
+struct tree_walking_executor::timed_job {
+	timespec started{};
+	rusage children{};  // what the children had used when the last stage was over
+	tl::vector<time_report> stages;
+	bool last_is_process = false;
+};
+
+// Command `n` is about to be a process, so it has a line in the report.
+void tree_walking_executor::timed_process(const tree& t, node_index n) noexcept {
+	if (is_timed(t, n))
+		_timed_node = syntax::no_node;
+	else if (_timed_tree == &t && _stage_tree == &t && _stage_command == n)
+		_timed->last_is_process = true;
+}
+
+// Stage `stage` is over and waited for.
+void tree_walking_executor::timed_stage_over(size_t stage) {
+	timed_job& job = *_timed;
+	while (job.stages.size() <= stage)
+		job.stages.push_back({});
+	rusage children{};
+	::getrusage(RUSAGE_CHILDREN, &children);
+	time_report& r = job.stages[stage];
+	r.elapsed = seconds_between(job.started, now());
+	add_usage(r, job.children, children);
+	job.children = children;
+}
+
+// Waits for the stages of a timed pipeline as they end, so that each has its own
+// time. An interactive shell without job control waits in their order instead: its
+// loop may have to run meanwhile, and `reap` knows how. With job control it is
+// await_stages that waits. A pid of 0 is a stage that is over.
+void tree_walking_executor::await_timed(std::span<const pid_t> pids, std::span<int> ended) {
+	tl::arena_array<bool> settled{_pool, pids.size()};
+	size_t left = 0;
+	for (const pid_t pid : pids) {
+		settled.push(pid <= 0);
+		left += pid > 0 ? 1 : 0;
+	}
+	const auto finish = [&](size_t which) {
+		(void)reap(pids[which], 0, &ended[which]);
+		settled[which] = true;
+		--left;
+		timed_stage_over(which);
+	};
+#ifdef __APPLE__
+	const int queue = _state.interactive() ? -1 : ::kqueue();
+	if (queue >= 0) {
+		for (size_t i = 0; i < pids.size(); ++i) {
+			if (settled[i])
+				continue;
+			struct kevent64_s ask {};
+			EV_SET64(&ask, static_cast<uint64_t>(pids[i]), EVFILT_PROC, EV_ADD | EV_ONESHOT,
+			         NOTE_EXIT, 0, 0, 0, 0);
+			// Refused for one that has ended, or has begun to: `reap` hardly waits.
+			if (::kevent64(queue, &ask, 1, nullptr, 0, 0, nullptr) != 0)
+				finish(i);
+		}
+		while (left > 0) {
+			struct kevent64_s event {};
+			if (::kevent64(queue, nullptr, 0, &event, 1, 0, nullptr) != 1)
+				break;  // a signal, which `reap` answers
+			for (size_t i = 0; i < pids.size(); ++i)
+				if (!settled[i] && static_cast<uint64_t>(pids[i]) == event.ident)
+					finish(i);
+		}
+		::close(queue);
+	}
+#endif
+	for (size_t i = 0; i < pids.size(); ++i)
+		if (!settled[i])
+			finish(i);
+}
+
+// A line for every stage that was a process. The last one in the shell was none,
+// but for a `( )`.
+void tree_walking_executor::report_timed_stages(const tree& t, node_index n, bool last_in_shell) {
+	if (_aborting)
+		return;  // a bad pattern in the last stage ends the line, and zsh's report
+	std::string_view format = kZshTimeFormat;
+	if (std::string_view set; _state.lookup("TIMEFMT", set))
+		format = set;
+	timed_job& job = *_timed;
+	const uint32_t count = t[n].children_count;
+	while (job.stages.size() < count)
+		job.stages.push_back({});
+	tl::string text;
+	tl::string name;
+	for (uint32_t i = 0; i < count; ++i) {
+		const node_index stage = t.child_of(t[n], i);
+		if (last_in_shell && i + 1 == count && !job.last_is_process && !is_subshell(t, stage))
+			break;
+		name.clear();
+		syntax::deparse_job(name, t, stage);
+		format_zsh_time(format, job.stages[i], name.view(), text);
+	}
+	write_report(text);
+}
+
+// zsh's `time pipeline`. zsh times a job (#379): a program, a `( )`, or the
+// processes of a pipeline, each on a line of its own (#511). A builtin, a function
+// and any other command run in the shell are no job, and nothing is said of them.
+//
+// They run all the same. zsh 5.9 does not run what it calls simple (`time x=1`,
+// `time (( n++ ))`, a loop of these) and answers 0, but on lines 2, 34, 66, ...
+// of a text it does: nothing a script can rely on, and lesh loses no command.
+int tree_walking_executor::run_timed_zsh(const tree& t, node_index n) {
+	const node_index operand = t.child_of(t[n], 0);
+	node_index timed = operand;
+	while (t[timed].kind == node_kind::negation && t[timed].children_count != 0)
+		timed = t.child_of(t[timed], 0);
+	timed_job job;
+	job.started = now();
+	rusage self_before{};
+	::getrusage(RUSAGE_SELF, &self_before);
+	::getrusage(RUSAGE_CHILDREN, &job.children);
+	timed_job* const outer = std::exchange(_timed, &job);
+	const tree* const outer_tree = std::exchange(_timed_tree, &t);
+	const node_index outer_node = std::exchange(_timed_node, timed);
+	const int status = run_operand(t, operand);
+	const bool was_process = _timed_node != timed;
+	_timed = outer;
+	_timed_tree = outer_tree;
+	_timed_node = outer_node;
+	if (!was_process && !is_subshell(t, timed))
+		return status;
+	time_report r;
+	r.elapsed = seconds_between(job.started, now());
+	rusage self_after{};
+	rusage children_after{};
+	::getrusage(RUSAGE_SELF, &self_after);
+	::getrusage(RUSAGE_CHILDREN, &children_after);
+	add_usage(r, self_before, self_after);
+	add_usage(r, job.children, children_after);
+	std::string_view format = kZshTimeFormat;
+	if (std::string_view set; _state.lookup("TIMEFMT", set))
+		format = set;
+	tl::string name;
+	syntax::deparse_job(name, t, timed);
+	tl::string text;
+	format_zsh_time(format, r, name.view(), text);
+	write_report(text);
+	return status;
+}
+
+// `time pipeline`: the pipeline runs as it would have, and its status is the
+// keyword's; the report goes to standard error afterwards. The shell's own CPU
+// time is counted with its children's, so a builtin or a function reports
+// what it cost, as in bash. zsh's is run_timed_zsh.
 int tree_walking_executor::run_timed(const tree& t, node_index n) {
 	const node& self = t[n];
 	const bool bash = _state.current_emulation().shell == emulation::bash;
@@ -156,9 +261,8 @@ int tree_walking_executor::run_timed(const tree& t, node_index n) {
 		report_shell_times();
 		return 0;
 	}
-	if (!bash && _state.current_emulation().shell != emulation::sh &&
-	    runs_in_shell(_state, t, t.child_of(self, 0)))
-		return run_operand(t, t.child_of(self, 0));
+	if (!bash && _state.current_emulation().shell != emulation::sh)
+		return run_timed_zsh(t, n);
 	rusage self_before{};
 	rusage children_before{};
 	::getrusage(RUSAGE_SELF, &self_before);

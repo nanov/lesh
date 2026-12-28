@@ -5634,6 +5634,42 @@ TEST(UiPtyExecution, ReadTakesATypedLineInBothModes) {
 	}
 }
 
+// #511: at a prompt too, zsh's `time` has a line for each process in the order
+// written, and the time each took itself, whichever ends first.
+TEST(UiPtyExecution, TimeReportsEveryStageOfAPipelineInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		shell.type("TIMEFMT='R[%J]=%*E;'\r");
+
+		// What the report says of a stage, once it is there; -1 if it is not.
+		const auto seconds = [&](const std::string& stage, size_t from) {
+			const std::string label = "R[" + stage + "]=";
+			const size_t at = shell.seen().find(label, from);
+			return at == std::string::npos ? -1.0 : std::atof(shell.seen().c_str() + at + label.size());
+		};
+		int turn = 0;
+		for (const auto& [first, second] : {std::pair{"sleep 1", "sleep 0.1"}, {"sleep 0.2", "sleep 1.1"}}) {
+			const size_t from = shell.seen().size();
+			shell.type("time " + std::string{first} + " | " + second + "; echo end-$((1 + " +
+			           std::to_string(++turn) + "))\r");
+			ASSERT_TRUE(shell.wait_for("end-" + std::to_string(1 + turn)))
+				<< mode_name(execution) << ": saw: " << shell.seen();
+			EXPECT_LT(shell.seen().find("R[" + std::string{first} + "]=", from),
+			          shell.seen().find("R[" + std::string{second} + "]=", from));
+			const double a = seconds(first, from);
+			const double b = seconds(second, from);
+			EXPECT_GT(a, 0) << mode_name(execution) << ": saw: " << shell.seen();
+			EXPECT_EQ(a < b, std::string_view{first} == "sleep 0.2") << a << " and " << b;
+		}
+
+		shell.type("echo alive-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("alive-2")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, AWhileReadLoopTakesThreeLinesInBothModes) {
 	// The shape the ticket names beside `read x`, and the one that would have
 	// found a table entry left behind: three awaits per line, one after another,

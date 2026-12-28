@@ -416,6 +416,31 @@ TEST_F(ExecutorPipelineEquivalence, CommandsThatCannotRun) {
 	    "echo a | cat </no/such; echo $?\n");
 }
 
+// #511: zsh's modifiers with nothing behind them, a last stage that runs nothing,
+// and a bad pattern, which is one message and not one from each lane.
+TEST_F(ExecutorPipelineEquivalence, StagesThatRunNothing) {
+	EXPECT_EQ(run("- | cat; echo $? $pipestatus\nnoglob | cat; echo $? $pipestatus\n"
+	              "c=noglob; $c echo a* | cat\nx=$(-); echo $?\n"
+	              "(exit 3) | x=5; echo $? $pipestatus\n(exit 3) | -; echo $? $pipestatus\n")
+	              .out,
+	          "0 0 0\n0 0 0\na*\n0\n3 3\n3 3\n");
+	const outcome bad = run("v=ab\necho ${v#[a} | cat\necho on\n");
+	EXPECT_EQ(bad.out, "on\n");
+	EXPECT_EQ(bad.err, "script.sh:2: bad pattern: [a\n");
+	EXPECT_EQ(run("noglob >f | cat\n").err, "script.sh:1: redirection with no command\n");
+}
+
+// #511: a line for every process of a timed pipeline, in the order written.
+TEST_F(ExecutorPipelineEquivalence, TimeReportsEveryProcess) {
+	const std::string script = "TIMEFMT='T %J'\ntime echo a | cat | tr a b\n"
+	                           "time echo a | cat | read x\necho $x\n";
+	for (const bool forked : {false, true}) {
+		const outcome got = run_in(script, forked, "");
+		EXPECT_EQ(got.out, "b\na\n");
+		EXPECT_EQ(got.err, "T echo a\nT cat\nT tr a b\nT echo a\nT cat\n") << forked;
+	}
+}
+
 TEST_F(ExecutorPipelineEquivalence, RedirectionsAndHereInput) {
 	EXPECT_EQ(run("printf 'abc\\n' >in\necho a | cat >out; cat out\n"
 	              "cat <in | tr a b\n/bin/echo e 2>/dev/null | cat\n"

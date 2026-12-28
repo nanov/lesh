@@ -1,8 +1,7 @@
 # Where a stage of a pipeline runs behind zsh's precommand modifiers and `time`
 # (#510): by the command they stand before, so `echo a | noglob read x` sets x as
-# `echo a | read x` does. TIMEFMT is set where a report is compared: zsh prints a
-# line per process and lesh one for the pipeline, so only a stage of one command
-# compares.
+# `echo a | read x` does. TIMEFMT is set where a report is compared; a report for
+# more than one process is in time_reports.spec.
 
 --- noglob, -, nocorrect and builtin before read
 print a | noglob read x; echo "[$x] $?" $pipestatus; print b | - read x; echo "[$x] $?" $pipestatus

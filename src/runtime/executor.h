@@ -971,7 +971,19 @@ private:
 			return WEXITSTATUS(wait_status);
 		return foreground_job_news(t, n, {&pid, 1}, {&wait_status, 1}, 128 + WTERMSIG(wait_status));
 	}
-	void await_stages(pid_t group, std::span<const pid_t> pids, std::span<int> ended);
+	void await_stages(pid_t group, std::span<const pid_t> pids, std::span<int> ended, bool timed);
+	// zsh's `time` (#511) reports the processes of the pipeline it stands before,
+	// each with the time it took itself. While one is timed the pipeline's code
+	// says here which stage is over, the first to end first.
+	struct timed_job;
+	[[nodiscard]] bool is_timed(const syntax::tree& t, syntax::node_index n) const noexcept {
+		return _timed != nullptr && _timed_node == n && _timed_tree == &t;
+	}
+	void timed_process(const syntax::tree& t, syntax::node_index n) noexcept;
+	void timed_stage_over(size_t stage);
+	void await_timed(std::span<const pid_t> pids, std::span<int> ended);
+	void report_timed_stages(const syntax::tree& t, syntax::node_index n, bool last_in_shell);
+	int run_timed_zsh(const syntax::tree& t, syntax::node_index n);
 	// Reaping a foreground process: a stop ends the wait only under job control.
 	[[nodiscard]] int foreground_flags() const noexcept {
 		return _state.forms_process_groups() ? WUNTRACED : 0;
@@ -2170,6 +2182,9 @@ private:
 	// Whether the words build_argv found no command in were `noglob`s: with a
 	// redirection they are zsh's error, and not its $NULLCMD.
 	bool _noglob_alone = false;
+	syntax::node_index _timed_node = syntax::no_node;
+	const syntax::tree* _timed_tree = nullptr;
+	timed_job* _timed = nullptr;
 	// The output of a builtin run by capture_in_process, kept for its capacity.
 	tl::string _capture_text;
 	// See captured_in_layer.
