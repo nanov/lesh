@@ -18,6 +18,7 @@
 #include "substrate/shell_name.h"
 #include "substrate/unicode_ctype.h"
 #include "leshtl/decimal.h"
+#include "leshtl/hash.h"
 #include "leshtl/nul_terminated.h"
 
 #include <algorithm>
@@ -6472,6 +6473,63 @@ bool shell_state::make_local(std::string_view name, bool hide) {
 	return made;
 }
 
+// Where `name` was last seen among the call's records, plus one; 0 for a name
+// that is not there.
+[[gnu::noinline]] uint32_t shell_state::indexed_local(std::string_view name, uint32_t mark) {
+	const auto count = static_cast<uint32_t>(_shadowed.size());
+	const auto bucket_of = [this](uint64_t hash) {
+		size_t b = hash & (_local_index.size() - 1);
+		while (_local_index[b] != 0 && (_local_index[b] ^ hash) >> 32 != 0)
+			b = (b + 1) & (_local_index.size() - 1);
+		return b;
+	};
+	if (_indexed_mark != mark || _indexed_through < mark) {
+		_indexed_mark = mark;
+		_indexed_through = mark;
+	}
+	if (_indexed_through == mark ||
+	    (size_t{_local_index_used} + (count - _indexed_through)) * 2 > _local_index.size()) {
+		// Room for as many again before the next time.
+		size_t size = 64;
+		while (size < size_t{count - mark} * 4)
+			size *= 2;
+		_local_index.clear();
+		_local_index.resize(size);
+		_local_index_used = 0;
+		_indexed_through = mark;
+	}
+	for (; _indexed_through < count; ++_indexed_through) {
+		const shadowed& record = _shadowed[_indexed_through];
+		if (record.layer)
+			continue;
+		const uint64_t hash = tl::hash_bytes(name_of(record));
+		uint64_t& bucket = _local_index[bucket_of(hash)];
+		_local_index_used += bucket == 0;
+		bucket = (hash & 0xffffffff00000000u) | (_indexed_through + 1);
+	}
+	return static_cast<uint32_t>(_local_index[bucket_of(tl::hash_bytes(name))]);
+}
+
+// The record of this call's `local` of `name`, or SIZE_MAX.
+[[gnu::always_inline]] inline size_t shell_state::local_of_call(std::string_view name) {
+	const uint32_t mark = _scope_marks.back();
+	size_t i = _shadowed.size();
+	// Every record is read while there are few; for the 10,000th `local` that was
+	// 10,000 names.
+	if (constexpr size_t kFew = 32; i - mark > kFew) [[unlikely]] {
+		const uint32_t found = indexed_local(name, mark);
+		if (found == 0)
+			return SIZE_MAX;
+		if (found <= i && !_shadowed[found - 1].layer && name_of(_shadowed[found - 1]) == name)
+			return found - 1;
+	}
+	// Newest first: a prefix hides a local of the same call (#469).
+	while (i-- > mark)
+		if (!_shadowed[i].layer && name_of(_shadowed[i]) == name)
+			return i;
+	return SIZE_MAX;
+}
+
 bool shell_state::make_local_one(std::string_view name) {
 	const auto it = _vars.find_own(name);
 	const auto fresh = [&] {
@@ -6486,10 +6544,7 @@ bool shell_state::make_local_one(std::string_view name) {
 		fresh();
 		return true;
 	}
-	// Newest first: a prefix hides a local of the same call (#469).
-	for (size_t i = _shadowed.size(); i-- > _scope_marks.back();) {
-		if (_shadowed[i].layer || name_of(_shadowed[i]) != name)
-			continue;
+	if (const size_t i = local_of_call(name); i != SIZE_MAX) {
 		_shadowed[i].temporary = false;
 		// Local to this call already. Unset since, it is set and empty again.
 		if (it != nullptr)
@@ -6536,6 +6591,9 @@ void shell_state::hide_binding(std::string_view name, variable* it) {
 	record.name_at = static_cast<uint32_t>(_shadowed_names.size());
 	record.name_size = static_cast<uint32_t>(name.size());
 	_shadowed_names.append(name.data(), name.size());
+	// The index does not know this one, nor any that take the places after it.
+	if (_indexed_through > _shadowed.size())
+		_indexed_through = static_cast<uint32_t>(_shadowed.size());
 	const std::string_view empty;
 	if (it == nullptr) {
 		_shadowed.push_back(std::move(record));
@@ -6708,15 +6766,13 @@ bool shell_state::leave_function_scope(bool restore_options) noexcept {
 }
 
 void shell_state::mark_private(std::string_view name) {
-	for (size_t i = _shadowed.size(); !_scope_marks.empty() && i-- > _scope_marks.back();) {
-		if (_shadowed[i].layer || name_of(_shadowed[i]) != name)
-			continue;
-		_shadowed[i].is_private = kPrivate;
-		++_privates;
-		if (variable* const v = _vars.find(name); v != nullptr)
-			v->display |= is_private;
+	const size_t i = _scope_marks.empty() ? SIZE_MAX : local_of_call(name);
+	if (i == SIZE_MAX)
 		return;
-	}
+	_shadowed[i].is_private = kPrivate;
+	++_privates;
+	if (variable* const v = _vars.find(name); v != nullptr)
+		v->display |= is_private;
 }
 
 // The binding of `record`'s name and the one the record holds change places.
@@ -6870,6 +6926,7 @@ void shell_state::set_aside_layer_records(uint32_t mark) {
 	}
 	_shadowed.resize(mark);
 	_shadowed_names.resize(names_at);
+	_indexed_through = 0;
 	for (tl::vector<shadowed>* group : {&layered, &locals}) {
 		const tl::vector<char>& names = group == &layered ? layered_names : local_names;
 		const auto base = static_cast<uint32_t>(_shadowed_names.size());
@@ -7144,6 +7201,7 @@ void shell_state::forget_layers() noexcept {
 			++count;
 		}
 		_shadowed = std::move(kept);
+		_indexed_through = 0;
 		_shadowed_names = std::move(names);
 	}
 	_layer_arrays.clear();

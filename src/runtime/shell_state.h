@@ -3340,6 +3340,16 @@ private:
 		return {_shadowed_names.data() + record.name_at, record.name_size};
 	}
 	lesh::tl::vector<uint32_t> _scope_marks;
+	// THE LOCALS OF A CALL WITH MANY, BY NAME. Half a name's hash and, plus one, the
+	// record it was last seen at; zero is a free bucket. It holds every `local`
+	// from _indexed_mark up to _indexed_through, and may hold more: what it finds
+	// is compared with the record, and only a name it lacks is known to be new.
+	lesh::tl::vector<uint64_t> _local_index;
+	uint32_t _local_index_used = 0;
+	uint32_t _indexed_mark = 0;
+	uint32_t _indexed_through = 0;
+	[[nodiscard]] size_t local_of_call(std::string_view name);
+	[[nodiscard]] uint32_t indexed_local(std::string_view name, uint32_t mark);
 	static constexpr uint32_t kPrivate = 1;
 	uint32_t _privates = 0;        // private bindings alive, and those of them set aside
 	uint32_t _privates_aside = 0;

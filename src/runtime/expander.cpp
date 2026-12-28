@@ -5709,13 +5709,13 @@ bool expander::combine_arrays(std::string_view spec, std::string_view name, bool
 		if (!other_array)
 			other.truncate(0);
 		size_t kept = 0;
-		for (size_t i = 0; i < words.size(); ++i) {
-			bool in_other = false;
-			for (size_t j = 0; j < other.size() && !in_other; ++j)
-				in_other = other[j] == words[i];
-			if (in_other == (op == '*'))
-				words[kept++] = words[i];
-		}
+		for_each_in_other(
+			static_cast<uint32_t>(words.size()), [&](uint32_t i) { return words[i]; },
+			static_cast<uint32_t>(other.size()), [&](uint32_t i) { return other[i]; },
+			[&](uint32_t i, bool in_other) {
+				if (in_other == (op == '*'))
+					words[kept++] = words[i];
+			});
 		words.truncate(kept);
 		return true;
 	}
@@ -10018,6 +10018,91 @@ std::string_view expander::expand_to_value(std::string_view text,
 	           : 0;
 }
 
+namespace {
+
+// Bytes that stand for themselves in a pattern word, `*` and `?` among them: 1.
+// Inside a bracket expression `!` and `^` too: 2.
+constexpr auto kPatternWordBytes = [] {
+	struct table {
+		uint8_t at[256] = {};
+	} t;
+	for (int c = '0'; c <= '9'; ++c)
+		t.at[c] = 3;
+	for (int c = 'a'; c <= 'z'; ++c)
+		t.at[c] = t.at[c - 'a' + 'A'] = 3;
+	for (const char c : {'_', '-', '.', '/', ':', ',', '=', '+', '@', '%', '*', '?'})
+		t.at[static_cast<uint8_t>(c)] = 3;
+	t.at[static_cast<uint8_t>('!')] = t.at[static_cast<uint8_t>('^')] = 2;
+	return t;
+}();
+
+// Whether expand_bare_pattern is worth a call, by the first byte, and of one
+// variable by the last: `"$dir"*` is not.
+[[gnu::always_inline]] inline bool may_be_bare(std::string_view text) noexcept {
+	if (text.size() < 2)
+		return !text.empty() && (kPatternWordBytes.at[static_cast<uint8_t>(text[0])] & 1) != 0;
+	const char last = text.back();
+	if (text[0] == '$')
+		return last != '*' && last != '"';
+	if (text[0] == '"')
+		return text[1] != '$' || last == '"';
+	return (kPatternWordBytes.at[static_cast<uint8_t>(text[0])] & 1) != 0 || text[0] == '[' ||
+	       text[0] == '\'';
+}
+
+// How much of a pattern word is its own expansion: all of `*.gz`, `--file=*` and
+// `[yY]*`. Nothing quoted or expanded in it and no byte that an option gives a
+// meaning. A `[` counts only when it closes and holds no class.
+size_t own_pattern(std::string_view text) noexcept {
+	uint8_t want = 1;
+	size_t opened = 0;
+	for (size_t i = 0; i < text.size(); ++i) {
+		const char c = text[i];
+		if ((kPatternWordBytes.at[static_cast<uint8_t>(c)] & want) != 0)
+			continue;
+		if (c == '[' && want == 1) {
+			want = 2;
+			opened = i;
+		} else if (c == ']' && want == 2 && i > opened + 1 && text[i - 1] != '!' &&
+		           text[i - 1] != '^') {
+			want = 1;
+		} else {
+			return want == 1 ? i : opened;
+		}
+	}
+	return want == 1 ? text.size() : opened;
+}
+
+// `"$dir/"*` is not one, `"--file="*` is: `text` written to `out` without its
+// quotes, whose `*` and `?` get a backslash. `out` holds twice the text. False when
+// there is more to it.
+bool unquote_pattern(std::string_view text, char* out, size_t& size) noexcept {
+	char quote = '\0';
+	size = 0;
+	for (size_t i = 0; i < text.size(); ++i) {
+		const char c = text[i];
+		if (c == quote) {
+			// Two of them are a quote under rcquotes.
+			if (i + 1 < text.size() && text[i + 1] == quote)
+				return false;
+			quote = '\0';
+		} else if (quote == '\0' && (c == '"' || c == '\'')) {
+			quote = c;
+		} else if ((kPatternWordBytes.at[static_cast<uint8_t>(c)] & 1) != 0 ||
+		           (c == ' ' && quote != '\0')) {
+			if (quote != '\0' && (c == '*' || c == '?'))
+				out[size++] = '\\';
+			out[size++] = c;
+		} else {
+			return false;
+		}
+	}
+	out[size] = '\0';
+	return quote == '\0';
+}
+
+} // namespace
+
 expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index word,
                                        tl::arena_array<std::string_view>& out) noexcept {
 	const syntax::node& n = t[word];
@@ -10122,6 +10207,9 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 		                               : expand_context::quoted_form::plain,
 		                 .process_subs = process_subs}
 		: expand_context{.process_subs = process_subs};
+
+	if (ctx.pattern && may_be_bare(text) && expand_bare_pattern(text, out))
+		return expansion_status::ok;
 
 	// One variable and nothing else (#326), in every role whose value is the
 	// value: a pattern escapes its quoted bytes and a regex escapes them for
@@ -10229,6 +10317,61 @@ bool expander::expand_bare_variable(std::string_view text, bool one_value,
 	// Quoted, or in a role that takes one value: the value, and an empty one
 	// when unset - `"$unset"` is one empty field where `$unset` above is none.
 	out.push(own_field(found ? v.scalar : std::string_view{}));
+	return true;
+}
+
+bool expander::expand_bare_pattern(std::string_view text,
+                                   tl::arena_array<std::string_view>& out) noexcept {
+	if (text.size() >= 2 && (text[0] == '$' || (text[0] == '"' && text[1] == '$'))) {
+		bool quoted = false;
+		const std::string_view name = bare_variable_name(text, quoted);
+		if (name.empty())
+			return false;
+		parameter_value v;
+		const bool found = _params.peek_value(name, v);
+		if (v.is_array || (!found && _unset_is_error))
+			return false;
+		const std::string_view value = found ? v.scalar : std::string_view{};
+		size_t syntax = 0;
+		bool special = false;
+		for (const char c : value)
+			if (is_pattern_syntax(c)) {
+				++syntax;
+				special = special || (c != '*' && c != '?' && c != '-' && c != '!');
+			}
+		if (!quoted && _options.on(zsh_opt::opt::globsubst)) {
+			if (special)
+				return false;
+			out.push(own_field(value));
+			return true;
+		}
+		// Data: escaped as append_quoted does.
+		char* const block = _blocks.take(value.size() + syntax + 1, 1);
+		size_t n = 0;
+		for (const char c : value) {
+			if (syntax != 0 && is_pattern_syntax(c))
+				block[n++] = '\\';
+			block[n++] = c;
+		}
+		block[n] = '\0';
+		out.push({block, n});
+		return true;
+	}
+	if (zsh_opt::patterns_off != 0)
+		return false;
+	const size_t own = own_pattern(text);
+	if (own == text.size()) {
+		out.push(_terminate_fields ? own_field(text) : text);
+		return true;
+	}
+	if (text[own] != '"' && text[own] != '\'')
+		return false;
+	char* const block = _blocks.take(own + 2 * (text.size() - own) + 1, 1);
+	copy_bytes(block, text.data(), own);
+	size_t size = 0;
+	if (!unquote_pattern(text.substr(own), block + own, size))
+		return false;
+	out.push({block, own + size});
 	return true;
 }
 
