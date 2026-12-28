@@ -14,10 +14,11 @@ extern "C" {
 #include "lj_arch.h"
 
 #include <cerrno>
+#include <charconv>
 #include <climits>
-#include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
+#include <initializer_list>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -118,15 +119,17 @@ bool parse_entry(std::string_view entry, stamp& st, std::string_view& source,
 	}
 	if (lines[0] != "lesh-luac 1" || lines[1] != build_id())
 		return false;
-	const tl::small_string numbers{lines[2]};
-	unsigned long long size = 0;
-	long long sec = 0;
-	long long nsec = 0;
-	if (std::sscanf(numbers.c_str(), "%llu %lld %lld", &size, &sec, &nsec) != 3)
+	const char* from = lines[2].data();
+	const char* const end = from + lines[2].size();
+	const auto number = [&](auto& out) {
+		while (from != end && *from == ' ')
+			++from;
+		const auto [past, error] = std::from_chars(from, end, out);
+		from = past;
+		return error == std::errc{};
+	};
+	if (!number(st.size) || !number(st.sec) || !number(st.nsec))
 		return false;
-	st.size = size;
-	st.sec = sec;
-	st.nsec = nsec;
 	source = lines[3];
 	bytecode = entry.substr(at);
 	return true;
@@ -179,19 +182,53 @@ void write_entry(const tl::small_string& entry, const tl::small_string& header, 
 }
 
 // Tries an entry already read into memory. True with the chunk pushed on a
-// hit; false with the stack unchanged on any miss.
+// hit; false with the stack unchanged on any miss. `name` is the chunk's, with
+// its `@`.
 bool try_hit(lua_State* L, std::string_view bytecode, const stamp& recorded,
-             const tl::small_string& source, std::string_view chunkname) {
+             const tl::small_string& source, const tl::small_string& name) {
 	stamp now;
 	if (!stat_file(source, now) || !(now == recorded))
 		return false;
-	const tl::small_string name = "@" + tl::small_string{chunkname};
 	if (luaL_loadbufferx(L, bytecode.data(), bytecode.size(), name.c_str(), "b") != 0) {
 		lua_pop(L, 1);
 		return false;
 	}
 	++stats().hits;
 	return true;
+}
+
+constexpr std::string_view kModules = "/lua/";
+
+// `entry_path` for a key in parts, into a string that may have the room.
+void entry_path(std::string_view cache_dir, std::initializer_list<std::string_view> key,
+                tl::small_string& out) {
+	out.clear();
+	if (cache_dir.empty())
+		return;
+	static constexpr char hex[] = "0123456789ABCDEF";
+	std::size_t size = 0;
+	for (const std::string_view part : key)
+		size += part.size();
+	out.reserve(cache_dir.size() + size + 17);
+	out.append(cache_dir).push_back('/');
+	const std::size_t from = out.size();
+	for (const std::string_view part : key)
+		for (const char c : part) {
+			const auto u = static_cast<unsigned char>(c);
+			if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '.'
+			    || u == '_' || u == '-') {
+				out.push_back(c);
+			} else {
+				out.push_back('%');
+				out.push_back(hex[u >> 4]);
+				out.push_back(hex[u & 0xF]);
+			}
+		}
+	// Room for mkstemp's ".XXXXXX" inside NAME_MAX. A longer key is uncached
+	// rather than truncated, because a truncated key could name another file's
+	// entry - the header's source line would catch it, but only after a read.
+	if (out.size() - from + 7 > 255)
+		out.clear();
 }
 
 // Reads and splits an entry. False is a miss.
@@ -202,15 +239,14 @@ bool read_entry(const tl::small_string& entry, tl::small_string& bytes, stamp& r
 }
 
 // The miss: parse `source`, push the chunk, and write the entry.
-int parse_and_store(lua_State* L, const tl::small_string& source, std::string_view chunkname,
+int parse_and_store(lua_State* L, const tl::small_string& source, const tl::small_string& name,
                     const tl::small_string& entry) {
 	tl::small_string text;
 	stamp st;
 	if (!read_file(source, text, &st)) {
-		lua_pushfstring(L, "%s: cannot read", tl::small_string{chunkname}.c_str());
+		lua_pushfstring(L, "%s: cannot read", name.c_str() + 1);
 		return LUA_ERRFILE;
 	}
-	const tl::small_string name = "@" + tl::small_string{chunkname};
 	++stats().parses;
 	const int status = luaL_loadbufferx(L, text.data(), text.size(), name.c_str(), "t");
 	if (status != 0 || entry.empty() || source.find('\n') != tl::small_string::npos)
@@ -276,86 +312,67 @@ std::string_view build_id() noexcept {
 }
 
 tl::small_string entry_path(std::string_view cache_dir, std::string_view key) {
-	if (cache_dir.empty())
-		return {};
-	static constexpr char hex[] = "0123456789ABCDEF";
-	tl::small_string name;
-	name.reserve(key.size() + 16);
-	for (const char c : key) {
-		const auto u = static_cast<unsigned char>(c);
-		if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '.'
-		    || u == '_' || u == '-') {
-			name.push_back(c);
-		} else {
-			name.push_back('%');
-			name.push_back(hex[u >> 4]);
-			name.push_back(hex[u & 0xF]);
-		}
-	}
-	// Room for mkstemp's ".XXXXXX" inside NAME_MAX. A longer key is uncached
-	// rather than truncated, because a truncated key could name another file's
-	// entry - the header's source line would catch it, but only after a read.
-	if (name.size() + 7 > 255)
-		return {};
-	return tl::small_string{cache_dir} + "/" + name;
+	tl::small_string out;
+	entry_path(cache_dir, {key}, out);
+	return out;
 }
 
 int load_file(lua_State* L, const tl::small_string& path, std::string_view cache_dir,
               std::string_view chunkname) {
 	const tl::small_string entry = entry_path(cache_dir, path);
+	const tl::small_string name = "@" + tl::small_string{chunkname};
 	tl::small_string bytes;
 	stamp recorded;
 	std::string_view source;
 	std::string_view bytecode;
 	if (read_entry(entry, bytes, recorded, source, bytecode) && source == path
-	    && try_hit(L, bytecode, recorded, path, chunkname))
+	    && try_hit(L, bytecode, recorded, path, name))
 		return 0;
-	return parse_and_store(L, path, chunkname, entry);
+	return parse_and_store(L, path, name, entry);
 }
 
-int load_module(lua_State* L, std::string_view module_root, std::string_view name,
-                std::string_view cache_dir, tl::small_string& resolved) {
-	if (module_root.empty() || name.empty())
+int load_module(lua_State* L, std::string_view config_dir, std::string_view name,
+                std::string_view cache_dir, module_buffers& in) {
+	if (config_dir.empty() || name.empty())
 		return -1;
-	tl::small_string relative{name};
-	for (char& c : relative)
-		if (c == '.')
-			c = '/';
-	const tl::small_string root{module_root};
-	const tl::small_string first = root + "/" + relative + ".lua";
-	const tl::small_string second = root + "/" + relative + "/init.lua";
-	const tl::small_string entry = entry_path(cache_dir, "require:" + root + ":" + tl::small_string{name});
+	// `<config>/lua/`, and the name with its dots as slashes.
+	in.first.assign(config_dir).append(kModules);
+	for (const char c : name)
+		in.first.push_back(c == '.' ? '/' : c);
+	in.second.assign(in.first).append("/init.lua");
+	in.first.append(".lua");
+	const std::size_t root = config_dir.size() + kModules.size() - 1;
+	entry_path(cache_dir, {"require:", std::string_view{in.first}.substr(0, root), ":", name}, in.entry);
+	const auto chunk_name = [&](const tl::small_string& path) {
+		in.name.assign("@lua").append(std::string_view{path}.substr(root));
+	};
 
 	// The hit: the header says where `name` went last time, so no search.
 	{
-		tl::small_string bytes;
 		stamp recorded;
 		std::string_view source;
 		std::string_view bytecode;
-		if (read_entry(entry, bytes, recorded, source, bytecode)
-		    && (source == first || source == second)) {
+		if (read_entry(in.entry, in.bytes, recorded, source, bytecode)
+		    && (source == in.first || source == in.second)) {
 			// Precedence: `name.lua` appearing beside a cached `name/init.lua`
 			// takes over, as a fresh search would decide.
 			stamp shadow;
-			const bool shadowed = source == second && stat_file(first, shadow);
-			const tl::small_string path{source};
-			if (!shadowed
-			    && try_hit(L, bytecode, recorded, path, tl::small_string{"lua/"} + path.substr(root.size() + 1))) {
-				resolved = path;
+			const tl::small_string& path = source == in.first ? in.first : in.second;
+			chunk_name(path);
+			if (!(&path == &in.second && stat_file(in.first, shadow))
+			    && try_hit(L, bytecode, recorded, path, in.name))
 				return 0;
-			}
 		}
 	}
 
 	// The search, two patterns and no more.
 	stamp st;
-	if (stat_file(first, st))
-		resolved = first;
-	else if (stat_file(second, st))
-		resolved = second;
-	else
-		return -1;
-	return parse_and_store(L, resolved, tl::small_string{"lua/"} + resolved.substr(root.size() + 1), entry);
+	for (const tl::small_string* const path : {&in.first, &in.second})
+		if (stat_file(*path, st)) {
+			chunk_name(*path);
+			return parse_and_store(L, *path, in.name, in.entry);
+		}
+	return -1;
 }
 
 } // namespace lesh::lua::cache

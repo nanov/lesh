@@ -25,6 +25,7 @@ extern "C" {
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1364,7 +1365,9 @@ TEST_F(LuaConfig, AComputedOrLongOrArrayValueIsReadWhole) {
 // finalizer can replace the value being pushed. This fails when the bytes go in
 // straight from the table.
 TEST_F(LuaConfig, AFinalizerMayWriteTheVariableBeingRead) {
-	EXPECT_TRUE(run("local n = 0\n"
+	// The restart, because the collector waits while a chunk loads (#279).
+	EXPECT_TRUE(run("collectgarbage('restart')\n"
+	                "local n = 0\n"
 	                "local function arm()\n"
 	                "  getmetatable(newproxy(true)).__gc = function()\n"
 	                "    n = n + 1\n"
@@ -1417,6 +1420,142 @@ TEST(LuaLocations, XdgWinsWhenAbsoluteAndHomeOtherwise) {
 		else
 			::unsetenv(names[i]);
 	}
+}
+
+
+// --- what a config load leaves as garbage (#282) -----------------------------
+
+class LuaCollection : public lua_fixture {
+protected:
+	std::optional<lesh::lua::runtime> lua;
+
+	void SetUp() override {
+		lua.emplace(state, executor, where());
+		lua->set_reporting(false);
+	}
+	[[nodiscard]] int heap_kb() { return lua_gc(lua->lua(), LUA_GCCOUNT, 0); }
+	// The slices there were; stops at 10,000, which no heap here comes near.
+	int collect() {
+		int slices = 0;
+		while (slices < 10000 && lua->collect_slice())
+			++slices;
+		return slices;
+	}
+	// A load that drops `n` strings and the table that held them.
+	static std::string garbage(int n) {
+		return "local t = {} for i = 1, " + std::to_string(n) + " do t[i] = 'garbage number ' .. i end\n";
+	}
+};
+
+TEST_F(LuaCollection, ALargeLoadsGarbageGoesInSlicesAndThenNothingIsOwed) {
+	EXPECT_FALSE(lua->collect_slice());
+	for (int n = 6000; n < 14000; n += 1371) {
+		SetUp();
+		write(init(), garbage(n) + "KEPT = 'kept' .. 1\n");
+		ASSERT_TRUE(lua->run_init());
+		ASSERT_EQ(lua->last_error(), "");
+		ASSERT_GE(heap_kb(), 384) << n;
+		EXPECT_GT(collect(), 1) << n;
+		EXPECT_LT(heap_kb(), 250) << n;
+		EXPECT_FALSE(lua->collect_slice());
+	}
+	ASSERT_TRUE(lua->run_string("lesh.var.KEPT = KEPT", "t"));
+	EXPECT_EQ(var("KEPT"), "kept1");
+}
+
+TEST_F(LuaCollection, ALoadInTheMiddleOfACycleLosesItsGarbageToo) {
+	// What the cycle had marked it keeps; a second one takes it.
+	write(init(), "KEPT = {} for i = 1, 1000 do KEPT[i] = 'kept ' .. i end\n");
+	ASSERT_TRUE(lua->run_init());
+	(void)lua->run_string("GARBAGE = {} for i = 1, 8000 do GARBAGE[i] = 'garbage number ' .. i end", "t");
+	(void)collect();
+	const int with = heap_kb();
+	write(init(), "GARBAGE = nil\n");
+	for (int steps = 0; steps < 100; steps += 7) {
+		ASSERT_TRUE(lua->run_string("GARBAGE = {} for i = 1, 8000 do GARBAGE[i] = 'garbage number ' .. i end", "t"));
+		(void)lua_gc(lua->lua(), LUA_GCCOLLECT, 0);
+		for (int i = 0; i < steps; ++i)
+			(void)lua_gc(lua->lua(), LUA_GCSTEP, 0);
+		lesh::tl::small_string error;
+		ASSERT_EQ(lua->reload(error, false), 0) << error;
+		EXPECT_GT(collect(), 1) << steps;
+		EXPECT_LT(heap_kb(), with - 300) << steps;
+	}
+}
+
+TEST_F(LuaCollection, ASmallConfigIsNotWorthACycle) {
+	write(init(), "lesh.alias{ ll = 'ls -l' }\nlesh.on('chpwd', function() end)\n");
+	ASSERT_TRUE(lua->run_init());
+	EXPECT_FALSE(lua->collect_slice());
+}
+
+TEST_F(LuaCollection, ACollectorTheUserStoppedStaysStopped) {
+	write(init(), "collectgarbage('stop')\n" + garbage(8000));
+	ASSERT_TRUE(lua->run_init());
+	const int before = heap_kb();
+	EXPECT_FALSE(lua->collect_slice());
+	EXPECT_EQ(heap_kb(), before);
+	EXPECT_EQ(lua_gc(lua->lua(), LUA_GCISRUNNING, 0), 0);
+}
+
+TEST_F(LuaCollection, TheCollectorWaitsForALoadWithinABudget) {
+	// 7 MB of garbage in 64 KB pieces: none of it is collected in the load. 40 MB:
+	// the collector has begun again at 8, and the heap stays near that.
+	const auto churn = [](int megabytes) {
+		return "PEAK = 0\nfor i = 1, " + std::to_string(megabytes * 16) + " do\n"
+			"  local s = ('x'):rep(65536 - i)\n"
+			"  PEAK = math.max(PEAK, collectgarbage('count'))\n"
+			"end\n"
+			"lesh.var.PEAK = math.floor(PEAK / 1024)\n";
+	};
+	write(init(), churn(7));
+	ASSERT_TRUE(lua->run_init());
+	ASSERT_EQ(lua->last_error(), "");
+	EXPECT_GE(std::stoi(var("PEAK")), 7);
+	(void)collect();
+	EXPECT_LT(heap_kb(), 384);
+	// And not outside a load: the collector is in its normal mode again.
+	ASSERT_TRUE(lua->run_string("lesh.opt.leshnici = true\nlesh.builtin('churn', function()\n" + churn(40) + "return 0 end)", "t"));
+	ASSERT_EQ(lua->run_command("churn"), 0);
+	EXPECT_LT(std::stoi(var("PEAK")), 6);
+	write(init(), churn(40));
+	lesh::tl::small_string error;
+	ASSERT_EQ(lua->reload(error, false), 0) << error;
+	EXPECT_GE(std::stoi(var("PEAK")), 7);
+	EXPECT_LT(std::stoi(var("PEAK")), 25);
+}
+
+TEST_F(LuaCollection, AReloadsGarbageGoesTooAndAFailedOnesAsWell) {
+	write(init(), "X = 1\n");
+	ASSERT_TRUE(lua->run_init());
+	EXPECT_FALSE(lua->collect_slice());
+	lesh::tl::small_string error;
+	for (const char* last : {"", "error('no')\n"}) {
+		write(init(), garbage(8000) + last);
+		EXPECT_EQ(lua->reload(error, false), *last == '\0' ? 0 : 2);
+		EXPECT_GT(collect(), 1);
+		EXPECT_LT(heap_kb(), 250);
+	}
+}
+
+TEST_F(LuaCollection, AFinalizerInASliceMayNotRunACommand) {
+	// It runs on the idle fiber, behind the prompt.
+	write(init(), garbage(8000) +
+		"local p = newproxy(true)\n"
+		"getmetatable(p).__gc = function()\n"
+		"  lesh.var.FINALIZED = 'yes'\n"
+		"  local ok, why = pcall(lesh.cmd, 'RAN=yes')\n"
+		"  lesh.var.WHY = tostring(why)\n"
+		"  error('from the finalizer')\n"
+		"end\n");
+	ASSERT_TRUE(lua->run_init());
+	::testing::internal::CaptureStderr();
+	EXPECT_GT(collect(), 1);
+	EXPECT_NE(::testing::internal::GetCapturedStderr().find("from the finalizer"), std::string::npos);
+	EXPECT_EQ(var("FINALIZED"), "yes");
+	EXPECT_EQ(var("RAN"), "<unset>");
+	EXPECT_NE(var("WHY").find("must not fork or wait"), std::string::npos) << var("WHY");
+	EXPECT_LT(heap_kb(), 384);
 }
 
 } // namespace

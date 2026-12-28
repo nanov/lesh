@@ -1448,6 +1448,9 @@ bool session::idle_step(void* self) {
 		if (me._completion_providers.idle_step())
 			return false;
 	}
+	// What init.lua left as garbage (#282).
+	if (me._lua && me._lua->collect_slice())
+		return false;
 	// The history's rewrite last: nothing on the screen waits for it.
 	return me._providers.own_history == nullptr || !me._providers.own_history->step_vacuum();
 }

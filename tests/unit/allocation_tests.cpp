@@ -17,6 +17,7 @@
 #include "leshper/host.h"
 #include "leshper/registry.h"
 #include "leshnici/leshnici.h"
+#include "lua/cache.h"
 #include "lua/callbacks.h"
 #include "lua/jobs.h"
 #include "lua/key_bindings.h"
@@ -3602,6 +3603,37 @@ TEST_F(AllocationTest, ASleepAndItsWakeCostLeshNoHeap) {
 	});
 	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
 	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a sleep reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
+TEST_F(AllocationTest, AWarmRequireAtRunTimeCostsLeshNoHeap) {
+	// #282: a module loaded after startup is read into the buffer the runtime
+	// keeps - the entry, its path and the chunk's name. What is left is LuaJIT's:
+	// the chunk, its strings, the module's table.
+	lua_editor e;
+	const std::string modules = e.dir.file("config/lua");
+	std::filesystem::create_directories(modules + "/deep/er");
+	std::ofstream{modules + "/a_module_with_a_long_enough_name.lua"} << "return { 1, 2, 3 }\n";
+	std::ofstream{modules + "/deep/er/init.lua"} << "return { 4 }\n";
+	ASSERT_TRUE(e.run("lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+	                  "  for _, name in ipairs{ 'a_module_with_a_long_enough_name', 'deep.er' } do\n"
+	                  "    package.loaded[name] = nil\n"
+	                  "    LAST = require(name)\n"
+	                  "  end\n"
+	                  "end)"))
+		<< e.lua.last_error();
+	const lua::cache::counters before = lua::cache::stats();
+	for (int i = 0; i < kUntilCompiled; ++i)
+		e.press_ctrl_g();
+	ASSERT_EQ(lua::cache::stats().parses, before.parses + 2);
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			e.press_ctrl_g();
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(lua::cache::stats().parses, before.parses + 2);
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a warm require reached the heap ("
 	                                  << counted << " in all, " << lua_made << " Lua's)";
 }
 
