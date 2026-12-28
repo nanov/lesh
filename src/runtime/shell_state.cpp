@@ -235,9 +235,10 @@ bool special_tie(std::string_view name, std::string_view& scalar,
 }
 
 bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
-	static constexpr std::array<std::pair<std::string_view, std::string_view>, 6> kPairs = {{
+	static constexpr std::array<std::pair<std::string_view, std::string_view>, 7> kPairs = {{
 		{"PS1", "PROMPT"}, {"PS2", "PROMPT2"}, {"PS3", "PROMPT3"},
 		{"PS4", "PROMPT4"}, {"RPS1", "RPROMPT"}, {"RPS2", "RPROMPT2"},
+		{"histchars", "HISTCHARS"},
 	}};
 	for (const auto& [posix, zsh] : kPairs) {
 		if (name == posix) {
@@ -257,8 +258,8 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 // history settings (is_count_variable, is_history_setting), the editor's
 // WORDCHARS (is_editor_setting, #374), the colour variables
 // (is_terminal_setting, #377), both sides of
-// zsh's special ties (special_tie, #367) and both names of a prompt
-// (prompt_partner). The exact set
+// zsh's special ties (special_tie, #367) and both names of a prompt or of
+// $histchars (prompt_partner). The exact set
 // rather than a looser precheck, and every name added to any of those lists
 // must be added here, or its hook stops running on assignment.
 //
@@ -298,7 +299,7 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 			       name == "dirstack";
 		case 9:
 			return name == "WORDCHARS" || name == "COLORTERM" || name == "SHELLOPTS" ||
-			       name == "BASH_ARGC" || name == "BASH_ARGV";
+			       name == "histchars" || name == "HISTCHARS" || name == "BASH_ARGC" || name == "BASH_ARGV";
 		case 10: return name == "pipestatus" || name == "PIPESTATUS" || name == "GLOBIGNORE" ||
 			       name == "BASH_ARGV0";
 		case 11:
@@ -1285,9 +1286,9 @@ enum class computed : uint8_t {
 	argc, oldpwd, epochseconds, epochrealtime, home, shellopts, bashopts,
 	shell, bash_command, eval_context, subshell, bash_path, bash_pid, bash_argv0, srandom,
 	bash_version, bash_machtype, zsh_version, lesh_version, columns, lines, histcmd,
-	zsh_name, zsh_patchlevel, tty, tty_idle, comp_wordbreaks
+	zsh_name, zsh_patchlevel, tty, tty_idle, comp_wordbreaks, histchars
 };
-static_assert(static_cast<unsigned>(computed::comp_wordbreaks) < 64);  // a bit each in computed_parameters::unset
+static_assert(static_cast<unsigned>(computed::histchars) < 64);  // a bit each in computed_parameters::unset
 
 struct computed_row { std::string_view name; computed what; uint8_t shells; };
 constexpr uint8_t kZshHas = 1, kBashHas = 2;
@@ -1299,6 +1300,9 @@ constexpr std::string_view kBashVersion[] = {"5", "2", "0", "1", "lesh"};
 // The zsh whose features lesh has (#486). $LESH_VERSION beside it tells a file
 // that this is lesh.
 constexpr std::string_view kZshVersion = "5.9";
+// $histchars until somebody sets it: the `!` and the `^` of history expansion,
+// and the `#` of a comment.
+constexpr std::string_view kHistoryCharacters = "!^#";
 constexpr computed_row kComputedRows[] = {
 	{"RANDOM", computed::random, kZshHas | kBashHas}, {"SECONDS", computed::seconds, kZshHas | kBashHas},
 	{"OSTYPE", computed::ostype, kZshHas | kBashHas}, {"HOST", computed::host, kZshHas},
@@ -1322,6 +1326,7 @@ constexpr computed_row kComputedRows[] = {
 	{"COLUMNS", computed::columns, kZshHas}, {"LINES", computed::lines, kZshHas},
 	{"TTY", computed::tty, kZshHas}, {"TTYIDLE", computed::tty_idle, kZshHas},
 	{"COMP_WORDBREAKS", computed::comp_wordbreaks, kBashHas},
+	{"histchars", computed::histchars, kZshHas}, {"HISTCHARS", computed::histchars, kZshHas},
 };
 constexpr name_filter kComputedNames = [] {
 	name_filter names;
@@ -1488,6 +1493,7 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 		case computed::lesh_version: value = LESH_VERSION; return true;
 		case computed::zsh_name: value = "zsh"; return true;
 		case computed::comp_wordbreaks: value = kWordBreaks; return true;
+		case computed::histchars: value = kHistoryCharacters; return true;
 		// A zsh built from a release says `zsh-5.9-0-g` and its commit.
 		case computed::zsh_patchlevel: value = "zsh-5.9-0-g73d3173"; return true;
 		case computed::columns:
@@ -3143,10 +3149,19 @@ bool shell_state::unset(std::string_view name) {
 		_call_lists_gone |= static_cast<uint8_t>(1u << static_cast<unsigned>(calls));
 	if (kComputedNames.may_have(name) && is_bash_option_list(name)) [[unlikely]]
 		return false;
-	if (kComputedNames.may_have(name)) [[unlikely]]
+	if (kComputedNames.may_have(name)) [[unlikely]] {
 		if (const computed what = computed_named(name, current_emulation().shell);
-		    what != computed::none && !is_readonly(name))
+		    what == computed::histchars) {
+			// Both names go, and the default is back.
+			const std::string_view other = name == "histchars" ? "HISTCHARS" : "histchars";
+			if (const auto it = _vars.find(other); it != nullptr && !it->readonly) {
+				note_write(in_environment(*it));
+				erase_variable(it);
+			}
+		} else if (what != computed::none && !is_readonly(name)) {
 			_computed.unset |= uint64_t{1} << static_cast<unsigned>(what);
+		}
+	}
 	// POSIX: unsetting a readonly variable is an error. Checked before the OPTIND
 	// hook, so a refused `unset OPTIND` does not restart getopts as a side effect
 	// of failing.
@@ -7536,7 +7551,18 @@ bool shell_state::zsh_option_is_lesh(size_t row) noexcept {
 [[gnu::cold]] bool zsh_opt::bang_is_special() noexcept {
 	static constexpr auto banghist = static_cast<size_t>(row("banghist"));
 	return g_diagnostic_state != nullptr && g_diagnostic_state->interactive() &&
-	       g_diagnostic_state->zsh_option_on(banghist);
+	       g_diagnostic_state->zsh_option_on(banghist) &&
+	       g_diagnostic_state->history_marks().bang == '!';
+}
+
+shell_state::history_characters shell_state::history_marks() const noexcept {
+	history_characters out;
+	if (const variable* const set = _vars.find("histchars"); set != nullptr && set->assigned) [[unlikely]] {
+		const std::string_view text = set->value.view();
+		out.bang = !text.empty() ? text[0] : '\0';
+		out.hat = text.size() > 1 ? text[1] : '\0';
+	}
+	return out;
 }
 
 bool shell_state::zsh_option_on(size_t row) const noexcept {

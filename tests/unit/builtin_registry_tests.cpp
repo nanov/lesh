@@ -920,7 +920,7 @@ TEST(WriteHooks, ThePrecheckAcceptsExactlyTheNamesTheHookListsHold) {
 	                                      "LESH_COLOR_KEYWORD", "LESH_COLOR_UI_FLOAT", "LESH_UI_CHROME",
 	                                      "LESH_POPUP_CHROME", "LESH_HISTORY_CHROME", "LESH_DIRS_CHROME",
 	                                      "CLICOLOR", "CLICOLOR_FORCE", "LANG", "LC_ALL", "LC_CTYPE",
-	                                      "HOME", "PWD", "SHLVL", "pipestatus", "PIPESTATUS"};
+	                                      "HOME", "PWD", "SHLVL", "pipestatus", "PIPESTATUS", "histchars", "HISTCHARS"};
 	std::vector<std::string> candidates = hooked;
 	for (const std::string_view other :
 	     {"IFS", "OLDPWD", "PS0", "PS5", "LINENO", "RANDOM", "SECONDS",

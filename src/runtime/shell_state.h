@@ -2041,6 +2041,13 @@ public:
 		word = off ? word | bit : word & ~bit;
 		_gated_builtins = (_disabled_builtins[0] | _disabled_builtins[1]) != 0 ? uint8_t{0} : first_gated_builtin();
 	}
+	// zsh's $histchars: what starts a history expansion and what starts `^a^b^`,
+	// '\0' for one that is switched off. Its third, for a comment, is not read.
+	struct history_characters {
+		char bang = '!';
+		char hat = '^';
+	};
+	[[nodiscard]] history_characters history_marks() const noexcept;
 	// zsh's buffer stack: the prompt's, or in a script one of the shell's own.
 	void push_buffer(std::string_view text);
 	[[nodiscard]] bool pop_buffer(lesh::tl::string& out);
