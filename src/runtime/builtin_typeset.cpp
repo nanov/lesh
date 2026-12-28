@@ -1837,7 +1837,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		}
 		if (o.numeric && (o.on & attr::attr_integer) != 0)
 			state.set_numeric_format(name, o.numeric_kind, o.precision, o.base);
-		if ((o.on != 0 || o.off != 0) && !state.change_attributes(name, o.on, o.off, o.width)) {
+		if ((o.on != 0 || o.off != 0) &&
+		    !state.change_attributes(name, o.on, o.off, o.width, has_value && !append)) {
 			shell_state::report_readonly(who, name);
 			status = 1;
 			continue;

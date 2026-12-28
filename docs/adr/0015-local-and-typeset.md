@@ -75,7 +75,10 @@ last constant that names one (`0xff`, `16#ff`, `[16]255`, `010` under
 octalzeroes), of those read in the same evaluation before the write. It keeps
 that base until it is unset, its type changes or `typeset -i N` names another.
 A constant in a subscript, in the value of a variable or in a math function's
-argument does not count, and elements and scalars never have a base. The
+argument does not count, and elements and scalars never have a base. They take
+the text in the form of the last `[#base]` read before the write, if there is
+one. A declaration with a value leaves the variable's old text out:
+`a=16#A; integer a=5` is 5, and `integer a` alone is `16#A`. The
 variable holds the text it is shown as, `16#FF`, with the digits and the base
 in the side table of attributes. No variable is larger for it.
 

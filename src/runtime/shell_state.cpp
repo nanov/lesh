@@ -2188,6 +2188,14 @@ std::string_view shown_value(const arith_value& value, char* text, size_t size) 
 	}
 	return {text, format_float(value.d, 0, 0, text, size)};
 }
+
+// The same in `[#base]`'s form.
+[[gnu::cold]] std::string_view shaped_value(const arith_value& value, arithmetic_format form, char* text,
+                                            size_t size) noexcept {
+	form.is_float = value.is_float;
+	form.real = value.is_float ? value.d : 0;
+	return {text, format_arithmetic(value.is_float ? value.as_integer() : value.i, form, text, size)};
+}
 } // namespace
 
 // THE WRITE ARITHMETIC MAKES. A plain scalar - nearly every `i++` - is
@@ -2434,7 +2442,9 @@ element_write shell_state::set_keyed(std::string_view name, std::string_view key
 		return element_write::refused;
 	}
 	char text[kArithmeticTextMax];
-	return set_key(name, key, shown_value(value, text, sizeof text), false)
+	const std::string_view shown = output_form != nullptr ? shaped_value(value, *output_form, text, sizeof text)
+	                                                      : shown_value(value, text, sizeof text);
+	return set_key(name, key, shown, false)
 	           ? element_write::ok
 	           : element_write::bad_subscript;
 }
@@ -2445,7 +2455,9 @@ element_write shell_state::set_element_value(std::string_view name, int64_t inde
 	if (i == 0)
 		return element_write::bad_subscript;
 	char text[kArithmeticTextMax];
-	if (set_element(name, i, shown_value(value, text, sizeof text))) [[likely]]
+	const std::string_view shown = output_form != nullptr ? shaped_value(value, *output_form, text, sizeof text)
+	                                                      : shown_value(value, text, sizeof text);
+	if (set_element(name, i, shown)) [[likely]]
 		return element_write::ok;
 	if (!is_readonly(name))
 		return element_write::bad_subscript;
@@ -2493,6 +2505,19 @@ bool shell_state::store_integer(variable& v, std::string_view name, arith_value&
 	extra->keep(shown);
 	show_integer(v, *extra);
 	return true;
+}
+
+bool shell_state::set_shaped(std::string_view name, arith_value& value) {
+	const variable* const v = _vars.find(name);
+	if (v == nullptr || !v->assigned || v->array_slot != 0) {
+		// One the write makes is numeric, or a scalar.
+		if (!_options.on(zsh_opt::opt::posixidentifiers) && (v == nullptr || v->assigned || !v->exported))
+			return set_value(name, value);
+	} else if ((v->attrs & attr_integer) != 0 || has_write_hook(name)) {
+		return set_value(name, value);
+	}
+	char text[kArithmeticTextMax];
+	return set_value_slowly(name, value, shaped_value(value, *output_form, text, sizeof text));
 }
 
 void shell_state::keep_base(std::string_view name, int8_t literal, int8_t output) {
@@ -6189,12 +6214,12 @@ bool shell_state::float_value(std::string_view name, double& out) const noexcept
 }
 
 bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t off,
-                                    uint32_t width) {
+                                    uint32_t width, bool replaced) {
 	name = read_name(name);
 	t_refusal = nullptr;
 	// `x='f()'; integer x` runs shell code (#444): before anything below holds
 	// on to the variable.
-	if ((_recorded_mode & arith_calls) != 0 && (on & attr_integer) != 0) [[unlikely]] {
+	if ((_recorded_mode & arith_calls) != 0 && (on & attr_integer) != 0 && !replaced) [[unlikely]] {
 		std::string_view text;
 		const auto was = _vars.find(name);
 		// A numeric variable holds a number, which calls nothing.
@@ -6308,6 +6333,8 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 	} else {
 		raw = v.value;
 	}
+	if (replaced && retyped && (now & attr_integer) != 0)
+		raw.clear();
 	const uint8_t was = v.attrs;
 	attribute_extra& extra = _attribute_extras[name];
 	if (width != 0)

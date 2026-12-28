@@ -69,3 +69,50 @@ a=(1 2); (( x = a[0x1] )); typeset -p x; s=0xff; (( y = s )); typeset -p y; : $(
 
 --- a subshell keeps it and leaves the shell's alone
 (( x = 0xff )); echo $(x=16; echo $x; unset x; (( x = 8#7 )); echo $x); echo $x; ( x=1; echo $x )
+
+--- a value in the declaration leaves the old text out
+a=16#A; integer a=5; echo $a
+b=0x20; typeset -i b=010; echo $b
+c=0x20; integer c; echo $c
+d=1x3; typeset -i d=7; echo $? $d
+e=5; integer e=e+1; echo $e
+integer f=5; typeset -i f=f+1; echo $f
+float g=2.5; integer g=g+1; echo $g
+
+--- an output base is the form of every scalar written after it
+a=1 b=1 c=1; (( a = 20, b = [#16] 30, c = 40 )); echo $a $b $c ${(t)a}
+(( a = (b = 30) + [#8] 20 )); echo $a $b
+(( a = [##16] 255 )); echo $a
+let 'a = [#8] 64'; echo $a
+(( [#16] a++ )); echo $a
+(( a = 5 )); echo $a
+a=1 v='[#8] 5'; (( a = v + 30 )); echo $a $(( v + 30 ))
+a=17; (( 0 && [#16] 3, a = 30 )); echo $a
+typeset -Z 8 z=1; (( z = [#16] 255 )); echo $z
+export a; (( a = [#16] 255 )); /usr/bin/env | /usr/bin/grep '^a='
+setopt cbases octalzeroes; (( a = [#16] 255, b = [#8] 64 )); echo $a $b
+
+--- and of elements
+a=(1 2 3); (( a[1] = [#16] 255, a[3]++ )); echo $a
+typeset -A h; (( h[x] = [##8] 64 )); echo $h
+(( a[2] = [#16] 25.5 )); echo $a
+
+--- groups and floats
+a=1; (( a = [#16_4] 1234567 )); echo $a
+(( a = [#_] 1234567 )); echo $a
+(( a = [#_] 1234567.25 )); echo $a
+(( a = [#16] 25.5 )); echo $a
+(( a = [#10_3] -1234567 )); echo $a
+
+--- integers and floats keep their own form
+integer i=1; float -F 2 f=1; (( i = [#16] 255, f = [#16] 25 )); echo $i $f
+(( SECONDS = [#16] 20 )); echo $SECONDS
+
+--- the base may stand after an operand
+echo $(( 255 [#16] )) $(( 254 [#16] + 1 )) $(( (255 [##16]) * 2 )) $(( 1 [#2] ? 5 : 3 ))
+a=1; (( a = 255 [#16] )); echo $a
+echo $(( 255 [#16] [#8] ))
+echo $(( 255 [#16] 3 ))
+
+--- after a base ten there is no prefix
+echo $(( [#10] 15 )) $(( [#10_2] 12345 )) $(( [#10] 1.5 ))

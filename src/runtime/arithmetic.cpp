@@ -134,7 +134,9 @@ namespace {
 // other one is left associative. `^^` is zsh's logical exclusive or.
 enum class binary_op : uint8_t {
 	none, logical_or, logical_xor, logical_and, bit_or, bit_xor, bit_and, eq, ne,
-	lt, le, gt, ge, shl, shr, add, sub, mul, div, mod, pow, count_,
+	lt, le, gt, ge, shl, shr, add, sub, mul, div, mod, pow,
+	format,  // zsh's `[#base]`, which may stand after an operand too
+	count_,
 };
 
 // THE TWO PRECEDENCE TABLES (#340), higher binding tighter, indexed by
@@ -145,10 +147,10 @@ enum class binary_op : uint8_t {
 // `^^` with `||`: `1 << 2 + 1` is 5 and `1 & 2 == 2` is 0. The unary
 // operators bind tighter than either table.
 inline constexpr uint8_t kCPrecedence[] = {
-	0, 1, 2, 3, 4, 5, 6, 7, 7, 8, 8, 8, 8, 9, 9, 10, 10, 11, 11, 11, 12,
+	0, 1, 2, 3, 4, 5, 6, 7, 7, 8, 8, 8, 8, 9, 9, 10, 10, 11, 11, 11, 12, 255,
 };
 inline constexpr uint8_t kZshPrecedence[] = {
-	0, 1, 1, 2, 8, 9, 10, 3, 3, 4, 4, 4, 4, 11, 11, 5, 5, 6, 6, 6, 7,
+	0, 1, 1, 2, 8, 9, 10, 3, 3, 4, 4, 4, 4, 11, 11, 5, 5, 6, 6, 6, 7, 255,
 };
 static_assert(std::size(kCPrecedence) == static_cast<size_t>(binary_op::count_));
 static_assert(std::size(kZshPrecedence) == static_cast<size_t>(binary_op::count_));
@@ -185,6 +187,7 @@ constexpr auto kOperatorStart = [] {
 	set('*', mul, pow, none);
 	set('/', div, none, none);
 	set('%', mod, none, none);
+	set('[', format, none, none);
 	return t;
 }();
 
@@ -627,11 +630,7 @@ private:
 		r.formatted = true;
 		f->is_float = value.is_float;
 		f->real = value.is_float ? value.d : 0;
-		f->base = _out_spec ? _out_base : 0;
-		f->group = _out_spec ? _out_group : 0;
-		f->bare = _out_spec && _out_bare;
-		f->c_bases = (_mode & arith_c_bases) != 0;
-		f->octal_zeroes = (_mode & arith_octal_zeroes) != 0;
+		shape(*f);
 	}
 
 	[[nodiscard, gnu::always_inline]] V read_variable(std::string_view name) noexcept {
@@ -772,6 +771,7 @@ private:
 		inner._out_spec = _out_spec;
 		inner._out_bare = _out_bare;
 		inner._out_base = _out_base;
+		inner._out_group = _out_group;
 		V value = inner.parse_whole();
 		if (inner._failed) {
 			const char* at = inner._begin;
@@ -783,6 +783,8 @@ private:
 			fail_words(inner._error, inner._zsh_error);
 			return {};
 		}
+		if (inner._out_spec) [[unlikely]]
+			take_format(inner);
 		if (!inner._unset_name.empty())
 			note_unset(inner._unset_name);
 		return forced(value);
@@ -1209,10 +1211,42 @@ private:
 		}
 	}
 
+	// The form a write is made in, for as long as it is being made.
+	struct shaped_write {
+		arithmetic_variables& vars;
+		arithmetic_format format;
+		explicit shaped_write(const evaluator& e) noexcept : vars(e._vars) {
+			if (!e._out_spec)
+				return;
+			e.shape(format);
+			vars.output_form = &format;
+		}
+		~shaped_write() { vars.output_form = nullptr; }
+		shaped_write(const shaped_write&) = delete;
+		shaped_write& operator=(const shaped_write&) = delete;
+	};
+
+	void shape(arithmetic_format& f) const noexcept {
+		f.base = _out_base;
+		f.group = _out_group;
+		f.bare = _out_bare;
+		f.c_bases = (_mode & arith_c_bases) != 0;
+		f.octal_zeroes = (_mode & arith_octal_zeroes) != 0;
+	}
+
+	// The last `[#base]` read counts from there on, wherever it was read.
+	void take_format(const evaluator& from) noexcept {
+		_out_spec = true;
+		_out_base = from._out_base;
+		_out_group = from._out_group;
+		_out_bare = from._out_bare;
+	}
+
 	[[gnu::cold, gnu::noinline]] void store_based(std::string_view name, V& value) noexcept {
 		if constexpr (Wide) {
 			const bool made = _out_spec && !_vars.defined(name);
-			if (!_vars.set_value(name, value)) {
+			const shaped_write shape{*this};
+			if (!(_out_spec ? _vars.set_shaped(name, value) : _vars.set_value(name, value))) {
 				_refused = true;
 				fail("readonly variable");
 				return;
@@ -1275,6 +1309,7 @@ private:
 			need_wide();
 			return;
 		} else {
+			const shaped_write shape{*this};
 			switch (lv.key.data() != nullptr
 			            ? lv.searched ? _vars.set_searched(lv.name, lv.key, value)
 			                          : _vars.set_keyed(lv.name, lv.key, value)
@@ -1443,6 +1478,11 @@ private:
 						value = divide(t.op, value, divisor);
 					}
 				} break;
+				case binary_op::format:
+					--_p;
+					if (!format_after_operand())
+						return value;
+					break;
 				default: {
 					const V rhs = parse_binary(tighter);
 					value = binary(t.op, value, rhs);
@@ -1585,7 +1625,11 @@ private:
 		} else {
 			evaluator each{inside, _vars, static_cast<arith_modes>(_mode & ~arith_want_base), _depth, _recursion,
 			               _frames};
+			if (_out_spec)
+				each.take_format(*this);
 			each.arguments(args);
+			if (each._out_spec)
+				take_format(each);
 			if (!each._unset_name.empty() && _unset_name.empty())
 				_unset_name = each._unset_name;
 			if (each._failed) {
@@ -1973,16 +2017,14 @@ private:
 	// old spelling of `base#digits`.
 	[[gnu::noinline]] V output_format() noexcept {
 		const char* const bracket = _p;
-		++_p;
-		const auto bad = [this] {
-			fail_words("bad output format", "bad output format specification");
-			return V{};
-		};
-		if (_p != _end && is_digit(*_p)) {
+		if (is_digit(peek(1))) {
+			++_p;
 			const digit_run base = scan_digits(rest(), 10, 1000);
 			_p += base.consumed;
-			if (_p == _end || *_p != ']')
-				return bad();
+			if (_p == _end || *_p != ']') {
+				bad_format();
+				return {};
+			}
 			++_p;
 			if (base.value < 2 || base.value > 36) {
 				fail_base(base.value);
@@ -1993,38 +2035,85 @@ private:
 			note_base(base.value);
 			return constant(run.value);
 		}
-		if (_p == _end || *_p != '#')
-			return bad();
-		++_p;
-		const bool bare = _p != _end && *_p == '#';
+		if (!read_format())
+			return {};
+		if constexpr (!Wide) {
+			// The writes still to be made have the form too.
+			const std::string_view whole{_begin, static_cast<size_t>(_end - _begin)};
+			if (whole.find('=') != whole.npos || whole.find("++") != whole.npos ||
+			    whole.find("--") != whole.npos) {
+				need_wide();
+				return {};
+			}
+		}
+		skip_blanks();
+		if (_p == _end)
+			return {};  // `[#16]` alone is zero in that base
+		return starts_assignment(bracket) ? parse_assignment() : parse_unary();
+	}
+
+	void bad_format() noexcept { fail_words("bad output format", "bad output format specification"); }
+
+	// `[#base]`, `_p` on the `[`.
+	bool read_format() noexcept {
+		if (peek(1) != '#') {
+			bad_format();
+			return false;
+		}
+		_p += 2;
+		const bool bare = peek() == '#';
 		if (bare)
 			++_p;
 		const digit_run base = scan_digits(rest(), 10, 1000);
 		_p += base.consumed;
 		bool grouped = false;
 		uint64_t group = 0;
-		if (_p != _end && *_p == '_') {
+		if (peek() == '_') {
 			++_p;
 			grouped = true;
 			const digit_run size = scan_digits(rest(), 10, 100);
 			_p += size.consumed;
 			group = size.consumed != 0 ? size.value : 3;
 		}
-		if ((base.consumed == 0 && !grouped) || _p == _end || *_p != ']')
-			return bad();
+		if ((base.consumed == 0 && !grouped) || peek() != ']') {
+			bad_format();
+			return false;
+		}
 		++_p;
 		if (base.consumed != 0 && (base.value < 2 || base.value > 36)) {
 			fail_base(base.value);
-			return {};
+			return false;
 		}
 		_out_spec = true;
 		_out_base = static_cast<uint8_t>(base.consumed != 0 ? base.value : 0);
 		_out_bare = bare;
 		_out_group = static_cast<uint8_t>(group);
+		return true;
+	}
+
+	// `255 [#16]`, `_p` on the `[`. False when the expression does not go on
+	// behind it, and `_p` is then where it was.
+	[[gnu::cold, gnu::noinline]] bool format_after_operand() noexcept {
+		if (!zsh())
+			return false;
+		if constexpr (!Wide) {
+			need_wide();
+			return false;
+		}
+		const char* const bracket = _p;
+		if (is_digit(peek(1))) {
+			fail_words("bad output format", "bad base syntax");
+			return false;
+		}
+		if (!read_format())
+			return false;
 		skip_blanks();
-		if (_p == _end)
-			return {};  // `[#16]` alone is zero in that base
-		return starts_assignment(bracket) ? parse_assignment() : parse_unary();
+		if (_p == _end || std::strchr(".(#~", *_p) == nullptr) {
+			if (_p == _end || (!is_digit(*_p) && name_end(_p) == _p))
+				return true;
+		}
+		_p = bracket;
+		return false;
 	}
 
 	// `[#16] x = 255`: whether an assignment may begin at the `[` at `at`.
@@ -2124,7 +2213,7 @@ size_t format_arithmetic(int64_t value, const arithmetic_format& f, char* out,
 	size_t k = 0;
 	if (v < 0)
 		out[k++] = '-';
-	if (f.base != 0 && !f.bare) {
+	if (f.base != 0 && base != 10 && !f.bare) {
 		if (f.c_bases && base == 16) {
 			out[k++] = '0';
 			out[k++] = 'x';

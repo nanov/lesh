@@ -200,6 +200,7 @@ public:
 	                                          arith_undo& undo) override;
 	void restore_integer(const arith_undo& undo) override;
 	void keep_base(std::string_view name, int8_t literal, int8_t output) override;
+	[[nodiscard]] bool set_shaped(std::string_view name, arith_value& value) override;
 	[[nodiscard]] bool read_text(std::string_view name, std::string_view& text) const override {
 		if (lookup(name, text))
 			return true;
@@ -926,9 +927,10 @@ public:
 	[[nodiscard]] uint32_t attribute_width(std::string_view name) const noexcept;
 	// Turns `on` on and `off` off, and re-derives the value from the text as
 	// assigned. `width` replaces the justification width when non-zero. An
-	// Array takes only -U. False when the name is readonly.
+	// Array takes only -U. False when the name is readonly. `replaced`: a value
+	// follows, and one made a number does not evaluate its old text.
 	[[nodiscard]] bool change_attributes(std::string_view name, uint8_t on, uint8_t off,
-	                                     uint32_t width);
+	                                     uint32_t width, bool replaced = false);
 	// FLOATING POINT: `typeset -E` and `-F` are attr_integer - "every
 	// assignment is evaluated arithmetically" - with a float form kept beside
 	// it: `kind` 'e' or 'f', 0 for an integer, and the precision, 0 for zsh's

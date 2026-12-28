@@ -1002,3 +1002,17 @@ TEST_F(ExecutorTypeset, TheShAndBashPresetsShowDecimal) {
 		EXPECT_EQ(value_of(state, "x"), "255");
 	}
 }
+
+TEST_F(ExecutorTypeset, AWriteAfterAnOutputBaseIsUndoneAndMadeOnce) {
+	// The integer pass writes `a` before it meets the base; the wide one makes both writes.
+	ASSERT_EQ(run("a=1 b=1 n=0; (( n++, a = 20, b = [#16] 30 ))"), 0);
+	EXPECT_EQ(value_of(state, "n"), "1");
+	EXPECT_EQ(value_of(state, "a"), "20");
+	EXPECT_EQ(value_of(state, "b"), "16#1E");
+	EXPECT_EQ(state.output_form, nullptr);
+	ASSERT_EQ(run("(( b = [#2_1] -0x7fffffffffffffff - 1 ))"), 0);
+	EXPECT_EQ(value_of(state, "b").size(), 3 + 64 + 63u);
+	ASSERT_EQ(run("a=(1 2); (( a[1] = [#16] 30 ))"), 0);
+	EXPECT_EQ(elements_of(state, "a"), (strings{"16#1E", "2"}));
+	EXPECT_EQ(state.output_form, nullptr);
+}

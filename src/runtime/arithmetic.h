@@ -173,6 +173,13 @@ public:
 	// zsh: an integer variable without an output base takes that of the last
 	// constant read before the write, and one the write makes `[#base]`'s first.
 	// The write follows set_value's; `output` is 0 for a variable that was there.
+	// set_value for a write `[#base]` came before: any variable but an integer or
+	// a float takes the text in that form.
+	[[nodiscard]] virtual bool set_shaped(std::string_view name, arith_value& value) {
+		return set_value(name, value);
+	}
+	// That form while such a write is made, to an element too; else null.
+	const struct arithmetic_format* output_form = nullptr;
 	virtual void keep_base(std::string_view name, int8_t literal, int8_t output) {
 		(void)name, (void)literal, (void)output;
 	}
