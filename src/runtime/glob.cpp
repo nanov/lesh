@@ -163,8 +163,12 @@ void expand_component(std::string_view dir, const component_match& match) {
 // `last` is the word's last component, when that is what follows: its matches are
 // taken in the same read of each directory (#334), in the order a second read of
 // all of `into` would have found them.
+//
+// `only` is what the names of `(pattern/)#` must match, and `itself` false is
+// `(pattern/)##`: not `dir`, which it needs one directory below.
 void expand_recursive(tl::arena_blocks& blocks, std::string_view dir, bool dots, bool follow,
-                      path_list& into, const component_match* last = nullptr) {
+                      path_list& into, const component_match* last = nullptr,
+                      const prepared_pattern* only = nullptr, bool itself = true) {
 	const size_t start = into.size();
 	into.push(dir);
 	for (size_t i = start; i < into.size(); ++i) {
@@ -173,10 +177,12 @@ void expand_recursive(tl::arena_blocks& blocks, std::string_view dir, bool dots,
 		if (handle == nullptr)
 			continue;
 		while (const dirent* entry = readdir(handle)) {
-			if (last != nullptr)
+			if (last != nullptr && (itself || i != start))
 				last->offer(parent, entry);
 			const std::string_view name{entry->d_name};
-			if (name == "." || name == ".." || (!dots && name[0] == '.'))
+			if (name == "." || name == ".." || (!dots && name[0] == '.' && only == nullptr))
+				continue;
+			if (only != nullptr && !pattern_match(*only, name, /*period_is_special=*/!dots))
 				continue;
 			const bool check = entry->d_type == DT_UNKNOWN || (follow && entry->d_type == DT_LNK);
 			if (entry->d_type != DT_DIR && !check)
@@ -196,6 +202,37 @@ void expand_recursive(tl::arena_blocks& blocks, std::string_view dir, bool dots,
 			into.push({path, length});
 		}
 		closedir(handle);
+	}
+	if (!itself) {
+		std::copy(into.begin() + start + 1, into.end(), into.begin() + start);
+		into.truncate(into.size() - 1);
+	}
+}
+
+// zsh's `(name/)#`, whose name is no pattern: `dir`, `dir` + `name/`, and so on
+// as far as there are such directories, links included.
+void expand_repeated_name(tl::arena_blocks& blocks, std::string_view dir, std::string_view name,
+                          bool itself, path_list& into) {
+	if (itself)
+		into.push(dir);
+	for (;;) {
+		char* const path = blocks.take(dir.size() + name.size() + 2, 1);
+		std::memcpy(path, dir.data(), dir.size());
+		size_t length = dir.size() + remove_pattern_escapes(name, path + dir.size());
+		path[length++] = '/';
+		path[length] = '\0';
+		struct stat st;
+		if (::stat(path, &st) != 0 || !S_ISDIR(st.st_mode))
+			return;
+		if (name == "." || name == "..") {
+			// `./` is where it was, and so is `../` at the root.
+			struct stat before;
+			if (::stat(dir.empty() ? "." : dir.data(), &before) != 0 ||
+			    (dir.empty() ? false : before.st_ino == st.st_ino && before.st_dev == st.st_dev))
+				return;
+		}
+		dir = {path, length};
+		into.push(dir);
 	}
 }
 
@@ -572,6 +609,44 @@ bool numeric_before(std::string_view a, std::string_view b) noexcept {
 	return a.size() - i < b.size() - j;
 }
 
+// zsh's `(name/)#` and `(name/)##`, where a component begins: that directory any
+// number of times, one below the other, and `##` at least once. `end` is npos
+// when there is none at `at`. One name, and no `~` in it: anything else with a
+// `/` in a group is a bad pattern.
+struct repeated_directory {
+	std::string_view name;
+	size_t end = std::string_view::npos;
+	bool at_least_one = false;
+};
+repeated_directory repeated_at(std::string_view pattern, size_t at) noexcept {
+	repeated_directory none;
+	if (at >= pattern.size() || pattern[at] != '(') [[likely]]
+		return none;
+	const size_t slash = pattern.find('/', at);
+	if (slash == std::string_view::npos || slash == at + 1 || pattern.substr(slash + 1, 2) != ")#")
+		return none;
+	int depth = 0;
+	for (size_t i = at + 1; i < slash; ++i) {
+		if (pattern[i] == '\\') {
+			++i;
+		} else if (pattern[i] == '[') {
+			size_t past = i;
+			bool well_formed = true;
+			std::ignore = pattern_detail::bracket(pattern, past, 0, well_formed);
+			i = well_formed ? past - 1 : i;
+		} else {
+			depth += pattern[i] == '(' ? 1 : pattern[i] == ')' ? -1 : 0;
+			if (depth < 0)
+				return none;
+		}
+	}
+	const std::string_view name = pattern.substr(at + 1, slash - at - 1);
+	if (depth != 0 || exclusion_at(name) != std::string_view::npos)
+		return none;
+	const bool twice = pattern.substr(slash + 3, 1) == "#";
+	return {name, slash + (twice ? 4 : 3), twice};
+}
+
 // `(#i)/USR/BIN`: zsh's case flags and `(#aN)` hold for the rest of the word, and
 // the walk matches one component at a time, so each later one gets them as its own
 // (#486). A component of flags alone names nothing and goes.
@@ -579,14 +654,16 @@ std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view patt
 	tl::small_string word;
 	char flag = 0;
 	std::string_view errors;
-	for (size_t at = 0; at < pattern.size();) {
-		size_t end = pattern.find('/', at);
-		end = end == std::string_view::npos ? pattern.size() : end;
-		std::string_view component = pattern.substr(at, end - at);
-		char after = flag;
-		std::string_view errors_after = errors;
+	const auto put_flags = [&] {
+		if (flag != 0 && flag != 'I')
+			word.append("(#").append(std::string_view{&flag, 1}).push_back(')');
+		if (!errors.empty() && errors != "0")
+			word.append("(#a").append(errors).push_back(')');
+	};
+	// What the flags of `component` leave for those after it.
+	const auto read_flags = [](std::string_view component, char& after,
+	                           std::string_view& errors_after, bool& only_flags) {
 		int depth = 0;  // a group's flags end with it
-		bool only_flags = !component.empty();
 		for (size_t i = 0; i < component.size();) {
 			size_t close = std::string_view::npos;
 			if (component[i] == '(' && i + 1 < component.size() && component[i + 1] == '#')
@@ -610,18 +687,48 @@ std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view patt
 			}
 			i = close + 1;
 		}
+	};
+	for (size_t at = 0; at < pattern.size();) {
+		if (const repeated_directory r = repeated_at(pattern, at); r.end != std::string_view::npos) {
+			word.push_back('(');
+			put_flags();
+			word.append(pattern.substr(at + 1, r.end - at - 1));
+			// These parentheses are no group: its flags stay.
+			bool ignored = false;
+			read_flags(r.name, flag, errors, ignored);
+			at = r.end;
+			continue;
+		}
+		size_t end = pattern.find('/', at);
+		end = end == std::string_view::npos ? pattern.size() : end;
+		// `(#i)(name/)#`: the flags are a component of their own.
+		bool cut = false;
+		for (size_t i = at; !cut && pattern.substr(i, 2) == "(#";) {
+			const size_t close = pattern.find(')', i);
+			if (close == std::string_view::npos)
+				break;
+			i = close + 1;
+			cut = repeated_at(pattern, i).end != std::string_view::npos;
+			end = cut ? i : end;
+		}
+		std::string_view component = pattern.substr(at, end - at);
+		bool only_flags = !component.empty();
+		char after = flag;
+		std::string_view errors_after = errors;
+		read_flags(component, after, errors_after, only_flags);
 		if (!only_flags || (at == 0 && end == pattern.size())) {
 			if (!component.empty() && component != "**" && component != "***" &&
 			    component != "." && component != "..") {
-				if (flag != 0 && flag != 'I')
-					word.append("(#").append(std::string_view{&flag, 1}).push_back(')');
-				if (!errors.empty() && errors != "0")
-					word.append("(#a").append(errors).push_back(')');
+				put_flags();
 			}
 			word.append(component);
 		}
 		flag = after;
 		errors = errors_after;
+		if (cut) {
+			at = end;
+			continue;
+		}
 		if (end < pattern.size())
 			word.push_back('/');
 		at = end + 1;
@@ -630,7 +737,7 @@ std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view patt
 }
 
 // The errors of `(#aN)` are counted over the whole pathname, where the walk allows
-// them to each component. What a `**` stands for has none.
+// them to each component. What a `**` or a `(name/)#` stands for has none.
 [[gnu::cold]] bool within_errors(std::string_view pattern, std::string_view path,
                                  uint8_t dialect) noexcept {
 	uint32_t errors = 0;
@@ -650,7 +757,13 @@ std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view patt
 		return one;
 	};
 	for (bool last = false;;) {
-		const std::string_view component = take(pattern, last);
+		if (!last && repeated_at(pattern, pattern.starts_with('/') ? 1 : 0).end !=
+		                 std::string_view::npos)
+			last = true;
+		std::string_view component = take(pattern, last);
+		const bool repeats = component.starts_with(")#");  // the end of a `(name/)#`
+		if (repeats)
+			component.remove_prefix(component.starts_with(")##") ? 3 : 2);
 		if (component.empty())
 			return true;
 		if (component == "**" || component == "***") {
@@ -664,6 +777,8 @@ std::string_view carry_case_flag(tl::arena_blocks& blocks, std::string_view patt
 			if (const extended_pattern* const e = extended_cached(component, dialect);
 			    e != nullptr && !e->counts_errors(name, errors))
 				return false;
+		if (repeats)
+			return true;
 	}
 }
 
@@ -748,6 +863,44 @@ bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
 	// is_pattern found a non-`/` byte, so this runs at least once, and the last
 	// iteration is the one that reaches the end of the word.
 	while (at < pattern.size()) {
+		if (pattern[at] == '(' && (dialect & pattern_extended) != 0) [[unlikely]] {
+			if (repeated_directory r = repeated_at(pattern, at); r.end != std::string_view::npos) {
+				if (r.name.find('|') != std::string_view::npos)  // `(a|b/)#`: of either name
+					r.name = intern(blocks, tl::concat(tl::concat("(", r.name), ")"));
+				const bool ends = r.end == pattern.size();
+				const bool dots = (flags & glob_dots) != 0;
+				path_list& into = ends ? out : *next;
+				if (!ends)
+					next->truncate(0);
+				if (!is_scanned(r.name)) {
+					for (const std::string_view dir : *current)
+						expand_repeated_name(blocks, dir, r.name, !r.at_least_one, into);
+				} else {
+					found = true;
+					const prepared_pattern name = prepare_pattern(r.name, dialect);
+					const bool reads_last = only_last(r.end);
+					const component_match last =
+						last_match(reads_last ? pattern.substr(r.end) : std::string_view{""});
+					for (const std::string_view dir : *current)
+						expand_recursive(blocks, dir, dots, false, into,
+						                 reads_last ? &last : nullptr, &name, !r.at_least_one);
+					if (reads_last)
+						break;
+					tested = false;
+				}
+				if (ends) {
+					// Where the word began is no name.
+					out.truncate(static_cast<size_t>(
+						std::remove_if(out.begin() + base, out.end(),
+						               [](std::string_view path) { return path.empty(); }) -
+						out.begin()));
+					break;
+				}
+				std::swap(current, next);
+				at = r.end;
+				continue;
+			}
+		}
 		const size_t slash = pattern.find('/', at);
 		const std::string_view component = pattern.substr(
 			at, slash == std::string_view::npos ? std::string_view::npos : slash - at);
@@ -985,10 +1138,11 @@ bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
 }
 
 bool glob_pattern_bad(std::string_view pattern, uint8_t dialect) noexcept {
-	bool groups = zsh_opt::shell_flags == nullptr ||
-		(*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::shglob)) == 0;
+	// Row 2 of `disable -p` is `(`: its `)` is text then.
+	bool groups = (zsh_opt::shell_flags == nullptr ||
+	               (*zsh_opt::shell_flags & zsh_opt::flag(zsh_opt::opt::shglob)) == 0) &&
+	              (zsh_opt::patterns_off >> 2 & 1u) == 0;
 	int depth = 0;
-	bool crosses = false;  // a group holds a `/`, which zsh has for `(x/)#` alone
 	for (size_t i = 0; i < pattern.size(); ++i) {
 		if (pattern[i] == '\\') {
 			++i;
@@ -997,13 +1151,22 @@ bool glob_pattern_bad(std::string_view pattern, uint8_t dialect) noexcept {
 		if (pattern[i] == '~' && depth == 0 && (dialect & pattern_extended) != 0)
 			groups = false;  // what is excluded is asked of the whole pathname
 		if (groups) {
-			depth += pattern[i] == '(' ? 1 : pattern[i] == ')' && depth > 0 ? -1 : 0;
-			crosses |= depth > 0 && pattern[i] == '/';
-			if (crosses && depth == 0) {
-				if (pattern.substr(i + 1, 1) != "#")
-					return true;
-				crosses = false;
+			// zsh has a `/` in a group for `(name/)#` alone, and `(/)#`.
+			if (pattern[i] == '(' && depth == 0 && (dialect & pattern_extended) != 0 &&
+			    (i == 0 || pattern[i - 1] == '/' || pattern[i - 1] == '#' || pattern[i - 1] == ')')) {
+				if (const repeated_directory r = repeated_at(pattern, i);
+				    r.end != std::string_view::npos) {
+					i = r.end - 1;
+					continue;
+				}
 			}
+			if (depth == 0 && pattern.substr(i, 4) == "(/)#") {
+				i += 2;
+				continue;
+			}
+			depth += pattern[i] == '(' ? 1 : pattern[i] == ')' ? -1 : 0;
+			if (depth < 0 || (depth > 0 && pattern[i] == '/'))
+				return true;
 		}
 		if (pattern[i] != '[')
 			continue;
@@ -1014,6 +1177,8 @@ bool glob_pattern_bad(std::string_view pattern, uint8_t dialect) noexcept {
 			return pattern.size() > 1;
 		i = past - 1;
 	}
+	if (groups && depth != 0)
+		return true;
 	return dialect != 0 && needs_extended(pattern, dialect) &&
 	       extended_cached(pattern, dialect) == nullptr;
 }
