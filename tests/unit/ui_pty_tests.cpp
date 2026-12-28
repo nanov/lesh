@@ -4260,6 +4260,26 @@ TEST_P(UiPtyStoppedReader, WhereItMayNotForkItReadsOn) {
 	EXPECT_EQ(contents("two"), "one\ntwo\n");
 }
 
+// As cat(1), so that a Ctrl-C keeps what was typed.
+TEST_P(UiPtyJobs, CatHandsALineOnBeforeItWaitsForTheNext) {
+	ASSERT_TRUE(prompt()) << seen();
+	std::size_t ended = 0;
+	for (const char* letters : {"-u", "-n"}) {
+		SCOPED_TRACE(letters);
+		const std::string out = home.path() + "/out" + letters;
+		const auto came = [&] {
+			std::ifstream in{out};
+			return std::string{std::istreambuf_iterator<char>{in}, {}}.ends_with("typed\n");
+		};
+		shell->type(std::string{"PATH=/nonexistent cat "} + letters + " >" + out + "\rtyped\r");
+		EXPECT_TRUE(until(came)) << seen();
+		shell->type("\x03");
+		// Linux gives a line typed right behind the key to the reader it ends.
+		ASSERT_TRUE(shell->wait_for("133;D;130", ++ended) && prompt()) << seen();
+		EXPECT_TRUE(came());
+	}
+}
+
 TEST_P(UiPtyJobs, ABuiltinThatWaitsStops) {
 	const std::string log = home.path() + "/log";
 	ASSERT_TRUE(run("echo up-$((1 + 1)) > " + log)) << seen();
