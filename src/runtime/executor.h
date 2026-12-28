@@ -2335,9 +2335,6 @@ private:
 	// The subject of `=~`, NUL-terminated, where regexec has no REG_STARTEND.
 	tl::string _regex_subject;
 
-	// A runaway `while true` would otherwise take the machine down - which is
-	// precisely how a hung test cost this project a pegged core once already.
-	static constexpr uint64_t kMaxLoopIterations = 10'000'000;
 	// zsh's disowned jobs (`&|`, `&!`): no `wait` reaps them, so each new
 	// background job reaps the ones that have finished. Last, so no member
 	// a command reads moves.

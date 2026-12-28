@@ -5474,9 +5474,7 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 	// leaves the loop in dash, so the condition is inside it.
 	const loop_scope inside{*this};
 	int status = 0;
-	// A guard against a runaway loop taking the machine down, which is exactly
-	// what an unbounded `while true` in a test harness would do.
-	for (uint64_t iteration = 0; iteration < kMaxLoopIterations; ++iteration) {
+	for (;;) {
 		// The CONDITION is tested, so `set -e` is suppressed there. The BODY is not:
 		// `set -e; while true; do false; done` must exit the shell, and breaking out
 		// of the body's list without exiting is what made it loop forever.
@@ -6061,7 +6059,7 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 		return 2;
 	const loop_scope inside{*this};
 	int status = 0;
-	for (uint64_t iteration = 0; iteration < kMaxLoopIterations; ++iteration) {
+	for (;;) {
 		if (traced(test)) {
 			if (stopped())
 				return _state.last_status();
@@ -6116,7 +6114,7 @@ int tree_walking_executor::run_repeat(const tree& t, node_index n) {
 		return 1;
 	const loop_scope inside{*this};
 	int status = 0;
-	for (int64_t i = 0; i < count && static_cast<uint64_t>(i) < kMaxLoopIterations; ++i) {
+	for (int64_t i = 0; i < count; ++i) {
 		status = run_node(t, t.child_of(self, 1));
 		inside.end_iteration(t);
 		if (_exit_requested)
