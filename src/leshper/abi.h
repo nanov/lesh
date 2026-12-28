@@ -1703,6 +1703,12 @@ int32_t lesh_pager_auto_dismiss(lesh_editor* editor);
 int32_t lesh_pager_written(lesh_editor* editor, uint32_t* trailer_out);
 int32_t lesh_pager_cancel(lesh_editor* editor);
 int32_t lesh_pager_slash(lesh_editor* editor);
+
+/* A name completed in front of a blank gets no space of its own, and the cursor
+ * goes behind that blank. A key that writes right there calls this first: it puts
+ * a blank behind the cursor, so that what is typed is a word of its own, and
+ * Backspace leaves the next word where it is. LESH_ERR_NOTFOUND anywhere else. */
+int32_t lesh_name_blank(lesh_editor* editor);
 int32_t lesh_pager_preselect(lesh_editor* editor, int32_t on);
 
 /* RETIRED (#230, with F-29): the filter these two verbs fed no longer exists -

@@ -631,6 +631,23 @@ bool preselects(const lesh_editor* editor) noexcept {
 	       && editor->registry->completion.preselect;
 }
 
+// A name from a list and the byte its kind adds, over the pager's span. A space
+// is not added in front of a blank: the cursor goes behind the one that is there.
+// Answers where the name and what was added end.
+std::size_t stage_name(lesh_editor* editor, const pager_candidate& one) {
+	stage_insertion(editor, one.text);
+	const std::string_view trailer = lesh::leshper::pager_trailer(one.kind);
+	const std::size_t end = editor->staged_cursor;
+	const char next = end < editor->staged.size() ? editor->staged[end] : '\0';
+	editor->on_blank = trailer == " " && (next == ' ' || next == '\t');
+	if (editor->on_blank) {
+		editor->staged_cursor = end + 1;
+		return end;
+	}
+	editor->staged.insert(end, trailer.data(), trailer.size());
+	return editor->staged_cursor = end + trailer.size();
+}
+
 // The row the list is on, into the line: over the last one, or over what was
 // typed. The span moves to cover it. Built in place, so a swap takes no memory.
 void write_row(lesh_editor* editor) {
@@ -638,11 +655,7 @@ void write_row(lesh_editor* editor) {
 	const pager_candidate* const one = lesh::leshper::pager_selected(pager);
 	if (!pager.writes || one == nullptr)
 		return;
-	stage_insertion(editor, one->text);
-	const std::string_view trailer = lesh::leshper::pager_trailer(one->kind);
-	editor->staged.insert(editor->staged_cursor, trailer.data(), trailer.size());
-	editor->staged_cursor += trailer.size();
-	pager.replace_to = position::from_byte_offset(editor->staged_cursor);
+	pager.replace_to = position::from_byte_offset(stage_name(editor, *one));
 	pager.written = true;
 	pager.opening = pager.automatic;   // its own edit, not the word moving on
 	editor->placed = true;
@@ -657,8 +670,15 @@ bool row_stands(const lesh_editor* editor) noexcept {
 // The line without the row, staged for a question about what was typed.
 void stage_as_typed(lesh_editor* editor) {
 	lesh::leshper::undo_history::last_edit row;
-	if (editor->buffer_written || !row_stands(editor) || !editor->target->pager.stepped
-	    || !editor->target->undo.peek(row))
+	const pager_state& pager = editor->target->pager;
+	if (editor->buffer_written || !row_stands(editor))
+		return;
+	if (!pager.stepped) {   // the row is what was typed: only the cursor may have moved
+		editor->staged_cursor = pager.replace_to.byte_offset();
+		editor->as_typed = true;
+		return;
+	}
+	if (!editor->target->undo.peek(row))
 		return;
 	editor->staged.replace(row.at.byte_offset(), row.inserted_size, row.removed);
 	editor->staged_cursor = row.cursor.byte_offset();
@@ -3147,9 +3167,12 @@ int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out) {
 			// F-30: the pager never opens. The insertion is staged, so the
 			// common prefix and the accepted candidate reach the buffer down the
 			// identical path.
-			if (pager.candidates.size() == 1)
+			if (pager.candidates.size() == 1) {
 				note_accepted(editor);
-			stage_insertion(editor, decided.text);
+				(void)stage_name(editor, pager.candidates.front());
+			} else {
+				stage_insertion(editor, decided.text);
+			}
 			close_pager(editor);
 			outcome = LESH_PAGER_INSERTED;
 			break;
@@ -3188,11 +3211,8 @@ int32_t lesh_pager_accept(lesh_editor* editor) {
 	if (one == nullptr)
 		return LESH_ERR_NOTFOUND;
 	note_accepted(editor);
-	if (!editor->target->pager.written) {
-		lesh::tl::small_string with;
-		lesh::leshper::pager_insertion(*one, with);
-		stage_insertion(editor, with);
-	}
+	if (!editor->target->pager.written)
+		(void)stage_name(editor, *one);
 	close_pager(editor);
 	return LESH_OK;
 }
@@ -3210,10 +3230,27 @@ int32_t lesh_pager_written(lesh_editor* editor, uint32_t* trailer_out) {
 
 int32_t lesh_pager_cancel(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
-	if (row_stands(editor) && editor->target->pager.stepped)
-		(void)lesh_undo(editor);
+	if (row_stands(editor)) {
+		if (editor->target->pager.stepped)
+			(void)lesh_undo(editor);
+		else
+			(void)lesh_cursor_set(editor, editor->target->pager.replace_to.byte_offset());
+	}
 	if (lesh_pager_auto_dismiss(editor) != LESH_OK)
 		close_pager(editor);
+	return LESH_OK;
+}
+
+int32_t lesh_name_blank(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	const lesh::leshper::state& target = *editor->target;
+	const std::size_t at = editor->staged_cursor;
+	if (!target.on_blank || editor->buffer_written || !(target.on_blank_line == target.gen)
+	    || target.on_blank_at.byte_offset() != at) [[likely]]
+		return LESH_ERR_NOTFOUND;
+	editor->staged.insert(at, " ", 1);
+	editor->buffer_written = true;
+	editor->cursor_written = true;
 	return LESH_OK;
 }
 
@@ -4281,6 +4318,8 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	const position cursor_before = target.cursor;
 	// The last undo step is the open list's own (`pager_state::stepped`).
 	const bool row_step = target.pager.stepped && target.pager.line == target.gen;
+	const bool row_as_typed = target.pager.written && !row_step && target.pager.line == target.gen;
+	const position typed_end = target.pager.replace_to;
 	// THE PAGER'S IDENTITY, for the repaint rule at the bottom (#214). A pager
 	// open, cycle, re-list or close changes neither the generation nor the
 	// cursor - the two things that rule compares - so without this snapshot the
@@ -4327,6 +4366,7 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	_handle.no_row = false;
 	_handle.placed = false;
 	_handle.as_typed = false;
+	_handle.on_blank = false;
 	_handle.history_landed = false;
 	_handle.outcome = static_cast<std::uint8_t>(loop_outcome::none);
 	_handle.exit_status = 0;
@@ -4360,6 +4400,10 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	const bool swaps = _handle.placed && row_step && _handle.staged != target.buffer.text();
 	if (swaps)
 		(void)target.undo_one();
+	// Where the row was what was typed, undo goes back to behind it, and not to
+	// behind the blank after it.
+	else if (_handle.placed && row_as_typed)
+		target.cursor = typed_end;
 
 	const difference change = diff_of(target.buffer.text(), _handle.staged);
 
@@ -4427,6 +4471,12 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 			target.pager.stepped = change.any || (row_step && !swaps);
 			target.pager.line = target.gen;
 		}
+	}
+
+	if (_handle.on_blank || result.buffer_changed) {
+		target.on_blank = _handle.on_blank;
+		target.on_blank_line = target.gen;
+		target.on_blank_at = target.cursor;
 	}
 
 	// The selection, committed AFTER the edit, and only when the action wrote

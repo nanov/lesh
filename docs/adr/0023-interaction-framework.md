@@ -1357,6 +1357,11 @@ B6. **Popup as-you-type details.** *Recommend:*
       narrowed only while no row is highlighted. A space or `/` that is already
       there is not doubled, and `;`, `&` and `|` replace the space. That is zsh's
       answer; fish doubles them and keeps the space.
+    - *In front of a blank.* No space is added there, and the cursor goes behind
+      the one that is there. zsh adds one that it takes away again when the line
+      runs; lesh and fish leave one from the start. A character typed right there
+      gets its own blank behind it, and Backspace only moves back to the name. So
+      both give what zsh gives: `txt x zz` and `txt zz`.
     - *Undo.* All names passed through are one step. A swap undoes the last name
       and writes the next over the typed text, so the undo memory does not grow
       while Tab is held down, and Esc is that same undo.

@@ -289,6 +289,8 @@ int32_t type_behind_the_name(lesh_editor* editor, const lesh_invocation* how, ui
 		return status;
 	if (one == '/' && trailer == '/')
 		return list_the_folder(editor, popup);
+	if (trailer == ' ' && (one == ' ' || one == ';' || one == '&' || one == '|'))
+		(void)lesh_name_blank(editor);
 	if (one == ' ' && trailer == ' ')
 		return LESH_OK;
 	size_t cursor = 0;

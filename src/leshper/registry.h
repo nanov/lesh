@@ -530,6 +530,8 @@ struct lesh_editor {
 	// `staged` is the line without the list's row, for a question about what was
 	// typed. Unless a row is written over it, the commit forgets it.
 	bool as_typed = false;
+	// This call put a name in front of a blank that was there (`state::on_blank`).
+	bool on_blank = false;
 
 	// `lesh_history_move` staged a history entry or the draft this call (#253).
 	// The commit reads it to stamp `state::walk.landed` with the generation the

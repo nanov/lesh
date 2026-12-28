@@ -995,7 +995,7 @@ TEST_F(LeshperAutoPopup, EscapeGivesBackExactlyWhatWasTyped) {
 			ASSERT_EQ(s.cursor.byte_offset(), 6u);
 			for (int i = 0; i < tabs; ++i)
 				press(kTab);
-			EXPECT_EQ(line(), tabs % 2 == 1 ? "cat leshper  | wc" : "cat leshnici  | wc");
+			EXPECT_EQ(line(), tabs % 2 == 1 ? "cat leshper | wc" : "cat leshnici | wc");
 			press(kEsc);
 			EXPECT_EQ(line(), "cat le | wc") << "the common part goes too";
 			EXPECT_EQ(s.cursor.byte_offset(), 6u);
@@ -1124,6 +1124,79 @@ TEST_F(LeshperAutoPopup, InViInsertModeAndOnALineOfTwoRowsItIsTheSame) {
 	press(kEsc);
 	EXPECT_EQ(line(), "echo 'one\n'; cat al");
 	EXPECT_EQ(s.keymaps.mode(), keymap_registry::vi_insert) << "one Escape for the list";
+}
+
+// A blank that stands behind the word is the name's: no second one, and the
+// cursor behind it. What is typed there is a word of its own all the same.
+TEST_F(LeshperAutoPopup, InFrontOfABlankTheNameGetsNoSecondOne) {
+	names.names = {"alpha", "al", "beta", "album/"};
+	constexpr std::string_view typed = "cat al zz";
+	struct row {
+		std::vector<char32_t> keys;
+		std::string_view then;
+		std::size_t cursor;
+	};
+	const auto open = [&](std::string_view text, std::size_t at) {
+		press(kEsc);
+		apply_edit(s, position{}, s.buffer.end_position(), text);
+		s.undo.reset();
+		s.cursor = position::from_byte_offset(at);
+	};
+	for (const complete_menu menu : {complete_menu::select, complete_menu::popup})
+		for (const bool automatic : {false, true}) {
+			settings().menu = menu;
+			settings().auto_open = automatic;
+			for (const row& one : std::initializer_list<row>{
+					 {{kTab}, "cat alpha zz", 10},
+					 {{kTab, kTab}, "cat al zz", 7},
+					 {{kTab, kTab, kTab}, "cat album/ zz", 10},
+					 {{kTab, kEnter}, "cat alpha zz", 10},
+					 {{kTab, U'x'}, "cat alpha x zz", 11},
+					 {{kTab, U'x', U'y'}, "cat alpha xy zz", 12},
+					 {{kTab, kEnter, U'x'}, "cat alpha x zz", 11},
+					 {{kTab, U' '}, "cat alpha  zz", 10},
+					 {{kTab, U' ', U'x'}, "cat alpha x zz", 11},
+					 {{kTab, kEnter, U' '}, "cat alpha  zz", 10},
+					 {{kTab, U';'}, "cat alpha; zz", 10},
+					 {{kTab, kBackspace}, "cat alpha zz", 9},
+					 {{kTab, kBackspace, kBackspace}, "cat alph zz", 8},
+					 {{kTab, kEnter, kBackspace}, "cat alpha zz", 9},
+					 {{kTab, kEsc}, typed, 6},
+					 {{kTab, kTab, kEsc}, typed, 6},
+					 {{kTab, kTab, kTab, kEsc}, typed, 6},
+					 {{kTab, U'\x1f'}, typed, 6},
+					 {{kTab, kEnter, U'\x1f'}, typed, 6},
+					 {{kTab, kTab, kTab, kEnter, U'\x1f'}, typed, 6}}) {
+				open(typed, 6);
+				for (const char32_t key : one.keys)
+					press(key);
+				EXPECT_EQ(line(), one.then) << ::testing::PrintToString(one.keys);
+				EXPECT_EQ(s.cursor.byte_offset(), one.cursor) << ::testing::PrintToString(one.keys);
+			}
+			// The only match, a tab for the blank, and two blanks.
+			for (const auto& [text, then] : {std::pair{"cat be zz", "cat beta zz"},
+			                                 std::pair{"cat be\tzz", "cat beta\tzz"},
+			                                 std::pair{"cat be  zz", "cat beta  zz"},
+			                                 std::pair{"cat be|zz", "cat beta |zz"},
+			                                 std::pair{"cat be\nzz", "cat beta \nzz"}}) {
+				open(text, 6);
+				press(kTab);
+				EXPECT_EQ(line(), then);
+				EXPECT_EQ(s.cursor.byte_offset(), 9u);
+				press(U'\x1f');
+				EXPECT_EQ(line(), text);
+				EXPECT_EQ(s.cursor.byte_offset(), 6u);
+			}
+			open("cat be zz", 6);
+			press(kTab);
+			press(U'x');
+			EXPECT_EQ(line(), "cat beta x zz");
+			// Nothing of it is left once the line is another.
+			press(U'\x05');
+			press(U'y');
+			press(kBackspace);
+			EXPECT_EQ(line(), "cat beta x zz");
+		}
 }
 
 TEST(LeshperAutoPopupWord, AWordStartsAfterABlankOrAnOperatorNoBackslashEscapes) {

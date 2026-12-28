@@ -609,7 +609,8 @@ With `menu = "popup"`, Tab opens the same popup.
 **The name in the line.** When Tab opens the list, the first name goes into the
 line right away. The next Tab swaps it for the next name. zsh's menu and fish
 do the same one Tab later: their first Tab only shows the list. A name comes with what lesh adds behind it, a space or a folder's `/`, and
-with its special characters escaped. While a name can still be swapped, no grey
+with its special characters escaped. In the middle of a line, where a space
+stands behind the word already, no second one is added. While a name can still be swapped, no grey
 suggestion is shown behind it.
 
 | Key | With a name from the list in the line |

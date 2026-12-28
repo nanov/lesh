@@ -916,6 +916,14 @@ struct state {
 	// walk that produced it is not.
 	history_walk walk;
 
+	// The cursor went behind the blank that stood behind a completed name, where
+	// lesh would have added one: to `on_blank_at` in the line `on_blank_line`. That blank is what
+	// parts the name from the next word, so what is typed here gets one of its own
+	// (`lesh_name_blank`). Out of `operator==`: the completion's doing.
+	bool on_blank = false;
+	generation on_blank_line{};
+	position on_blank_at;
+
 	// Ctrl-R's picker (#251). Its input half is in `operator==`; see the type.
 	picker_state picker;
 
