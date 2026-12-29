@@ -71,6 +71,20 @@ drops imports, run it with `--update` and commit the new file. It is also a
 ctest test (`dynamic_surface`), registered in Release configurations on macOS
 only, so `ctest --preset debug` never lists it.
 
+**A merge's release step also runs `python3 tools/vitals.py`** (#417) after
+building release, about 20 s. It measures four starts (`-c true`, a one-line
+script, the first prompt without a configuration and with
+`tools/vitals_init.lua`) and fails when instructions are more than 1%, page
+faults more than 2 or system calls more than 1 over `tools/vitals.baseline` for
+this kind of machine. Times are printed and never fail. `noise` is a copy of the
+same binary; a failure with noise over half the limit says to run it again. Page
+faults also move with the machine's load and the build folder (#538): compare
+with the binary of the previous merge, in turns, before calling them a
+regression. When a growth is wanted, run it with `--update` and commit the
+baseline with the reason. A new kind of machine or macOS version needs its own
+`--update`, from main. Run `tools/order_file.py` first when the layout moved. It
+is in no ctest preset; single operations are `tools/operations.py`.
+
 **There is ONE shell.** `LESH_FRONTEND` and `spec_run.py --frontend` are gone with
 `src/legacy/` (#28); nothing reads the variable, and the corpus runs on one axis.
 A command remembered from an older session that still sets it is harmless, and its
@@ -205,7 +219,12 @@ an unlinked temp file before the command starts, so no writer is forked. A
 here-doc or here-string whose text fails `expands_without_effects`, several
 inputs on one fd (multios), an operand whose expansion could assign, fail or
 run something, noclobber, `<>` and a self-dup keep the fork, and so does every
-interactive foreground command. Since never-fork phase 1 a PIPELINE of
+command typed at a prompt: there the shell hands over the terminal, and a
+suspended spawn (`POSIX_SPAWN_START_SUSPENDED`) would lose a Ctrl-Z that comes
+before its SIGCONT (#483, #532). A startup file's and a hook's command does take
+that spawn, terminal and all, on macOS (`spawns_with_terminal`), and a program in
+the last stage of a typed pipeline spawns into the producers' group while one of
+them lives (#523). Since never-fork phase 1 a PIPELINE of
 externals and pure builtins spawns too, at top level without a terminal and as a
 whole `$( )` body (`run_pipeline_without_fork`): externals are spawned, a pure
 builtin stage runs in the shell and feeds the next stage like a here-string
@@ -257,7 +276,9 @@ forked lane; the #291/#296 no-fork lanes are still tried first. A redirection
 of fd 1 inside the body sets the string aside until it is restored. A SIGINT
 ends the body as it ended the child, with status 130, and stays pending for the
 shell: with a trap the trap runs and the line goes on, without one a script dies
-and the prompt abandons the line. Read once at startup.
+and the prompt abandons the line. The switch
+also makes the last stage of a pipeline typed at a prompt a process again, which
+the shell otherwise runs itself (#523, `last_stage.cpp`). Read once at startup.
 `SubshellLayerEquivalence` runs every case in both lanes, and
 `SubshellLayerInterrupt` and
 `UiPtyExecution.ControlCInALayeredCommandSubstitution...` send the SIGINT in
