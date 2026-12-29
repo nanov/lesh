@@ -118,6 +118,23 @@ rm -r $d
 --- a brace source is several sources
 d=$(mktemp -d); cd $d; echo A >a; cat <{a,a}; rm -r $d
 
+--- a reader that is over is not kept waiting for the next source
+# (#524) The sleep holds the fifo open until the reader's line is over. Not here:
+# a builtin, a function or a group in its place, where zsh waits for the source.
+d=$(mktemp -d); cd $d; echo A >a; mkfifo p; hold() { /bin/sleep 1000 >p & }
+hold; /usr/bin/true <a <p; echo $?; kill $!
+hold; /usr/bin/head -1 <a <p; kill $!
+hold; echo P | /usr/bin/head -1 <p; kill $!
+hold; x=$(/usr/bin/head -1 <a <p); echo "[$x]"; kill $!
+hold; (/usr/bin/head -1) <a <p; kill $!; rm -r $d
+
+--- nor for a slow pipe
+/usr/bin/head -1 <<<A < <(sleep 1; echo late); read x <<<B < <(sleep 1; echo late); echo $x
+
+--- a source that comes late still arrives, in its place
+d=$(mktemp -d); cd $d; echo A >a; mkfifo p; (sleep 0.2; echo late; sleep 0.2; echo later) >p &
+cat <a <p <a; rm -r $d
+
 --- a reader that stops early
 d=$(mktemp -d); cd $d; yes | head -c 300000 >big; cat <big <big | head -c 5; echo; rm -r $d
 

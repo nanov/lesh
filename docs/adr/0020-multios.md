@@ -66,6 +66,33 @@ every writer has finished, so `echo hi >a >b; cat a` has no race.
 - `exec >a >b` gives the shell's own fds to the multio. Nothing waits for
   that writer; it ends when the shell's last holder of the pipe closes.
 
+**A feeder ends with its command (#524, 2026-12-29).** The writer of an input
+multio is a feeder. It used to be waited for like the others, so
+`echo a | true </dev/tty` came back only after a line was typed, and that line
+was lost; a fifo or a slow pipe held up a script the same way. Now:
+
+- The feeder waits for its source and for the pipe together. `select(2)`
+  reports the pipe's write end as readable once no reader is left, and then
+  the feeder exits without reading. `poll(2)` does not know `/dev/tty` on
+  macOS.
+- Whoever ran the command closes its own holds, sends the feeder SIGURG and
+  then reaps it. This reaches a feeder that is blocked in a read because
+  another process took what `select` saw.
+- If a background reader still holds the pipe, the feeder hands over to a
+  child that nobody waits for, which delivers the remaining sources. A
+  terminal is not among them: it belongs to the prompt again.
+- A feeder in a job keeps the default SIGTSTP and SIGTTIN, so it stops with
+  the job and `fg` continues it. A feeder of a command the interactive shell
+  runs itself (`{ cat; } <a </dev/tty`) joins the group that has the terminal
+  before each read. zsh's feeder stays behind there, and its cat sees the end
+  of the input.
+
+What is left: the feeder does not know whether a running command wants more,
+so a line typed while the command runs goes to the command even if it never
+reads it. zsh does the same. And if the command ends after `select` returned
+and before the `read` a few instructions later, that one read is lost, at most
+8 KiB and from a terminal usually one line.
+
 **Multios stay off the spawn lane.** `redirections_fit_spawn` refuses a
 command with a second target for any fd. The spawn lane restores fds right
 after `posix_spawn`, and reaping there would block on a pipe the command
@@ -84,8 +111,8 @@ as before, within noise.
 - A forked command with a multio is two processes and the writers. `$!` for
   `cmd >a >b &` is the waiting child, not the command, so `kill $!` does not
   reach the command.
-- A writer ignores the keyboard and job-control signals and `SIGPIPE`. It ends
-  when its pipe does. If a background job started inside `{ ...; } >a >b`
+- An output writer ignores the keyboard and job-control signals and `SIGPIPE`.
+  It ends when its pipe does. If a background job started inside `{ ...; } >a >b`
   holds the pipe, the group's status waits for that job.
 - Redirection errors keep lesh's status 2 where zsh says 1. That difference
   predates #353, and the spec cases do not depend on it.

@@ -40,6 +40,7 @@
 #include <unistd.h>
 #include <sys/resource.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <poll.h>
@@ -2203,18 +2204,19 @@ bool tree_walking_executor::start_writers(redirect_walk& walk,
 			ok = false;
 			break;
 		}
-		const pid_t pid = fork_child();
+		const pid_t pid = m.input ? fork_feeder() : fork_child();
 		if (pid == -1) {
 			report_no_process(errno);
 			ok = false;
 			break;
 		}
 		if (pid == 0)
-			run_writer(walk, m);
+			run_writer(walk, m, restore != nullptr && hands_over_terminal());
 		if (restore != nullptr)
-			restore->push({saved_fd::writer, pid, false, walk.process_subs});
+			restore->push({m.input ? saved_fd::feeder : saved_fd::writer, pid, false,
+			               walk.process_subs});
 		else
-			_orphan_writers[_orphan_count++] = pid;
+			_orphan_writers[_orphan_count++] = {pid, m.input};
 	}
 	if (restore == nullptr && walk.highest > _orphan_highest)
 		_orphan_highest = walk.highest;
@@ -2245,19 +2247,181 @@ ssize_t read_some(int fd, char* buffer, size_t size) noexcept {
 	return n;
 }
 
+// THE FEEDER, the writer of a multio's inputs (#524). What it reads is for the
+// command alone, so it ends with the command: a line typed at the next prompt is
+// not its to take, and nothing waits for a source nobody reads. It has two ways
+// to know. The pipe says when its last reader is gone, and the feeder waits for
+// that together with its source. And whoever ran the command says that the
+// command is over (dismiss_feeder), which reaches it in a read(2) too: another
+// reader of the same terminal or fifo may have taken what select(2) saw.
+//
+// SIGURG, because no one sends it to a job, and on anyone else it is lost.
+constexpr int kCommandOver = SIGURG;
+volatile sig_atomic_t feeder_dismissed = 0;
+volatile sig_atomic_t feeder_on_terminal = 0;
+
+// The feeder's own fds: the source it reads, the pipe it fills, and one more
+// that has nothing to read until the command is over.
+constexpr int kFeederSource = STDIN_FILENO;
+constexpr int kFeederPipe = STDOUT_FILENO;
+constexpr int kFeederNews = STDERR_FILENO;
+
+// Waits until the source has something, with `source`, or only looks. True when
+// the pipe has no reader left: its write end selects as readable then, on macOS
+// and Linux alike, and never before. poll(2) does not know /dev/tty on macOS.
+bool feeder_unread(bool source) noexcept {
+	fd_set ready;
+	FD_ZERO(&ready);
+	FD_SET(kFeederPipe, &ready);
+	if (source) {
+		FD_SET(kFeederSource, &ready);
+		FD_SET(kFeederNews, &ready);
+	}
+	struct timeval now{};
+	return select(kFeederNews + 1, &ready, nullptr, nullptr, source ? nullptr : &now) > 0 &&
+	       FD_ISSET(kFeederPipe, &ready);
+}
+
+// Between any two instructions of feed(). With a reader left, whatever feed()
+// was about to wait in must return at once: the select finds something to read,
+// the write a pipe that does not block. The terminal is the prompt's again, so
+// as a source it ends here.
+void on_command_over(int, siginfo_t* info, void*) noexcept {
+	const int error = errno;
+	// Darwin names no sender for a signal that was held (si_pid 0).
+	if ((info->si_pid == 0 || info->si_pid == getppid()) && feeder_dismissed == 0) {
+		const int null_fd = feeder_unread(false) ? -1 : open("/dev/null", O_RDONLY);
+		if (null_fd == -1)
+			_exit(0);
+		feeder_dismissed = 1;
+		dup2(null_fd, kFeederNews);
+		if (feeder_on_terminal != 0)
+			dup2(null_fd, kFeederSource);
+		close(null_fd);
+		(void)fcntl(kFeederPipe, F_SETFL, O_WRONLY | O_NONBLOCK);
+	}
+	errno = error;
+}
+
+// A reader the command left behind - `{ cat <&3 & } <a <b 3<&0` - still gets the
+// rest, but from a child that nobody waits for. Not in the handler: Darwin kills
+// a child that returns from a handler its parent entered.
+void feed_on_unwaited() noexcept {
+	if (fork() > 0)
+		_exit(0);
+	feeder_dismissed = 2;
+	dup2(kFeederPipe, kFeederNews);
+	(void)fcntl(kFeederPipe, F_SETFL, O_WRONLY);
+}
+
+// The feeder of a command the interactive shell runs itself, `{ cat; } <a
+// </dev/tty`, starts in the shell's group, and the terminal goes to cat's: only
+// a member of the group that has it may read. Whoever that is, the shell started
+// it for this command. False for a group that has just ended: the shell is about
+// to take the terminal back.
+bool follow_terminal() noexcept {
+	const pid_t reading = tcgetpgrp(kFeederSource);
+	return reading == getpgrp() || setpgid(0, reading) == 0;
+}
+
+// One source to its end. `follows`: see follow_terminal.
+void feed(int source, char* buffer, size_t size, bool follows) noexcept {
+	feeder_on_terminal = 0;
+	dup2(source, kFeederSource);
+	close(source);
+	feeder_on_terminal = isatty(kFeederSource);
+	if (feeder_on_terminal != 0 && feeder_dismissed != 0)
+		return;
+	// A regular file never keeps anyone waiting, and a full pipe without a
+	// reader fails the write.
+	struct stat info{};
+	const bool may_wait = fstat(kFeederSource, &info) != 0 || !S_ISREG(info.st_mode);
+	follows = follows && feeder_on_terminal != 0;
+	for (;;) {
+		if (may_wait && feeder_unread(true))
+			_exit(0);
+		if (feeder_dismissed == 1) {
+			feed_on_unwaited();
+			continue;
+		}
+		if (follows && feeder_dismissed == 0 && !follow_terminal()) {
+			struct timeval moment{0, 1000};
+			(void)select(0, nullptr, nullptr, nullptr, &moment);
+			continue;
+		}
+		if (const ssize_t n = read(kFeederSource, buffer, size); n > 0) {
+			for (ssize_t done = 0; done < n;) {
+				const ssize_t wrote =
+					write(kFeederPipe, buffer + done, static_cast<size_t>(n - done));
+				if (wrote > 0)
+					done += wrote;
+				else if (wrote < 0 && feeder_dismissed == 1 && (errno == EINTR || errno == EAGAIN))
+					feed_on_unwaited();
+				else if (wrote == 0 || errno != EINTR)
+					_exit(0);
+			}
+		} else if (n == 0 || (errno != EINTR && errno != EAGAIN &&
+		                      // The terminal went to another group meanwhile.
+		                      !(follows && errno == EIO && tcgetpgrp(kFeederSource) > 0 &&
+		                        tcgetpgrp(kFeederSource) != getpgrp()))) {
+			return;
+		}
+	}
+}
+
+// The command is over and this process has let go of the pipe: the feeder ends,
+// or leaves a child behind for a reader that is still there. Either way the
+// reap that follows is short.
+void dismiss_feeder(pid_t pid) noexcept {
+	(void)kill(pid, kCommandOver);
+}
+
 } // namespace
+
+// Handler first, then the fork, with the signal held until the feeder is ready
+// for it: a command may be over before its feeder has run at all.
+pid_t tree_walking_executor::fork_feeder() noexcept {
+	sigset_t only{};
+	sigset_t mask{};
+	sigemptyset(&only);
+	sigaddset(&only, kCommandOver);
+	(void)sigprocmask(SIG_BLOCK, &only, &mask);
+	struct sigaction over{};
+	struct sigaction was{};
+	over.sa_sigaction = on_command_over;
+	over.sa_flags = SA_SIGINFO;
+	sigfillset(&over.sa_mask);
+	(void)sigaction(kCommandOver, &over, &was);
+	const pid_t pid = fork_child();
+	if (pid == 0)
+		return 0;  // run_writer lets the signal in
+	const int error = errno;
+	(void)sigaction(kCommandOver, &was, nullptr);
+	(void)sigprocmask(SIG_SETMASK, &mask, nullptr);
+	errno = error;
+	return pid;
+}
 
 // The writer, in its own process. It holds nothing but its own ends: every fd
 // the command's redirections named may hold one of this command's pipes, its
 // own included, and a writer holding its own pipe's write end never sees the
 // end of it. A keyboard signal is the command's; the writer ends with its pipe.
-[[noreturn]] void tree_walking_executor::run_writer(redirect_walk& walk, const multio& own) {
+[[noreturn]] void tree_walking_executor::run_writer(redirect_walk& walk, const multio& own,
+                                                    bool follows) {
 	// sigaction, not signal(): signal() would be one more libSystem import (#357).
 	struct sigaction ignore{};
 	ignore.sa_handler = SIG_IGN;
 	sigemptyset(&ignore.sa_mask);
-	for (const int signo : {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE})
+	for (const int signo : {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE}) {
+		// A feeder in a job stops with it, by Ctrl-Z or as a background reader of
+		// the terminal, and `fg` brings back both (#524). In the shell's own group
+		// these are not the default: nothing would continue it there.
+		struct sigaction was{};
+		if (own.input && (signo == SIGTSTP || signo == SIGTTIN) &&
+		    sigaction(signo, nullptr, &was) == 0 && was.sa_handler == SIG_DFL)
+			continue;
 		(void)sigaction(signo, &ignore, nullptr);
+	}
 	const auto mine = [&](int fd) {
 		if (fd == own.writer_end)
 			return true;
@@ -2291,16 +2455,18 @@ ssize_t read_some(int fd, char* buffer, size_t size) noexcept {
 
 	char buffer[8192];
 	if (own.input) {
-		// Every source in turn, each to its end. A command that stops reading
-		// early closes the pipe, and then there is no one left to write for.
+		// Every source in turn, each to its end. The copies are at 10 or above,
+		// so the three fds feed() works on are free.
+		dup2(own.writer_end, kFeederPipe);
+		close(own.writer_end);
+		dup2(kFeederPipe, kFeederNews);
+		sigset_t only{};
+		sigemptyset(&only);
+		sigaddset(&only, kCommandOver);
+		(void)sigprocmask(SIG_UNBLOCK, &only, nullptr);
 		for (const multio_member& member : walk.members) {
-			if (member.fd != own.fd || member.copy < 0)
-				continue;
-			ssize_t n = 0;
-			while ((n = read_some(member.copy, buffer, sizeof buffer)) > 0) {
-				if (!write_all(own.writer_end, buffer, static_cast<size_t>(n)))
-					_exit(0);
-			}
+			if (member.fd == own.fd && member.copy >= 0)
+				feed(member.copy, buffer, sizeof buffer, follows);
 		}
 		_exit(0);
 	}
@@ -2330,8 +2496,10 @@ void tree_walking_executor::finish_orphan_writers() noexcept {
 		close(fd);
 	close_process_sub_fds(0);  // as in restore_fd_entries
 	for (uint8_t i = 0; i < _orphan_count; ++i) {
+		if (_orphan_writers[i].input)
+			dismiss_feeder(_orphan_writers[i].pid);
 		int status = 0;
-		while (reap(_orphan_writers[i], 0, &status) == -1 && errno == EINTR) {
+		while (reap(_orphan_writers[i].pid, 0, &status) == -1 && errno == EINTR) {
 		}
 	}
 	_orphan_count = 0;
@@ -2744,7 +2912,7 @@ void tree_walking_executor::restore_fd_entries(std::span<const saved_fd> saved) 
 	// In reverse, so nested saves of the same fd unwind correctly.
 	for (size_t i = saved.size(); i > 0; --i) {
 		const saved_fd& entry = saved[i - 1];
-		if (entry.original == saved_fd::writer) {
+		if (entry.original == saved_fd::writer || entry.original == saved_fd::feeder) {
 			writers = true;
 			continue;
 		}
@@ -2772,12 +2940,14 @@ void tree_walking_executor::restore_fd_entries(std::span<const saved_fd> saved) 
 	// the command's output is in every target before its status is reported.
 	if (writers) [[unlikely]] {
 		for (const saved_fd& entry : saved) {
-			if (entry.original != saved_fd::writer)
+			if (entry.original != saved_fd::writer && entry.original != saved_fd::feeder)
 				continue;
 			// `echo x >f >g 2> >(cat)` (#466): cat started with the multio's
 			// pipe on its fd 1, so the writer ends after cat, and cat after
 			// this process lets go of the pipe it reads.
 			close_process_sub_fds(entry.layer_mark);
+			if (entry.original == saved_fd::feeder)
+				dismiss_feeder(entry.saved);
 			int status = 0;
 			while (reap(entry.saved, 0, &status) == -1 && errno == EINTR) {
 			}

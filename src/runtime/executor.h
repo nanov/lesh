@@ -413,6 +413,9 @@ private:
 		// fd 1 redirected inside a layered `$( )` (#331 phase 3): the capture's
 		// sink stood aside for the redirection, and comes back with the restore.
 		static constexpr int sink = -3;
+		// As `writer`, for the process that feeds a multio's inputs, which is
+		// told that the command is over instead of waited for to its end (#524).
+		static constexpr int feeder = -4;
 		int original;
 		int saved;
 		// The original held FD_CLOEXEC. dup2 clears the flag on the fd it
@@ -1381,7 +1384,8 @@ private:
 	static void drop_multio(redirect_walk& walk, multio& m) noexcept;
 	static void discard_multios(redirect_walk& walk) noexcept;
 	bool start_writers(redirect_walk& walk, tl::arena_array<saved_fd>* restore);
-	[[noreturn]] void run_writer(redirect_walk& walk, const multio& own);
+	[[nodiscard]] pid_t fork_feeder() noexcept;
+	[[noreturn]] void run_writer(redirect_walk& walk, const multio& own, bool follows);
 	void finish_orphan_writers() noexcept;
 	void fork_command_from_writers();
 	void restore_fds(tl::arena_array<saved_fd>& saved);
@@ -2163,7 +2167,11 @@ private:
 	// - in a forked child, on its way to an exec or an _exit - with the highest
 	// fd those redirections named (#353). See finish_orphan_writers.
 	static constexpr uint8_t kMaxOrphanWriters = 16;
-	pid_t _orphan_writers[kMaxOrphanWriters]{};
+	struct orphan_writer {
+		pid_t pid;
+		bool input;  // a feeder, see saved_fd::feeder
+	};
+	orphan_writer _orphan_writers[kMaxOrphanWriters]{};
 	uint8_t _orphan_count = 0;
 	int _orphan_highest = 2;
 	// In a pipeline stage's child, the stage and which of its fds are the

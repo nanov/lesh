@@ -4416,6 +4416,64 @@ TEST_P(UiPtyJobs, ABackgroundReaderStopsUntilItHasTheTerminal) {
 	EXPECT_TRUE(prompt()) << seen();
 }
 
+// A TERMINAL AMONG SEVERAL INPUTS (#524). Under multios a process of its own reads
+// one after the other for the command. Once the command is over it is gone: the
+// prompt does not wait for it, and the next line is the prompt's.
+TEST_P(UiPtyJobs, ATerminalAmongTheInputsIsNotReadForACommandThatIsOver) {
+	std::size_t over = 0;
+	for (const char* command :
+	     {"/bin/echo a | /usr/bin/true </dev/tty", "/bin/echo a | /usr/bin/head -1 </dev/tty",
+	      "/usr/bin/true <<<a </dev/tty", "/usr/bin/true </dev/tty <<<a", "read x <<<a </dev/tty",
+	      "/bin/echo a | { read x; } </dev/tty", "{ /usr/bin/true; } <<<a </dev/tty",
+	      "( /usr/bin/true; ) <<<a </dev/tty", "x=$(/usr/bin/true <<<a </dev/tty)",
+	      "x=$(read y <<<a </dev/tty)", "/usr/bin/true <<<a </dev/tty | /bin/cat",
+	      // What it leaves in the background may still read, but not the terminal.
+	      "{ /bin/sleep 1000 <&3 & } <<<a </dev/tty 3<&0; kill $!"}) {
+		shell->type(std::string{command} + "; echo over-$((1 + 1))\r");
+		ASSERT_TRUE(shell->wait_for("over-2", ++over)) << command << ": " << seen();
+		ASSERT_TRUE(prompt()) << command << ": " << seen();
+	}
+}
+
+TEST_P(UiPtyJobs, ATerminalAmongTheInputsReachesTheCommand) {
+	std::size_t round = 0;
+	for (const char* command :
+	     {"/usr/bin/sed s/^/got-/ <<<$((6 * 7)) </dev/tty",
+	      "/bin/echo $((6 * 7)) | /usr/bin/sed s/^/got-/ </dev/tty",
+	      "{ /usr/bin/sed s/^/got-/; } <<<$((6 * 7)) </dev/tty",
+	      "( /usr/bin/sed s/^/got-/; ) <<<$((6 * 7)) </dev/tty",
+	      "while read x; do /bin/echo got-$x; done <<<$((6 * 7)) </dev/tty"}) {
+		++round;
+		shell->type(std::string{command} + "; echo over-$((1 + 1))\r");
+		ASSERT_TRUE(shell->wait_for("got-42", round)) << command << ": " << seen();
+		shell->type("one\rtwo\r");
+		ASSERT_TRUE(shell->wait_for("got-one", round) && shell->wait_for("got-two", round))
+			<< command << ": " << seen();
+		shell->type("\x04");
+		ASSERT_TRUE(shell->wait_for("over-2", round) && prompt()) << command << ": " << seen();
+	}
+}
+
+TEST_P(UiPtyJobs, ATerminalAmongTheInputsStopsAndGoesOnWithTheJob) {
+	const std::string command = "/usr/bin/sed s/^/got-/ <<<$((6 * 7)) </dev/tty\r";
+	shell->type(command);
+	ASSERT_TRUE(shell->wait_for("got-42")) << seen();
+	shell->type("\x1a");
+	// The mark is a line typed while the job is stopped.
+	ASSERT_TRUE(shell->wait_for("suspended") && prompt()) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued")) << seen();
+	shell->type("one\r");
+	ASSERT_TRUE(shell->wait_for("got-one")) << seen();
+	shell->type("\x04");
+	ASSERT_TRUE(shell->wait_until_editing() && prompt()) << seen();
+	shell->type(command);
+	ASSERT_TRUE(shell->wait_for("got-42", 2)) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(shell->wait_until_editing() && run("echo st-$?")) << seen();
+	EXPECT_TRUE(shell->wait_for("st-130")) << seen();
+}
+
 TEST_P(UiPtyJobs, ARawModeProgramGetsItsModesBack) {
 	// What vim does: raw modes, stopped with them in force, and `fg`.
 	shell->type("/bin/sh -c 'stty raw -echo; kill -STOP $$; stty -a | tr \" ;\" \"\\n\\n\" | "

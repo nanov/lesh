@@ -1171,6 +1171,44 @@ TEST_F(ExecutorTest, EveryInputSourceIsReadInOrderUnderMultios) {
 	EXPECT_EQ(file_text(c), "AB\n");
 }
 
+TEST_F(ExecutorTest, AnInputNobodyReadsAnyMoreIsNotWaitedFor) {
+	// #524: a fifo this process holds open never ends and has nothing to say. A
+	// shell that waits for it does so until the test's time is up.
+	const std::string a = scratch.file("multios_short");
+	const std::string silent = scratch.file("multios_silent");
+	ASSERT_EQ(::mkfifo(silent.c_str(), 0600), 0);
+	const int held = ::open(silent.c_str(), O_RDWR | O_NONBLOCK);
+	ASSERT_GE(held, 0);
+	EXPECT_EQ(run("echo A >" + a), 0);
+	const std::string inputs = " <" + a + " <" + silent;
+	for (const std::string& command :
+	     {"/usr/bin/true" + inputs, "read x" + inputs, "{ /usr/bin/true; }" + inputs,
+	      "( read x )" + inputs, "x=$(read y" + inputs + ")", "x=$(/usr/bin/true" + inputs + ")",
+	      "/bin/echo P | /usr/bin/head -1 >/dev/null" + inputs}) {
+		EXPECT_EQ(run(command), 0) << command;
+		// Nor is what comes later taken for a command that is over.
+		ASSERT_EQ(::write(held, "later", 5), 5);
+		char got[8]{};
+		EXPECT_EQ(::read(held, got, sizeof got), 5) << command;
+	}
+	::close(held);
+}
+
+TEST_F(ExecutorTest, AReaderLeftBehindGetsEveryInputAndTheShellGoesOn) {
+	// #524: the reader starts only when the group is over, and the inputs are
+	// more than a pipe holds: a shell that waits for them waits for itself.
+	const std::string a = scratch.file("multios_left_a");
+	const std::string big = scratch.file("multios_left_big");
+	const std::string out = scratch.file("multios_left_out");
+	const std::string go = scratch.file("multios_left_go");
+	ASSERT_EQ(::mkfifo(go.c_str(), 0600), 0);
+	EXPECT_EQ(run("echo A >" + a + "; i=0; while ((i < 20000)); do echo line$((i++)); done >" + big), 0);
+	EXPECT_EQ(run("{ { read g <" + go + "; /bin/cat; } <&3 >" + out + " & } <" + a + " <" + big +
+	              " <" + a + " 3<&0; echo x >" + go + "; wait"),
+	          0);
+	EXPECT_EQ(file_text(out), "A\n" + file_text(big) + "A\n");
+}
+
 TEST_F(ExecutorTest, TheLastOutputTargetWinsWithoutMultios) {
 	state.install_emulation({emulation::sh, true});
 	const std::string a = scratch.file("posix_a");
