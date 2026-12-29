@@ -124,6 +124,9 @@ enum class byte_read { byte, end, interrupted, trapped, left };
 // One read(2) of up to `size` bytes, a signal answered as read_byte does it.
 // `got` is what it returned.
 [[nodiscard]] byte_read read_some(shell_state& state, int fd, char* into, size_t size, ssize_t& got);
+// Whether `fd` is a terminal, for the last stage at a prompt (#523): of standard
+// input asked once for as long as it stays where it is.
+[[nodiscard]] bool stage_fd_is_terminal(const shell_state& state, int fd) noexcept;
 // While the shell reads the terminal itself in the last stage of a pipeline at a
 // prompt (#523): the stages before it have the terminal, and a read of a shell in
 // the background fails. One load anywhere else.
@@ -131,7 +134,7 @@ class stage_terminal {
 public:
 	stage_terminal(shell_state& state, int fd) noexcept : _state(state) {
 		if (g_stage_watch != 0) [[unlikely]]
-			_on = ::isatty(fd) != 0 && state.take_stage_terminal();
+			_on = stage_fd_is_terminal(state, fd) && state.take_stage_terminal();
 	}
 	~stage_terminal() {
 		if (_on) [[unlikely]]

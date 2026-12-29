@@ -362,6 +362,9 @@ void tree_walking_executor::say_death(const job_table& table, const job& one) {
 // `.` script, and after a command of the line's own list.
 bool tree_walking_executor::hold_rest(const tree& t, node_index n, job& one) {
 	uint32_t offset = 0;
+	// The rest has gone with a job already (#523).
+	if (_abandoned_with.has_value()) [[unlikely]]
+		return false;
 	if (place_in_line(t, n, offset) != line_place::inside)
 		return false;
 	int ends[2];

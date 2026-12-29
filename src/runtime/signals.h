@@ -574,7 +574,7 @@ inline void stage_child_changed() noexcept {
 // For the length of the stage. Nested: a trap's or a hook's pipeline.
 class stage_watch {
 public:
-	stage_watch() noexcept;
+	explicit stage_watch(const signal_state& signals) noexcept;
 	~stage_watch() { stop(); }
 	stage_watch(const stage_watch&) = delete;
 	stage_watch& operator=(const stage_watch&) = delete;
@@ -583,6 +583,8 @@ public:
 private:
 	bool _on = true;
 	bool _bit = false;  // of g_caught, SIGCHLD's: waits are to be armed
+	bool _stops = false;  // SIGTSTP is caught for it: a hook's, with no line open
+	struct sigaction _stop_was{};
 	sig_atomic_t _outer;
 };
 // Whether `pid` is on its way out: its descriptors may be closed, and so its

@@ -16005,6 +16005,15 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	if (_state.signals().exit_is_function()) [[unlikely]]
 		runs_trapexit = _state.substitution_runs_exit_function();
 	const bool own_process = runs_trapexit || _state.needs_own_process(code);
+	// In the last stage of a pipeline at a prompt the terminal is the producers',
+	// and the body runs in the shell's group (#523).
+	struct stage_lease {
+		tree_walking_executor* of;
+		~stage_lease() {
+			if (of != nullptr) [[unlikely]]
+				of->give_stage_terminal_back();
+		}
+	} const lease{_stage_job != nullptr && take_stage_terminal() ? this : nullptr};
 	if (!own_process) {
 		// Its pipeline or spawned command writes this capture's pipe, not the
 		// layer's string: a layer around it does not fork out from in there.

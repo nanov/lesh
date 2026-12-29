@@ -5007,6 +5007,75 @@ TEST_P(UiPtyJobs, TheLastStageKeepsWhatItSets) {
 	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
 }
 
+TEST_P(UiPtyJobs, TheLastStageTakesWordsThatLookLikeCode) {
+	ASSERT_TRUE(run("print -l a b | while read l; do arr+=($l); done; echo one:$#arr:")) << seen();
+	EXPECT_TRUE(shell->wait_for("one:2:")) << seen();
+	ASSERT_TRUE(run("print -l 1 2 | while read n; do (( s += (n*(n+1)) )); t=$(( (n+1)*(n+2) )); done; "
+	                "echo two:$s:$t:")) << seen();
+	EXPECT_TRUE(shell->wait_for("two:8:12:")) << seen();
+	ASSERT_TRUE(run("echo a.txt | { read x; case $x in (*.txt|e*) y=\"see (e) it's\"; esac }; echo three:$y:"))
+		<< seen();
+	EXPECT_TRUE(shell->wait_for("three:see (e) it's:")) << seen();
+	// And these do hold code: a process, as before.
+	ASSERT_TRUE(run("x=0; : >~/f1; echo a | { read x; y=(~/f*(e:true:)) }; echo four:$x:")) << seen();
+	EXPECT_TRUE(shell->wait_for("four:0:")) << seen();
+	ASSERT_TRUE(run("setopt promptsubst; echo a | { read x; print -P $x }; echo five:$x:")) << seen();
+	EXPECT_TRUE(shell->wait_for("five:0:")) << seen();
+}
+
+TEST_P(UiPtyJobs, ACommandSubstitutionTheScanCannotSeeHasTheTerminal) {
+	// A glob with code in a value. The body reads the terminal, and hears its keys.
+	ASSERT_TRUE(run(": >~/f1; g='~/f1(e:gg:)'; gg() { v=$(/bin/sh -c 'echo up-$((1 + 1)) >&2; read q </dev/tty; "
+	                "echo $q') }")) << seen();
+	std::size_t up = 0;
+	for (const std::string& producer : {std::string{"/bin/echo a"}, std::string{"/bin/sh -c 'echo a; read q </dev/tty; echo $q'"}}) {
+		// The producer that reads it too gets the line after.
+		const std::string line = producer + " | { read x; : ${~g}; read z }; echo got:$x:$v:$z:\r";
+		shell->type(line);
+		ASSERT_TRUE(shell->wait_until_up(++up)) << seen();
+		shell->type("l\r");
+		if (up == 3)
+			shell->type("m\r");
+		ASSERT_TRUE(shell->wait_for(up == 1 ? "got:a:l::" : "got:a:l:m:") && prompt()) << seen();
+		shell->type(line);
+		ASSERT_TRUE(shell->wait_until_up(++up)) << seen();
+		shell->type("\x03");
+		ASSERT_TRUE(run("echo \"st:$?:\"")) << seen();
+		EXPECT_TRUE(shell->wait_for("st:130:", up / 2)) << seen();
+	}
+}
+
+TEST_P(UiPtyJobs, AProgramTheScanCannotSeeStopsAndGivesThePromptBack) {
+	ASSERT_TRUE(run(": >~/f1; g='~/f1(e:gg:)'; gg() { /bin/sh -c 'echo up-$((1 + 1)) >&2; read q </dev/tty; "
+	                "echo p:$q:' }")) << seen();
+	shell->type("/bin/sh -c 'echo a; exec sleep 1000' | { read x; : ${~g}; echo wr$((1 + 1))ong }; echo wr$((1 + 1))ong\r");
+	ASSERT_TRUE(shell->wait_until_up() && shell->wait_until_running("sleep")) << seen();
+	shell->type("\x1a");
+	// The program is a job, and the producers are another.
+	ASSERT_TRUE(shell->wait_for("lesh: suspended", 2) && run("echo st:$?:")) << seen();
+	EXPECT_TRUE(shell->wait_for("st:" + std::to_string(128 + SIGTSTP) + ":")) << seen();
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+	shell->type("fg %1\r");
+	ASSERT_TRUE(shell->wait_for("[1]  - continued")) << seen();
+	shell->type("l\r");
+	EXPECT_TRUE(shell->wait_for("p:l:") && prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, ControlZInAHooksLastStageAfterItsProducers) {
+	// No line is open there, and the shell itself has the terminal.
+	// The stage says in-2 once the shell has it back.
+	ASSERT_TRUE(run("precmd() { [[ -n $go ]] || return; go=; /bin/echo h | { read h; read none; echo in-$((1 + 1)); "
+	                "while [[ ! -e ~/gate ]]; do :; done; echo end:$h: } }")) << seen();
+	shell->type("go=1\r");
+	ASSERT_TRUE(shell->wait_for("in-2")) << seen();
+	shell->type("\x1a");
+	ASSERT_TRUE(shell->wait_for("lesh: suspended") && prompt()) << seen();
+	EXPECT_EQ(shell->count_of("end:h:"), 0u) << seen();
+	ASSERT_TRUE(run(": >~/gate")) << seen();
+	shell->type("fg\r");
+	EXPECT_TRUE(shell->wait_for("end:h:") && prompt()) << seen();
+}
+
 TEST_P(UiPtyJobs, TheLastStageStaysAProcessWhereItIsNotPlain) {
 	// `exec cmd`, unlike zsh: nobody means to close the terminal with a pipeline.
 	ASSERT_TRUE(run("/bin/echo a | exec cat; echo one-$((1 + 1))")) << seen();

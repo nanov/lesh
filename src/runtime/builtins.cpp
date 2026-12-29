@@ -4178,29 +4178,35 @@ byte_read answer_signals(shell_state& state, wait_answer answer) {
 	                                                   : byte_read::left;
 }
 
-// How many bytes of its pipe the last stage at a prompt (#523) may read without
-// asking whether one is there: `| while read l` asked before each byte. A count
-// that is too high, because someone else read them, costs the host its turn while
-// the shell waits in read(2), which a signal cuts all the same.
-class bytes_ahead {
-public:
-	[[nodiscard]] bool take(int fd) noexcept {
-		if (_left == 0 || fd != _fd)
+// What the last stage at a prompt (#523) knows of its standard input, so that
+// `| while read l` asks nothing for each line or byte. Good while no standard
+// stream moves: `read y </dev/tty` puts the terminal there.
+//
+// `left` is how many bytes may be read without asking whether one is there. When
+// it is too high, because someone else read them, the host has no turn while the
+// shell waits in read(2), which a signal cuts all the same.
+struct stage_input {
+	uint64_t generation = 0;
+	int left = 0;
+	bool terminal = false;
+
+	[[nodiscard]] bool knows(const shell_state& state, int fd) const noexcept {
+		return fd == STDIN_FILENO && generation == state.context_generation();
+	}
+	[[nodiscard]] bool take(const shell_state& state, int fd) noexcept {
+		if (left == 0 || !knows(state, fd))
 			return false;
-		--_left;
+		--left;
 		return true;
 	}
-	void count(int fd) noexcept {
+	// One of them is about to be read.
+	void count(const shell_state& state, int fd) noexcept {
 		int there = 0;
-		_left = ::ioctl(fd, FIONREAD, &there) == 0 && there > 1 && ::isatty(fd) == 0 ? there - 1 : 0;
-		_fd = fd;
+		if (knows(state, fd) && !terminal)
+			left = ::ioctl(fd, FIONREAD, &there) == 0 && there > 1 ? there - 1 : 0;
 	}
-
-private:
-	int _fd = -1;
-	int _left = 0;
 };
-bytes_ahead g_ahead;
+stage_input g_stage_input;
 
 [[gnu::noinline]] byte_read read_byte_answering(shell_state& state, int fd, char& c) {
 	for (;;) {
@@ -4210,14 +4216,14 @@ bytes_ahead g_ahead;
 		interruptible_wait wait{fd};
 		if (answer_to_signals(state) != wait_answer::none)
 			continue;
-		if (g_stage_watch == 0 || !g_ahead.take(fd)) {
+		if (g_stage_watch == 0 || !g_stage_input.take(state, fd)) {
 			state.cooperation().await_readable(fd);
 			if (wait.cut())
 				continue;
 			if (answer_to_signals(state) != wait_answer::none)
 				continue;
 			if (g_stage_watch != 0)
-				g_ahead.count(fd);
+				g_stage_input.count(state, fd);
 		}
 		before_blocking();
 		const ssize_t n = ::read(fd, &c, 1);
@@ -4232,6 +4238,16 @@ bytes_ahead g_ahead;
 	}
 }
 } // namespace
+
+bool stage_fd_is_terminal(const shell_state& state, int fd) noexcept {
+	if (!g_stage_input.knows(state, fd)) {
+		const bool terminal = ::isatty(fd) != 0;
+		if (fd != STDIN_FILENO)
+			return terminal;
+		g_stage_input = {state.context_generation(), 0, terminal};
+	}
+	return g_stage_input.terminal;
+}
 
 byte_read read_byte(shell_state& state, int fd, char& c) {
 	if (g_caught != 0 || g_any_pending != 0) [[unlikely]]

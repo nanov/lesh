@@ -234,30 +234,6 @@ void note_stage_news() noexcept {
 	}
 }
 
-stage_watch::stage_watch() noexcept : _outer(g_stage_watch) {
-	static bool filled = false;
-	if (!std::exchange(filled, true))
-		fill_the_handlers_calls();
-	_bit = (g_caught & caught_bit(SIGCHLD)) == 0;
-	g_caught |= caught_bit(SIGCHLD);
-	g_stage_watch = 1;
-	// What ended before the watch began has sent its signal already.
-	g_stage_news = 1;
-	g_any_pending = 1;
-}
-
-void stage_watch::stop() noexcept {
-	if (!std::exchange(_on, false))
-		return;
-	g_stage_watch = _outer;
-	if (_bit)
-		g_caught &= ~caught_bit(SIGCHLD);
-	// The outer stage's may have come meanwhile.
-	g_stage_news = _outer;
-	if (_outer != 0)
-		g_any_pending = 1;
-}
-
 bool take_key_stop() noexcept { return std::exchange(g_key_stop, 0) != 0; }
 bool take_key_quit() noexcept { return std::exchange(g_key_quit, 0) != 0; }
 
@@ -486,7 +462,8 @@ extern "C" void relay_or_die(int signo, siginfo_t* info, void*) {
 // the line. With neither it is ignored, and so it is in a fork that is no
 // foreground job: `cmd &` before its own group.
 void relay_key(int signo, const siginfo_t* info, volatile sig_atomic_t& held) noexcept {
-	if (g_relay_holds == 0 && (g_line_open == 0 || ::getpid() != g_handlers_of))
+	if (g_relay_holds == 0 &&
+	    ((g_line_open == 0 && g_stage_watch == 0) || ::getpid() != g_handlers_of))
 		return;
 	const int saved = errno;
 	if (!default_in_fork(signo) &&
@@ -1672,6 +1649,37 @@ void (*recorder_behind(const struct sigaction& current) noexcept)(int) {
 	return (current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == record_interrupt
 	           ? record_signal
 	           : nullptr;
+}
+
+stage_watch::stage_watch(const signal_state& signals) noexcept : _outer(g_stage_watch) {
+	static bool filled = false;
+	if (!std::exchange(filled, true))
+		fill_the_handlers_calls();
+	_bit = (g_caught & caught_bit(SIGCHLD)) == 0;
+	g_caught |= caught_bit(SIGCHLD);
+	g_stage_watch = 1;
+	// The keys come to the shell once the producers are over, and no relay is on.
+	if (g_relay_stops == 0 && signals.disposition_of(SIGTSTP) == disposition::default_action)
+		_stops = catch_stops(&_stop_was);
+	// What ended before the watch began has sent its signal already.
+	g_stage_news = 1;
+	g_any_pending = 1;
+}
+
+void stage_watch::stop() noexcept {
+	if (!std::exchange(_on, false))
+		return;
+	g_stage_watch = _outer;
+	if (_stops && g_relay_stops != 0) {
+		g_relay_stops = 0;
+		(void)::sigaction(SIGTSTP, &_stop_was, nullptr);
+	}
+	if (_bit)
+		g_caught &= ~caught_bit(SIGCHLD);
+	// The outer stage's may have come meanwhile.
+	g_stage_news = _outer;
+	if (_outer != 0)
+		g_any_pending = 1;
 }
 
 void keyboard_relay::begin(const signal_state& signals, int tty) noexcept {

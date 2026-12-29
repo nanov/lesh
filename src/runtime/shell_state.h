@@ -2715,6 +2715,8 @@ public:
 	}
 	// One more change for the next call to see.
 	void note_context_change() noexcept { ++_context_generation; }
+	// Moves with every move of fd 0, 1 or 2, among others.
+	[[nodiscard]] uint64_t context_generation() const noexcept { return _context_generation; }
 	// WHAT THE TERMINAL SAID (#410): the interactive session's probe names the
 	// host (a LESH_HOST_*) and whether it draws 24-bit colour. Until then the
 	// context reads the environment, as every non-interactive shell does.

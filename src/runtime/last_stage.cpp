@@ -48,6 +48,7 @@ using syntax::tree;
 
 // What a wait answers for a child the kernel no longer knows.
 constexpr int kNoChild = 127 << 8;
+constexpr auto kPromptSubst = static_cast<size_t>(zsh_opt::row("promptsubst"));
 
 // The builtins that start no process, run no code and leave the jobs alone.
 // Sorted. `eval`, `.`, `trap`, `wait` and `fg` are not among them.
@@ -56,19 +57,71 @@ constexpr std::string_view kPlain[] = {
 	"echo",     "exit",    "export",    "false",     "float",  "getopts",  "integer",  "let",
 	"local",    "popd",    "print",     "printf",    "pushd",  "pwd",      "read",     "readonly",
 	"return",   "set",     "setopt",    "shift",     "test",   "true",     "typeset",  "umask",
-	"unalias",  "unset",   "unsetopt",  "vared",     "zstyle",
+	"unalias",  "unset",   "unsetopt",  "vared",
 };
 static_assert(std::is_sorted(std::begin(kPlain), std::end(kPlain)));
 
-// Whether expanding `text` can run nothing: no `$( )`, no backquote, no process
-// substitution, and no `${(e)x}`, which expands a value.
-[[nodiscard]] bool expands_without_commands(std::string_view text) noexcept {
-	for (size_t i = 0; i < text.size(); ++i) {
+// Whether expanding `text` can run nothing that the text itself shows: no `$( )`,
+// no backquote, no process substitution, no `${(e)x}` or `${(%)x}`, which expand a
+// value, and no glob qualifier with code (`*(e:cmd:)`, `*(+f)`). `calls`: the shell
+// has math functions of its own, which `$(( ))` may call.
+// `depth`: how many parentheses of arithmetic it begins in.
+[[nodiscard]] bool expands_without_commands(std::string_view text, bool calls,
+                                            uint32_t depth = 0) noexcept {
+	bool quoted = false;   // in "..."
+	uint32_t braces = 0;   // in ${ }, where a quote says nothing here
+	char before = '\0';
+	for (size_t i = 0; i < text.size(); before = text[i++]) {
 		const std::string_view rest = text.substr(i);
-		if (rest[0] == '`' || rest.starts_with("<(") || rest.starts_with(">(") ||
-		    rest.starts_with("=(") || (rest.starts_with("$(") && !rest.starts_with("$((")))
+		const char c = rest[0];
+		if (c == '\\') {
+			++i;
+			if (i == text.size())
+				break;
+			continue;
+		}
+		if (c == '`')
 			return false;
-		if (rest.starts_with("${(") && rest.substr(0, rest.find(')')).find('e') != rest.npos)
+		if (rest.starts_with("$((")) {
+			if (calls)
+				return false;
+			i += 2;
+			depth += 2;
+			continue;
+		}
+		if (rest.starts_with("$("))
+			return false;
+		if (rest.starts_with("${")) {
+			++braces;
+			if (rest.starts_with("${(") &&
+			    rest.substr(0, rest.find(')')).find_first_of("e%") != std::string_view::npos)
+				return false;
+			++i;
+			continue;
+		}
+		if (c == '}' && braces != 0)
+			--braces;
+		if (depth != 0) {  // no word, and so no glob
+			depth += c == '(' ? 1 : c == ')' ? -1 : 0;
+			continue;
+		}
+		if (c == '"' && braces == 0)
+			quoted = !quoted;
+		if (quoted)
+			continue;
+		if (c == '\'' && braces == 0) {
+			const size_t end = text.find('\'', i + 1);
+			i = end == std::string_view::npos ? text.size() - 1 : end;
+			continue;
+		}
+		if (rest.starts_with("<(") || rest.starts_with(">("))
+			return false;
+		// `=(cmd)` begins a word, and `a=(x)` does not.
+		const bool begins = before == '\0' || std::string_view{" \t\n(="}.find(before) != std::string_view::npos;
+		if (begins && rest.starts_with("=("))
+			return false;
+		if (c == '(' && braces == 0 && !begins && before != '[' && before != '|' &&
+		    rest.substr(0, rest.rfind(')')).find_first_of("e+") != std::string_view::npos)
 			return false;
 	}
 	return true;
@@ -108,8 +161,16 @@ bool tree_walking_executor::stage_runs_at_prompt(const tree& t, node_index stage
 	       !reads_more_than_the_pipe(t, stage);
 }
 
+// WHAT THE TEXT DOES NOT SHOW may still run a program in the stage: a value that is
+// a glob with code (`${~x}`), an array subscript with one, a trap's commands. It
+// runs as in any command of the shell. A `$( )` has the terminal for its length
+// (stage_lease), and a program its own group and the terminal: both can read it, and
+// a Ctrl-C ends the stage and the producers with 130. A Ctrl-Z in a `$( )` is
+// answered when that is over, as a prompt's `$( )` never stops. One in a program
+// stops the program with the rest of the line, and the producers as a second job.
 bool tree_walking_executor::stage_is_plain(const tree& t, node_index n) const {
 	const node& self = t[n];
+	const bool calls = (_state.recorded_mode() & arith_calls) != 0;
 	switch (self.kind) {
 		case node_kind::simple_command: return stage_command_is_plain(t, n);
 		case node_kind::word:
@@ -117,11 +178,13 @@ bool tree_walking_executor::stage_is_plain(const tree& t, node_index n) const {
 		case node_kind::extended_assignment:
 		case node_kind::redirect:
 		case node_kind::arith_command:
-			if (!expands_without_commands(t.text_of(self)))
+			if ((self.kind == node_kind::arith_command && calls) ||
+			    !expands_without_commands(t.text_of(self), calls,
+			                              self.kind == node_kind::arith_command ? 1 : 0))
 				return false;
 			break;
 		case node_kind::for_arith:
-			if (!expands_without_commands(t.text_of_token(t.token_at(self.first_token + 1))))
+			if (calls || !expands_without_commands(t.text_of_token(t.token_at(self.first_token + 1)), calls, 1))
 				return false;
 			break;
 		case node_kind::compound_list:
@@ -158,12 +221,18 @@ bool tree_walking_executor::stage_command_is_plain(const tree& t, node_index n) 
 	const node& self = t[n];
 	uint32_t redirections = 0;
 	enum class at : uint8_t { name, after_builtin, words, no_words } where = at::name;
+	bool prints = false;  // `print`, under promptsubst
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node_index child = t.child_of(self, i);
 		const node& one = t[child];
 		if (one.kind != node_kind::word || where == at::words) {
 			redirections += one.kind == node_kind::redirect ? 1 : 0;
 			if (redirections > 1 || !stage_is_plain(t, child))
+				return false;
+			// `print -P $v` runs the `$( )` in it.
+			if (const std::string_view word = t.text_of(one);
+			    prints && one.kind == node_kind::word && word.starts_with('-') &&
+			    word.find('P') != std::string_view::npos)
 				return false;
 			continue;
 		}
@@ -194,6 +263,14 @@ bool tree_walking_executor::stage_command_is_plain(const tree& t, node_index n) 
 		if ((name == "cd" || name == "chdir" || name == "pushd" || name == "popd") &&
 		    _state.has_hook(shell_state::hook_function::chpwd))
 			return false;
+		// So do the prompts of `vared`.
+		if (_state.zsh_option_on(kPromptSubst)) [[unlikely]] {
+			if (name == "vared")
+				return false;
+			prints = name == "print";
+		}
+		if (name == "let" && (_state.recorded_mode() & arith_calls) != 0)
+			return false;
 		where = at::words;
 	}
 	return true;
@@ -206,7 +283,7 @@ int tree_walking_executor::run_last_stage_at_prompt(stage_job& job, node_index s
 	_stage_job = &job;
 	int status = 0;
 	{
-		stage_watch watch;
+		stage_watch watch{_state.signals()};
 		status = run_last_stage_in_shell(*job.t, stage, input_fd, stage_place::shell);
 	}
 	_stage_job = job.outer;
@@ -237,6 +314,10 @@ int tree_walking_executor::run_last_stage_at_prompt(stage_job& job, node_index s
 		if (!job.interrupted && job.left != 0)
 			(void)::kill(-job.group, SIGINT);
 	}
+	// A program of the stage stopped, a job of its own: the prompt does not wait
+	// for the producers, which stop as well.
+	if (_flow == control_flow::interrupted && _abandoned_with == 128 + SIGTSTP && job.left != 0)
+		(void)::kill(-job.group, SIGTSTP);
 	return status;
 }
 
@@ -421,6 +502,10 @@ void tree_walking_executor::give_stage_terminal_back() {
 // trap's command for its length. One that wanted it meanwhile has stopped: known
 // already, or news.
 void tree_walking_executor::return_stage_terminal(stage_job& job) noexcept {
+	// A Ctrl-C that came to the shell is theirs first: one that goes on to read
+	// before it dies takes what was typed after the key.
+	if (_state.signals().pending(SIGINT) && !std::exchange(job.interrupted, true))
+		(void)::kill(-job.group, SIGINT);
 	(void)::tcsetpgrp(_state.tty_fd(), job.group);
 	bool wanted = false;
 	for (size_t i = 0; i < job.pids.size(); ++i)
