@@ -429,6 +429,8 @@ void signal_hub::deliver(int signo) noexcept {
 		_resizes = _resizes + 1;
 	} else if (signo > 0 && signo < kMaxTrackedSignal) {
 		_pending[signo] = 1;
+		if (signo == SIGINT)
+			_interrupted_read = _reading;
 	}
 	poke();
 	if (signo == SIGCHLD)
@@ -1770,16 +1772,13 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 	// A CTRL-C BEFORE THE READ IS A CTRL-C BEFORE THE KEYS (#483): the driver
 	// threw the unread input away with it, so all that is there now was typed
 	// behind it, and the event goes first. `foo`, Ctrl-C, `ls` Enter in one turn
-	// ran `ls` and interrupted it. One that arrives during the read is behind the
-	// keys, as `drain_signal_topic` puts it: an Enter among them runs its command
-	// and the interrupt is that command's.
+	// ran `ls` and interrupted it. One that arrives during the read has its place
+	// from `read_keys`; behind an Enter it is that command's.
 	if (_signals != nullptr && _signals->take(SIGINT)) {
-		if (_picking) {
-			// The keys are for whoever reads after the pick.
-			interrupt_the_pick();
+		interrupt_among_keys(now);
+		// The keys are for whoever reads after the pick.
+		if (_picking)
 			return;
-		}
-		_events.push_back(leshper::signal_event{SIGINT});
 	}
 
 	const std::size_t from = _events.size();
@@ -1863,9 +1862,27 @@ bool event_loop::read_keys(leshper::input_instant now) {
 	const bool says_empty = _options.manage_terminal && _terminal.raw() && _terminal.is_terminal();
 	for (std::size_t total = 0;;) {
 		const bool pasting = _decoder.pasting();
+		// A CTRL-C AMONG THE KEYS (#544) stands where it was typed: behind what is
+		// read, which it cancels, and before what the queue has now, which was typed
+		// after it. Read on, `f`, Ctrl-C, `ls` Enter ran `fls` and interrupted it.
+		// Not behind an Enter, which ends the read: that interrupt is the command's.
+		// From `begin_read` on one is noted, so none falls between the look and the read.
+		if (_signals != nullptr) {
+			_signals->begin_read();
+			if (!pasting && _signals->take(SIGINT)) [[unlikely]] {
+				(void)_signals->end_read();
+				interrupt_among_keys(now);
+				return false;
+			}
+		}
 		char chunk[leshper::input_decoder::most_paste_bytes];
 		const ssize_t n = ::read(_fds.input, chunk, pasting ? _decoder.paste_bytes_wanted() : 1);
+		bool interrupted = _signals != nullptr && _signals->end_read();
 		if (n > 0) {
+			// And one that came as late as this read, before the key.
+			interrupted = interrupted && !pasting && _signals->take(SIGINT);
+			if (interrupted) [[unlikely]]
+				interrupt_among_keys(now);
 			_tty_recoveries = 0;
 			total += static_cast<std::size_t>(n);
 			_terminal.note_read(static_cast<std::size_t>(n));
@@ -1873,7 +1890,7 @@ bool event_loop::read_keys(leshper::input_instant now) {
 			_decoder.feed(std::string_view{chunk, static_cast<std::size_t>(n)}, now, _events);
 			if (!pasting && chunk[0] == '\r' && _phase == phase::editing && !_picking)
 				_terminal.pause_keyboard();
-			if (total >= _options.readahead_limit
+			if (interrupted || total >= _options.readahead_limit
 			    || (_events.size() != before && !edits_only(_events.back())))
 				return false;
 			if (says_empty)
@@ -2045,6 +2062,20 @@ bool event_loop::trap_owed() const {
 
 bool event_loop::interrupt_owed() const {
 	return _shell_knowledge == nullptr || _shell_knowledge->interrupt_pending();
+}
+
+void event_loop::interrupt_among_keys(leshper::input_instant now) {
+	if (_picking) {
+		interrupt_the_pick();
+		return;
+	}
+	// A SEQUENCE THAT HAD BEGUN ENDS HERE (#544): the flush took what was missing,
+	// and it would take that from the keys behind. An Esc was the key.
+	if (!_decoder.pasting()) {
+		_decoder.expire(now + std::chrono::hours{1}, _events);
+		_decoder.reset();
+	}
+	_events.push_back(leshper::signal_event{SIGINT});
 }
 
 void event_loop::interrupt_the_pick() noexcept {
@@ -2415,6 +2446,9 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	    && !_options.interrupt_action.empty()
 	    && (interrupt_owed() || _hook_interrupted)) {
 		_hook_interrupted = false;
+		// Ctrl-X, Ctrl-C and `echo` was `cho`: the binding begun is the old line's (#544).
+		_state.keymaps.clear_hold();
+		_state.keymaps.clear_count();
 		leshper::editing_context& context = context_of(_state);
 		leshper::action_result what =
 			context.loop().invoke(_state, _options.interrupt_action, leshper::invocation{});

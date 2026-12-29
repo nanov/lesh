@@ -1125,6 +1125,59 @@ TEST(UiLoopSignals, ASigintRunsTheInterruptActionOnlyWhileTheShellStillOwesIt) {
 	}
 }
 
+TEST(UiLoopSignals, AnInterruptAmongTheKeysStandsWhereItWasTyped) {
+	// #544. What is read later was typed behind the Ctrl-C: with all of it read
+	// first, `f`, Ctrl-C, `ls` Enter was the line `fls`, and the interrupt its own.
+	constexpr int kKeys = 4000;
+	int left = 0;
+	for (int round = 0; left < 3 && round < 1000; ++round) {
+		fake_tty tty;
+		event_loop loop{tty.fds(), pipe_options()};
+		loop.enter_read();
+		tty.type(std::string(kKeys, 'a'));
+		const auto unread = [&tty] {
+			int n = 0;
+			(void)::ioctl(tty.fds().input, FIONREAD, &n);
+			return n;
+		};
+		std::thread presser{[&] {
+			while (unread() == kKeys) {}
+			loop.signals().deliver(SIGINT);
+			left = unread();
+		}};
+		const turn_result result = loop.turn(1000);
+		presser.join();
+		// The byte being read as the signal comes is on neither side.
+		if (left >= 3) {
+			EXPECT_LE(result.events, static_cast<std::size_t>(kKeys - left + 2)) << "left " << left;
+			EXPECT_EQ(buffer_of(loop).size(), result.events - 1);
+		}
+		loop.leave_read();
+	}
+	EXPECT_GE(left, 3) << "no signal came during a read";
+}
+
+TEST(UiLoopSignals, AnInterruptEndsASequenceThatHadBegun) {
+	// #544. The flush took the rest of it: `ls` typed next must not be that rest.
+	for (const std::string_view begun : {"\x1b[", "\x1b[1;5", "\x1bO", "\xe2\x82", "\x18", "\x1b" "5"}) {
+		fake_tty tty;
+		loop_options options = pipe_options();
+		options.interrupt_action = "count_interrupts";
+		event_loop loop{tty.fds(), options};
+		ASSERT_EQ(lesh_action_register(&context_of(loop.editor()).actions(), "count_interrupts",
+		                               &counting_action, nullptr),
+		          LESH_OK);
+		loop.enter_read();
+		tty.type(begun);
+		loop.turn(0);
+		loop.signals().deliver(SIGINT);
+		tty.type("ls");
+		const turn_result result = loop.turn(50);
+		EXPECT_GE(result.events, 3u);
+		EXPECT_TRUE(buffer_of(loop).ends_with("ls")) << ::testing::PrintToString(begun) << ": " << buffer_of(loop);
+	}
+}
+
 TEST(UiLoopQuiesce, ASignalArrivingDuringExecutionIsNotLost) {
 	// #201 moved the mechanism and kept the fact. The loop used to be blocked in a
 	// second poll over the `shell` and `signal` topics for the whole execution and

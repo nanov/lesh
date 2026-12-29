@@ -325,6 +325,17 @@ public:
 	std::size_t drain(tl::vector<int>& out) noexcept;
 	// Whether `signo` is waiting, and it no longer is. One load when it is not.
 	bool take(int signo) noexcept;
+	// AROUND A READ OF THE KEYS (#544). `end_read`: whether a Ctrl-C came during it, and
+	// so before the key it gave: the driver throws away what is unread, so a key behind
+	// it is all that the read can have found. Two stores and a load.
+	void begin_read() noexcept {
+		_interrupted_read = 0;
+		_reading = 1;
+	}
+	[[nodiscard]] bool end_read() noexcept {
+		_reading = 0;
+		return _interrupted_read != 0;
+	}
 
 private:
 	// The body `install` and `reassert` share: ask the kernel, then catch,
@@ -340,6 +351,8 @@ private:
 	// same reason `runtime/signals.h`'s is.
 	volatile sig_atomic_t _pending[kMaxTrackedSignal]{};
 	volatile sig_atomic_t _resizes = 0;
+	volatile sig_atomic_t _reading = 0;
+	volatile sig_atomic_t _interrupted_read = 0;
 
 	// What was installed before us the FIRST time we took this signal, put back
 	// by `uninstall` and read by nothing else.
@@ -1377,6 +1390,8 @@ private:
 	// A trap to run at the prompt, now.
 	[[nodiscard]] bool trap_owed() const;
 	[[nodiscard]] bool interrupt_owed() const;
+	// Puts a SIGINT among `_events`, behind the keys read before it.
+	void interrupt_among_keys(leshper::input_instant now);
 	// A SIGINT behind the keys in hand: the pick is over, and they are nobody's.
 	void interrupt_the_pick() noexcept;
 	// Takes the Ctrl-Z out of keys nobody can put back, for the job (#483).
