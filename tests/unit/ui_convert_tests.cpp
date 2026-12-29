@@ -569,7 +569,7 @@ TEST_F(UiConvert, NothingCrossesALineItCouldDependOn) {
 	round_trip("disable alias\nalias a=1\nB=1\n");
 	round_trip("trap 'N=$((N+1))' DEBUG\nA=1\nB=2\ntrap - DEBUG\nC=3\n");
 	round_trip("TRAPZERR() { E=1; }\nA=1\nfalse\n");
-	round_trip("A=1; f() { :; }; B=2\nalias a=1; alias b=2\nA=1 && B=2\nC=3 &\n");
+	round_trip("A=1; f() { :; }; B=2\nalias a=1; alias b=2\nA=1 && B=2\n{ C=3; } &\n");
 	round_trip("autoload -Uz add-zsh-hook compinit\ncompinit -u -d ~/dump\ncompdef g=git\nalias g=git\n");
 	round_trip("zstyle ':completion:*' menu select\nzstyle ':x' y a b\nzstyle -d ':x' y\nA=1\n");
 }
