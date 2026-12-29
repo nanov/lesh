@@ -4531,6 +4531,49 @@ TEST_P(UiPtyJobs, AnExecOfTheInputLeavesTheEditorItsTerminal) {
 	ASSERT_TRUE(prompt()) << seen();
 }
 
+// #528: macOS does not poll `/dev/tty`, which is this shell's whole input.
+TEST_P(UiPtyJobs, AShellStartedOnDevTtyReadsItsLines) {
+	const std::string lesh = "'" + std::filesystem::absolute(LESH_BINARY).string() + "'";
+	for (const std::string& line : {lesh + " </dev/tty", lesh + " </dev/tty >/dev/tty 2>&1"}) {
+		shell->type(line + "\r");
+		ASSERT_TRUE(shell->wait_for(kPrompt, shell->count_of(kPrompt) + 1)) << seen();
+		ASSERT_TRUE(run("echo level-$SHLVL")) << line << seen();
+		const std::size_t got = shell->count_of("got-typed-") + 1;
+		// Not ahead of the `read`: a new shell may take a line with the terminal's
+		// first answers (settle_keyboard_query).
+		shell->type("echo go-$((1 + 1)); read a; echo got-$a-\r");
+		ASSERT_TRUE(shell->wait_for("go-2", got)) << line << seen();
+		shell->type("typed\r");
+		ASSERT_TRUE(shell->wait_for("got-typed-", got) && prompt()) << line << seen();
+		ASSERT_TRUE(stop(std::string{kReader})) << line << seen();
+		ASSERT_TRUE(run("kill %1; wait; true")) << line << seen();
+		ASSERT_TRUE(run("exit")) << line << seen();
+	}
+}
+
+#if defined(__APPLE__)
+// #528: a `read` that waits on `/dev/tty` sleeps, though macOS does not poll it.
+TEST_P(UiPtyJobs, AReadOfDevTtyWaitsWithoutTurning) {
+	const auto spent = [&] {
+		const std::string command = "ps -o time= -p " + std::to_string(shell->child());
+		double minutes = 0, seconds = 0;
+		if (FILE* const out = ::popen(command.c_str(), "r")) {
+			EXPECT_EQ(std::fscanf(out, "%lf:%lf", &minutes, &seconds), 2);
+			::pclose(out);
+		}
+		return minutes * 60 + seconds;
+	};
+	shell->type("echo go-$((1 + 1)); read a </dev/tty; echo got-$a-\r");
+	ASSERT_TRUE(shell->wait_for("go-2")) << seen();
+	const double before = spent();
+	shell->drain_for(std::chrono::milliseconds{1000});
+	EXPECT_LT(spent() - before, 0.3);
+	shell->type("typed\r");
+	EXPECT_TRUE(shell->wait_for("got-typed-")) << seen();
+	ASSERT_TRUE(prompt()) << seen();
+}
+#endif
+
 // #526: neither a report to the terminal nor the prompt goes where a command's
 // output does.
 TEST_P(UiPtyJobs, WhatIsWrittenForTheTerminalStaysOutOfRedirectedOutput) {

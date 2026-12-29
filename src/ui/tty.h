@@ -105,6 +105,13 @@
 
 namespace lesh::ui {
 
+// Whether `fd` is `/dev/tty` itself and not the device behind it.
+[[nodiscard]] bool is_dev_tty(int fd) noexcept;
+
+// Puts the process's terminal, opened by its own name, in the place of `fd`, which is
+// `/dev/tty`. Nothing for any other `fd`, or without a terminal; macOS only.
+void reopen_as_real_terminal(int fd) noexcept;
+
 // What a `tcsetpgrp` attempt meant. fish's four cases, plus the two errnos that
 // are about the descriptor rather than about the group.
 //

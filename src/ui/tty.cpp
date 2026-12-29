@@ -1,6 +1,7 @@
 #include "ui/tty.h"
 
 #include "runtime/signals.h"
+#include "substrate/lazy_symbol.h"
 
 #include <cerrno>
 #include <cstring>
@@ -13,6 +14,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 namespace lesh::ui {
 namespace {
@@ -351,6 +355,42 @@ bool terminal::queue_may_wrap() noexcept {
 int terminal::suspend_key() const noexcept {
 	const cc_t key = _original.c_cc[VSUSP];
 	return _saved && (_original.c_lflag & ISIG) != 0 && key != _POSIX_VDISABLE ? key : -1;
+}
+
+bool is_dev_tty(int fd) noexcept {
+	struct stat own{};
+	struct stat alias{};
+	return ::fstat(fd, &own) == 0 && ::stat("/dev/tty", &alias) == 0 && S_ISCHR(own.st_mode)
+	       && own.st_rdev == alias.st_rdev;
+}
+
+void reopen_as_real_terminal([[maybe_unused]] int fd) noexcept {
+#ifdef __APPLE__
+	if (!is_dev_tty(fd))
+		return;
+	// Looked up here: an import would cost every start (tools/dynamic_surface.py).
+	using sysctl_fn = int (*)(int*, unsigned int, void*, std::size_t*, void*, std::size_t);
+	using devname_fn = char* (*)(dev_t, mode_t);
+	const auto ask = reinterpret_cast<sysctl_fn>(lesh_lazy_symbol("sysctl"));
+	const auto name_of = reinterpret_cast<devname_fn>(lesh_lazy_symbol("devname"));
+	int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(::getpid())};
+	struct kinfo_proc self{};
+	std::size_t size = sizeof self;
+	if (ask == nullptr || name_of == nullptr || ask(mib, 4, &self, &size, nullptr, 0) != 0 || size == 0
+	    || self.kp_eproc.e_tdev == NODEV)
+		return;
+	const char* const name = name_of(self.kp_eproc.e_tdev, S_IFCHR);
+	if (name == nullptr)
+		return;
+	const tl::small_string path = tl::small_string{"/dev/"} + name;
+	const int real = ::open(path.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
+	if (real < 0)
+		return;
+	const int flags = ::fcntl(fd, F_GETFD);
+	if (::isatty(real) == 1 && ::dup2(real, fd) == fd && flags > 0)
+		(void)::fcntl(fd, F_SETFD, flags);
+	(void)::close(real);
+#endif
 }
 
 bool terminal::is_terminal() const noexcept { return _fd >= 0 && isatty(_fd) == 1; }

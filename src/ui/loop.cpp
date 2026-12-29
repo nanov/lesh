@@ -1446,10 +1446,12 @@ turn_result event_loop::turn(int timeout_ms) {
 	// THIS IS ALSO HOW THE TTY GETS BACK IN WHILE A COMMAND RUNS. The topic above
 	// is out during `executing` (#208) and `await_readable(0)` from the `read`
 	// builtin puts the same descriptor here instead - polled, never drained.
+	const int awaits_at = at;
 	for (std::size_t i = 0; i < _await_count; ++i)
 		for (const int fd : _awaits[i]->fds)
 			if (fd >= 0)
 				(void)poll_on(fd);
+	const int awaits_end = at;
 	// THE JOBS' PIPES (#261) - a `lesh.run`'s among them (#316) - polled and
 	// never drained here, in every phase: whatever the poll says, `service`
 	// below reads what is there and reaps what has ended, the SIGCHLD byte
@@ -1538,6 +1540,17 @@ turn_result event_loop::turn(int timeout_ms) {
 			_poll[static_cast<std::size_t>(i)].revents = 0;
 	}
 	result.timed_out = ready == 0;
+	// `/dev/tty` ITSELF AS THE INPUT, `lesh </dev/tty`: macOS does not poll it. The
+	// device behind it takes the descriptor's place, and the next turn sees the keys.
+	if (tty_at >= 0 && (_poll[static_cast<std::size_t>(tty_at)].revents & POLLNVAL) != 0) [[unlikely]]
+		reopen_as_real_terminal(_fds.input);
+	// And `read </dev/tty`: every poll would come back at once until the line is
+	// there. The keys are the ones of the editor's descriptor, polled instead.
+	for (int i = awaits_at; i < awaits_end; ++i)
+		if (const pollfd& one = _poll[static_cast<std::size_t>(i)];
+		    (one.revents & POLLNVAL) != 0 && is_dev_tty(one.fd)) [[unlikely]]
+			for (std::size_t each = 0; each < _await_count; ++each)
+				std::ranges::replace(_awaits[each]->fds, one.fd, _fds.input);
 
 	const leshper::input_instant now = clock::now();
 
