@@ -107,16 +107,6 @@ TEST(LazyLibsystem, HandlersFindTheirCallsFilled) {
 	for (const char* name : kSigpipe)
 		EXPECT_TRUE(filled(name)) << name;
 
-	// A trap's, which takes away what a wait waits for (#472).
-	constexpr const char* kTrap[] = {"close", "dup2", "fcntl", "open"};
-	for (const char* name : kTrap)
-		empty(name);
-	lesh::runtime::signal_state signals;
-	signals.set_trap(SIGUSR1, ":");
-	for (const char* name : kTrap)
-		EXPECT_TRUE(filled(name)) << name;
-	signals.reset(SIGUSR1);
-
 	constexpr const char* kPrompt[] = {"getpgrp",   "getpid",    "raise", "sigaction",
 	                                   "tcgetpgrp", "tcsetattr", "write"};
 	for (const char* first : {"tcgetattr", "pipe"}) {
@@ -135,6 +125,26 @@ TEST(LazyLibsystem, HandlersFindTheirCallsFilled) {
 		for (const char* name : kPrompt)
 			EXPECT_TRUE(filled(name)) << first << ": " << name;
 	}
+}
+
+// How many of the calls a trap's handler makes a new trap leaves unfilled.
+int unfilled_behind_a_trap() {
+	constexpr const char* kTrap[] = {"close", "dup2", "fcntl", "open"};
+	for (const char* name : kTrap)
+		empty(name);
+	lesh::runtime::signal_state signals;
+	signals.set_trap(SIGUSR1, ":");
+	int missing = 0;
+	for (const char* name : kTrap)
+		missing += filled(name) ? 0 : 1;
+	return missing;
+}
+
+// A trap's handler takes away what a wait waits for (#472). Its calls are filled once in
+// a process, before its first handler (#536), so this one asks in a process of its own.
+TEST(LazyLibsystem, ATrapsHandlerFindsItsCallsFilled) {
+	GTEST_FLAG_SET(death_test_style, "threadsafe");
+	EXPECT_EXIT(::_exit(unfilled_behind_a_trap()), ::testing::ExitedWithCode(0), "");
 }
 
 #endif
