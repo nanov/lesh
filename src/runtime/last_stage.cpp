@@ -183,6 +183,7 @@ bool tree_walking_executor::stage_is_plain(const tree& t, node_index n) const {
 	const node& self = t[n];
 	const bool calls = (_state.recorded_mode() & arith_calls) != 0;
 	switch (self.kind) {
+		case node_kind::pipeline: return true;  // asked when it runs
 		case node_kind::simple_command: return stage_command_is_plain(t, n);
 		case node_kind::word:
 		case node_kind::assignment:
@@ -440,10 +441,8 @@ void tree_walking_executor::look_at_stages() {
 	}
 	if (over)
 		reclaim_terminal();
-	if (interrupted) {
-		interrupt_noted();
+	if (interrupted)
 		note_interrupt_after_handoff(SIGINT);
-	}
 
 	const pid_t group = stage_group();
 	if (quit && !interrupted && in_the_stage() &&
@@ -497,65 +496,78 @@ int tree_walking_executor::look_at_producers() noexcept {
 // them is one typed before the command, and what it did to them is passed on to
 // the child (reap_in_stage).
 
-// THE WAIT FOR A CHILD WHILE PRODUCERS RUN. It ends as waitpid does, and looks
+// THE WAIT FOR CHILDREN WHILE PRODUCERS RUN. It ends as waitpid does, and looks
 // at the producers whenever something became of one:
 //
 //   - one that wanted the terminal while the shell had it goes on;
-//   - a key that ended or stopped one before the child was among them is the
-//     child's as well (kDying);
+//   - a key that ended or stopped one before the children were among them is the
+//     children's as well (kDying);
 //   - a stop where the shell cannot be left, in a trap or a `$( )`, is owed.
 //
-// For the child by its pid and not by the group: a program may have made its own.
-pid_t tree_walking_executor::reap_in_stage(pid_t pid, int flags, int* status) noexcept {
+// For the children by their pids and not by the group: the producers are in it,
+// and a program may have made its own.
+pid_t tree_walking_executor::reap_in_stage(std::span<const pid_t> pids, int flags,
+                                           int* status) noexcept {
 	const int until = WEXITED | ((flags & WUNTRACED) != 0 ? WSTOPPED : 0);
-	const int fd = live_stage() != nullptr && still_running(pid, until) ? exit_descriptor({&pid, 1})
-	                                                                    : -1;
-	if (fd < 0)
-		return reap_now(pid, flags, status);
-	pid_t got = 0;
 	const auto joined = tl::steady_clock::now();
 	bool first = true;
-	while (got == 0) {
+	for (;;) {
 		g_stage_news = 0;
 		if (const int key = look_at_producers(); key != 0 && (flags & WUNTRACED) != 0 &&
 		                                        (first || tl::steady_clock::now() - joined < kDying))
-			(void)::kill(pid, key);
+			for (const pid_t pid : pids)
+				(void)::kill(pid, key);
 		first = false;
 		const pid_t group = stage_group();
-		bool stopped = false;
-		for (const stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
-			for (size_t i = 0; at->cut_by != SIGTSTP && i < at->pids.size(); ++i)
-				stopped = stopped || (at->now[i] == job_phase::stopped &&
-				                      !stopped_by_the_terminal(at->ended[i]));
 		const bool stops = stage_can_stop();
-		if (group != 0 && stopped && !stops)
+		if (group != 0 && !stops && producer_stopped())
 			stop_later(group);
-		if (!still_running(pid, until) || hung_up()) {
-			got = reap_now(pid, flags, status);
-			if (got <= 0)
-				break;
-			if (WIFSTOPPED(*status) && group != 0 && ::getpgid(pid) == group &&
-			    (!stops || stopped_by_the_terminal(*status))) {
-				got = 0;
-				if (stops)
-					(void)::kill(-group, SIGCONT);
-				else
-					stop_later(group);
+		pid_t over = 0;
+		for (size_t i = 0; over == 0 && i < pids.size(); ++i)
+			over = still_running(pids[i], until) ? 0 : pids[i];
+		// With no producer left, a child's own end is all there is to wait for.
+		if (over == 0 && (hung_up() || (group == 0 && pids.size() == 1)))
+			over = pids[0];
+		if (over == 0) {
+			// Any other's SIGCHLD ends the wait as well.
+			const int fd = exit_descriptor({pids.data(), 1});
+			{
+				const interruptible_wait wait{fd};
+				if (fd >= 0 && g_stage_news == 0 && !hung_up()) {
+					before_blocking();
+					const int watched[] = {fd};
+					_state.cooperation().await_deadline(-1, watched);
+				}
 			}
-			continue;
+			if (fd >= 0)
+				::close(fd);
+			else if (still_running(pids[0], until))
+				over = pids[0];  // no descriptor to be had
+			if (over == 0)
+				continue;
 		}
-		const interruptible_wait wait{fd};
-		if (g_stage_news != 0 || hung_up())
-			continue;
-		before_blocking();
-		const int watched[] = {fd};
-		_state.cooperation().await_deadline(-1, watched);
+		const pid_t got = reap_now(over, flags, status);
+		if (got > 0 && WIFSTOPPED(*status) && group != 0 && ::getpgid(got) == group) {
+			if (!stops) {
+				stop_later(group);
+				continue;
+			}
+			if (stopped_by_the_terminal(*status)) {
+				(void)::kill(-group, SIGCONT);
+				continue;
+			}
+		}
+		note_stage_news();  // the next boundary looks at what this only waited past
+		return got;
 	}
-	::close(fd);
-	if (got > 0 && WIFSIGNALED(*status) && WTERMSIG(*status) == SIGINT)
-		interrupt_noted();
-	note_stage_news();  // the next boundary looks at what this only waited past
-	return got;
+}
+
+bool tree_walking_executor::producer_stopped() const noexcept {
+	for (const stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
+		for (size_t i = 0; at->cut_by != SIGTSTP && i < at->pids.size(); ++i)
+			if (at->now[i] == job_phase::stopped && !stopped_by_the_terminal(at->ended[i]))
+				return true;
+	return false;
 }
 
 // The producers of the pipelines that stop here, the outermost first. That one
@@ -574,6 +586,7 @@ auto tree_walking_executor::add_producers(job& one, const stage_job* at) -> cons
 		p.now = at->now[i];
 		p.status = p.now == job_phase::running ? 0 : at->ended[i];
 		p.beside = true;
+		p.within = outer != nullptr;
 		syntax::deparse_job(p.text, *at->t, at->t->child_of((*at->t)[at->n], static_cast<uint32_t>(i)));
 		one.processes.push_back(std::move(p));
 	}
@@ -699,6 +712,8 @@ int tree_walking_executor::suspend_stage_in_program(const tree& t, node_index n,
 	for (size_t i = 0; i < pids.size(); ++i)
 		(void)one.note(pids[i], ended[i]);
 	// Shown as the stage it is in, as when that was a process.
+	for (size_t i = one.processes.size() - pids.size(); i + 1 < one.processes.size(); ++i)
+		one.processes[i].within = true;
 	one.processes.back().text.assign(one.whole.view());
 	const int status = one.status();
 	if (fork_rest(one, /*of_stage=*/true, leaves) && one.go < 0)

@@ -9529,6 +9529,8 @@ void tree_walking_executor::note_interrupt_after_handoff(int wait_status) {
 	// is what tells the two apart, and it is the whole of the distinction.
 	if (!WIFSIGNALED(wait_status) || WTERMSIG(wait_status) != SIGINT)
 		return;
+	if (_stage_job != nullptr) [[unlikely]]
+		interrupt_noted();
 	// AND THEN NOTHING ELSE IS ASKED. The disposition is `run_pending_traps`'s
 	// business, exactly as it is for a signal that really arrived: a user trap
 	// runs its body and the line continues, and the interactive default takes
@@ -14360,7 +14362,9 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	}
 
 	tl::arena_array<pid_t> pids{_pool, self.children_count};
-	pid_t group = 0;  // the first child becomes the leader; the rest join it
+	// The first child becomes the leader; the rest join it. In the last stage of a
+	// pipeline all of them join that one's.
+	pid_t group = !background && hands_over_terminal() ? join_stage() : 0;
 	int input_fd = STDIN_FILENO;
 	// A STAGE THAT COULD NOT BE STARTED FAILS THE PIPELINE (#268). The loop used
 	// to report the fork and go on, so the next stage became the group leader
@@ -14738,17 +14742,17 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// deciding member is a killed one and the two candidate rules agree there.
 	note_interrupt_after_handoff(pipefail ? rightmost_failure_wait : last_wait);
 	// `sleep 9 | exit`: the shell leaves after the others, and a Ctrl-C or a
-	// Ctrl-Z meanwhile takes the `exit` back (#523).
-	if (at_prompt && !plain && _exit_called && !hung_up()) [[unlikely]] {
+	// Ctrl-Z meanwhile takes the `exit` back (#523). And inside another's last stage
+	// a Ctrl-C ends that, whichever process here died of it.
+	if (!plain && ((at_prompt && _exit_called) || _stage_job != nullptr) && !hung_up()) [[unlikely]] {
 		int key = 0;
 		for (size_t i = 0; i < pids.size(); ++i)
-			if (known[i] == job_phase::running &&
+			if ((!at_prompt || known[i] == job_phase::running) &&
 			    (WIFSTOPPED(ended[i]) || (WIFSIGNALED(ended[i]) && WTERMSIG(ended[i]) == SIGINT)))
 				key = ended[i];
-		if (key != 0) {
+		if (_exit_called && key != 0)
 			_exit_requested = _exit_called = false;
-			note_interrupt_after_handoff(key);
-		}
+		note_interrupt_after_handoff(key);
 	}
 	if (!plain && controlled) [[unlikely]]
 		return foreground_job_news(t, n, {pids.data(), pids.size()}, {ended.data(), ended.size()},

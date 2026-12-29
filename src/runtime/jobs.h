@@ -32,6 +32,7 @@ struct job_process {
 	// A producer of the pipeline whose last stage the job's rest is: that does
 	// not wait for it (#523).
 	bool beside = false;
+	bool within = false;  // of a command inside that stage, and not shown
 	tl::string text;
 };
 

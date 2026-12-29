@@ -1028,8 +1028,11 @@ private:
 	[[nodiscard]] pid_t join_stage() noexcept {
 		return _stage_job != nullptr ? stage_group() : 0;
 	}
-	[[gnu::cold, gnu::noinline]] pid_t reap_in_stage(pid_t pid, int flags, int* status) noexcept;
+	// Whichever of `pids` is first.
+	[[gnu::cold, gnu::noinline]] pid_t reap_in_stage(std::span<const pid_t> pids, int flags,
+	                                                 int* status) noexcept;
 	int look_at_producers() noexcept;
+	[[nodiscard]] bool producer_stopped() const noexcept;
 	void stop_later(pid_t group) noexcept;
 	void pay_owed_stop() noexcept;
 	void interrupt_noted() noexcept;
@@ -1850,7 +1853,7 @@ private:
 	// two of the seven are.
 	pid_t reap(pid_t pid, int flags, int* status) noexcept {
 		if (_stage_job != nullptr && pid > 0 && (flags & WNOHANG) == 0) [[unlikely]]
-			return reap_in_stage(pid, flags, status);
+			return reap_in_stage({&pid, 1}, flags, status);
 		return reap_now(pid, flags, status);
 	}
 	pid_t reap_now(pid_t pid, int flags, int* status) noexcept {

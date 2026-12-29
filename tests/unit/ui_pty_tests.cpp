@@ -5444,19 +5444,58 @@ TEST_P(UiPtyJobs, TrapsDuringTheLastStage) {
 	EXPECT_TRUE(run("trap - CHLD")) << seen();
 }
 
-TEST_P(UiPtyJobs, AProducerWaitsForTheTerminalATrapHas) {
-	// The trap's pipeline has the terminal when the producer comes to read it, and
-	// goes on only once that has stopped the producer.
-	ASSERT_TRUE(run("trap '[[ ! -s ~/pid || -e ~/on ]] || { /bin/sh -c \": >~/on; until ps -o stat= -p "
-	                "\\$(cat ~/pid) | grep -q T; do sleep 0.02; done; echo c\" | read t; echo chld:$t: }' CHLD"))
+TEST_P(UiPtyJobs, AProducerReadsTheTerminalWhileATrapRunsAPipeline) {
+	// The trap's pipeline is in the producers' group, and waits until one has read.
+	ASSERT_TRUE(run("trap '[[ ! -s ~/pid || -e ~/on ]] || { /bin/sh -c \": >~/on; echo up-\\$((1 + 1)) >&2; "
+	                "until [ -e ~/read ]; do sleep 0.02; done; echo c\" | read t; echo chld:$t: }' CHLD"))
 		<< seen();
 	shell->type("/bin/sh -c 'until [ -s ~/pid ]; do sleep 0.02; done' & /bin/sh -c 'echo $$ >~/pid; "
-	            "until [ -e ~/on ]; do sleep 0.02; done; read q </dev/tty; echo $q' | read x; "
+	            "until [ -e ~/on ]; do sleep 0.02; done; read q </dev/tty; : >~/read; echo $q' | read x; "
 	            "echo last:$x:\r");
-	ASSERT_TRUE(shell->wait_for("chld:c:")) << seen();
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
 	shell->type("b\r");
+	ASSERT_TRUE(shell->wait_for("chld:c:")) << seen();
 	EXPECT_TRUE(shell->wait_for("last:b:")) << seen();
 	EXPECT_TRUE(run("trap - CHLD")) << seen();
+}
+
+TEST_P(UiPtyJobs, APipelineInTheLastStage) {
+	ASSERT_TRUE(run("print -l a b | while read l; do echo $l | read y; echo $l | cat | read z; v=$v$y$z; done; "
+	                "echo one:$v:")) << seen();
+	EXPECT_TRUE(shell->wait_for("one:aabb:")) << seen();
+	// Its processes are in the producers' group, and one of them reads the terminal.
+	shell->type("/bin/sh -c 'echo $$; while [ ! -e ~/gate ]; do sleep 0.02; done' | { read p; " +
+	            std::string{kProducer} + " | cat | read y; /bin/sh -c 'ps -o pgid= -p $$' | cat | read g; "
+	            ": >~/gate }; echo \"two:$y:$((g == p)):\"\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("k\r");
+	EXPECT_TRUE(shell->wait_for("two:k:1:") && prompt()) << seen();
+	// Ctrl-C and Ctrl-Z reach all of them, with the outer producer alive and over.
+	std::size_t turn = 0;
+	for (const std::string outer : {"/bin/echo a", "/bin/sh -c 'echo a; exec sleep 1000'"}) {
+		++turn;
+		const std::size_t up = shell->count_of("up-2") + 1;
+		const std::string line = outer + " | while read x; do echo q | { read w; /bin/cat </dev/null; " +
+		                         std::string{kProducer} + " | read y }; echo in:$x:$y:; done; echo wr$((1 + 1))ong\r";
+		shell->type(line);
+		ASSERT_TRUE(shell->wait_until_up(up)) << seen();
+		shell->type("\x03");
+		ASSERT_TRUE(run("echo \"st:$?:\"")) << seen();
+		ASSERT_TRUE(shell->wait_for("st:130:", turn)) << seen();
+		shell->type(line);
+		ASSERT_TRUE(shell->wait_until_up(up + 1)) << seen();
+		shell->type("\x1a");
+		ASSERT_TRUE(shell->wait_for("lesh: suspended  while", turn) && prompt()) << seen();
+		shell->type("fg\r");
+		ASSERT_TRUE(shell->wait_for("continued  ", turn)) << seen();
+		shell->type("l\r");
+		ASSERT_TRUE(shell->wait_for("in:a:l:", turn)) << seen();
+		if (turn == 2)
+			shell->type("\x03");
+		ASSERT_TRUE(run("echo left:$(jobs | wc -l | tr -d ' '):")) << seen();
+		ASSERT_TRUE(shell->wait_for("left:0:", turn)) << seen();
+	}
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
 }
 
 TEST_P(UiPtyJobs, ALastStageInAHookAndInAWidget) {

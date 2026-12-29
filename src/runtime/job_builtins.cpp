@@ -507,7 +507,17 @@ void tree_walking_executor::await_stages(pid_t group, std::span<const pid_t> pid
 	}
 	while (left > 0) {
 		int status = 0;
-		const pid_t got = reap(-group, WUNTRACED, &status);
+		pid_t got = 0;
+		if (live_stage() != nullptr) [[unlikely]] {
+			// Inside such a stage the group has its producers too.
+			tl::arena_array<pid_t> waited{_pool, pids.size()};
+			for (size_t i = 0; i < pids.size(); ++i)
+				if (!settled[i])
+					waited.push(pids[i]);
+			got = reap_in_stage({waited.data(), waited.size()}, WUNTRACED, &status);
+		} else {
+			got = reap(-group, WUNTRACED, &status);
+		}
 		size_t which = 0;
 		if (got > 0) {
 			while (which < pids.size() && pids[which] != got)

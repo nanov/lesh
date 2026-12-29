@@ -71,7 +71,7 @@ void job::append_text(tl::string& out) const {
 	}
 	bool first = true;
 	for (const job_process& one : processes) {
-		if (one.pid == rest && go >= 0)
+		if ((one.pid == rest && go >= 0) || one.within)
 			continue;
 		if (!first)
 			out.append(" | ");
@@ -391,7 +391,9 @@ void job_table::show(tl::string& out, const job& one, const job_line& how) const
 // zsh's printjob: processes with one state share a line while the terminal has
 // room, and the texts of a job's lines start in one column.
 void job_table::show_zsh(tl::string& out, const job& one, const job_line& how) const {
-	const auto shown = [&one](const job_process& p) { return p.pid != one.rest || one.go < 0; };
+	const auto shown = [&one](const job_process& p) {
+		return !p.within && (p.pid != one.rest || one.go < 0);
+	};
 	const bool by_name = one.named_whole && one.go >= 0;
 	size_t width = 9;
 	tl::string state;
