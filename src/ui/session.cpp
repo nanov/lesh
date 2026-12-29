@@ -1638,7 +1638,7 @@ void session::drop_stray_marks() {
 void session::before_exec() noexcept {
 	stop_git();
 	// The program would have a child that it does not know.
-	lua::collect_dropped();
+	while (lua::collect_one_dropped()) {}
 	_git_anew = true;
 	_stand_ins.clear();
 }
@@ -1657,16 +1657,16 @@ void session::stop_git(bool hidden) {
 void session::kill_git(bool hidden) {
 	_loop.stop_aside(event_loop::aside_lane::prompt);
 	if (!_state.traps_sigchld()) {
-		runtime::before_sigchld_trap = &lua::collect_dropped;
+		runtime::reap_host_child = &lua::collect_one_dropped;
 		if (_loop.options().execution == execution_mode::inline_)
 			lua::kill_dropped();
 		else
 			runtime::before_work = &lua::kill_dropped;
 		return;
 	}
-	lua::collect_dropped();
-	if (hidden)
-		hide_git_child();
+	while (lua::collect_one_dropped())
+		if (hidden)
+			hide_git_child();
 }
 
 // A CHLD TRAP DOES NOT HEAR OF IT: the child's signal is taken off again, unless a

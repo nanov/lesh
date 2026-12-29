@@ -248,6 +248,8 @@ public:
 	// Lua key binding waits on - and that therefore owes the shell no cancel,
 	// no 130 and no trap. Left set, it would abandon the next command.
 	void discard_pending(int signo);
+	// Behind the handler of a new trap on SIGCHLD.
+	void silence_host_children();
 
 	// A subshell resets traps to default EXCEPT those set to ignore, which stay
 	// ignored. That asymmetry is easy to miss and is exactly what several
@@ -889,9 +891,10 @@ private:
 // there the flag is set here.
 void await_sigchld() noexcept;
 
-// Called once, when a trap on SIGCHLD is set: the host has killed a child of its own
-// and not waited for it, and the trap is not to hear of that one (#515).
-inline void (*before_sigchld_trap)() noexcept = nullptr;
+// Called when a trap on SIGCHLD is set: the host has a child of its own that it has not
+// waited for, and the trap is not to hear of that one (#515). Ends one such child and
+// reaps it, false when there is none. See signal_state::silence_host_children.
+inline bool (*reap_host_child)() noexcept = nullptr;
 
 // The parent of `pid` as the kernel says now, -1 when there is no such
 // process. Async-signal-safe once a window has been opened. Exposed for the

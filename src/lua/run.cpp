@@ -160,13 +160,24 @@ void end_child(pid_t pid, bool group) noexcept {
 	leave({.pid = pid});
 }
 
-void collect_dropped() noexcept {
-	for (int tries = 0; tries < 50; ++tries) {
-		collect_left_behind();
-		if (std::ranges::all_of(left_behind, [](const left& one) { return one.pid == 0; }))
-			return;
-		(void)::poll(nullptr, 0, 1);
+bool collect_one_dropped() noexcept {
+	kill_dropped();
+	for (left& one : left_behind) {
+		if (one.pid == 0)
+			continue;
+		for (int tries = 0; tries < 1000; ++tries) {
+			int status = 0;
+			const pid_t got = ::waitpid(one.pid, &status, WNOHANG);
+			if (got != 0) {
+				one = {};
+				if (got > 0)
+					return true;
+				break;
+			}
+			(void)::poll(nullptr, 0, 1);
+		}
 	}
+	return false;
 }
 
 void child_run::drop() noexcept {

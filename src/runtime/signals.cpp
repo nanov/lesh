@@ -1121,8 +1121,6 @@ void signal_state::set_trap(int signo, std::string_view command) {
 		_entries[signo].refused_ignore = false;
 		return;
 	}
-	if (signo == SIGCHLD && before_sigchld_trap != nullptr) [[unlikely]]
-		std::exchange(before_sigchld_trap, nullptr)();
 	_entries[signo].how = disposition::handler;
 	_entries[signo].hidden = false;
 	_entries[signo].command.assign(command);
@@ -1130,16 +1128,28 @@ void signal_state::set_trap(int signo, std::string_view command) {
 	_entries[signo].level = 0;
 	if (!_table_only)
 		install(signo);
+	if (signo == SIGCHLD && reap_host_child != nullptr) [[unlikely]]
+		silence_host_children();
 	sync_debug();
 	if (signo == kDebugTrap)
 		note_debug_set();
 }
 
+// THE TRAP'S HANDLER STANDS ALREADY. The SIGCHLD may come after the reap (see
+// await_sigchld), so a reap in front of the handler would let the trap hear of it. What
+// is thrown away with it is older than the trap. A child that died before the handler
+// stood costs await_sigchld's bound.
+void signal_state::silence_host_children() {
+	const auto reap = std::exchange(reap_host_child, nullptr);
+	while (reap()) {
+		await_sigchld();
+		discard_pending(SIGCHLD);
+	}
+}
+
 void signal_state::set_function_trap(int signo) {
 	if (signo < 0 || signo >= kTrapConditions || cannot_be_trapped(signo))
 		return;
-	if (signo == SIGCHLD && before_sigchld_trap != nullptr) [[unlikely]]
-		std::exchange(before_sigchld_trap, nullptr)();
 	_entries[signo].how = disposition::handler;
 	_entries[signo].hidden = false;
 	_entries[signo].command.clear();
@@ -1147,6 +1157,8 @@ void signal_state::set_function_trap(int signo) {
 	_entries[signo].level = 0;
 	if (!_table_only)
 		install(signo);
+	if (signo == SIGCHLD && reap_host_child != nullptr) [[unlikely]]
+		silence_host_children();
 	sync_debug();
 	if (signo == kDebugTrap)
 		note_debug_set();

@@ -6,6 +6,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <poll.h>
 #include <string>
 #include <sys/wait.h>
 #include <termios.h>
@@ -265,6 +266,45 @@ TEST(Signals, ASlotClearedBehindTheFlagsBackIsHarmless) {
 	int signo = 0;
 	EXPECT_FALSE(s.take_pending(signo));
 	EXPECT_FALSE(s.any_pending());
+}
+
+// #527: the kernel may let a child be reaped before it sends its SIGCHLD. Here the
+// signal always comes 10 ms after the reap.
+TEST(Signals, ANewChldTrapDoesNotHearOfAHostsChildReapedBeforeItsSignal) {
+	const saved_disposition guard{SIGCHLD};
+	static int left;
+	for (const bool function : {false, true}) {
+		signal_state s;
+		left = 2;
+		reap_host_child = +[]() noexcept {
+			if (left-- == 0)
+				return false;
+			// It outlives the test's look, so the one it sends is the only SIGCHLD.
+			const pid_t child = ::fork();
+			if (child == 0) {
+				const pid_t shell = ::getppid();
+				(void)::poll(nullptr, 0, 10);
+				(void)::kill(shell, SIGCHLD);
+				(void)::poll(nullptr, 0, 500);
+				::_exit(0);
+			}
+			return child > 0;
+		};
+		if (function)
+			s.set_function_trap(SIGCHLD);
+		else
+			s.set_trap(SIGCHLD, "echo heard");
+		EXPECT_EQ(left, -1);
+		EXPECT_EQ(reap_host_child, nullptr);
+		(void)::poll(nullptr, 0, 30);
+		EXPECT_FALSE(s.pending(SIGCHLD));
+		// One that comes afterwards is heard.
+		ASSERT_EQ(::raise(SIGCHLD), 0);
+		EXPECT_TRUE(s.pending(SIGCHLD));
+		s.discard_pending(SIGCHLD);
+		while (::waitpid(-1, nullptr, 0) > 0) {}
+		s.discard_pending(SIGCHLD);
+	}
 }
 
 TEST(Signals, ASignalIgnoredOnEntryCannotBeTrappedOrReset) {

@@ -127,8 +127,10 @@ void kill_dropped() noexcept;
 // Reaps those of them that have ended. No wait: a start does it, and the turn that a
 // SIGCHLD makes at the prompt.
 void collect_left_behind() noexcept;
-// Waits for what `end_child` and `child_run::drop` left, 50 ms at most.
-void collect_dropped() noexcept;
+// Kills them all, waits for one and reaps it; false when none is left. One at a time,
+// so that a caller can take the SIGCHLD of each. A second at most, for a child that
+// even SIGKILL does not end.
+bool collect_one_dropped() noexcept;
 
 class child_run {
 public:
@@ -163,7 +165,7 @@ public:
 	// grace.
 	void terminate();
 	// Nobody wants the answer any more (#515): the run is over. The child is killed,
-	// with its group, by `kill_dropped`, `collect_dropped` or the next start.
+	// with its group, by `kill_dropped`, `collect_one_dropped` or the next start.
 	void drop() noexcept;
 	// `job:kill(sig)`: `signo` to the group. False once the child is reaped.
 	bool signal(int signo) noexcept;
