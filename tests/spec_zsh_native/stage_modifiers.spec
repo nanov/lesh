@@ -2,6 +2,8 @@
 # (#510): by the command they stand before, so `echo a | noglob read x` sets x as
 # `echo a | read x` does. TIMEFMT is set where a report is compared; a report for
 # more than one process is in time_reports.spec.
+# Where $pipestatus is printed, a stage in front of one that does not read writes
+# nothing: whether it meets a closed pipe is chance, in zsh too.
 
 --- noglob, -, nocorrect and builtin before read
 print a | noglob read x; echo "[$x] $?" $pipestatus; print b | - read x; echo "[$x] $?" $pipestatus
@@ -33,7 +35,7 @@ noglob() { echo "N $@" }; print a | noglob read x; echo "[$x]"; print a | - nogl
 : ;-() { echo "D $@" }; print a | - read x; echo "[$x]"
 
 --- a redirection on the stage
-print b >i; print a | noglob read x <i; echo "[$x]"; print a | noglob print hi >o; cat o; print a | - read x <nofile; echo "$?" $pipestatus
+print b >i; print a | noglob read x <i; echo "[$x]"; print a | noglob print hi >o; cat o; : | - read x <nofile; echo "$?" $pipestatus
 
 --- pipefail, a negation, a list and a condition
 setopt pipefail; false | noglob read x; echo $? $pipestatus; ! print a | noglob read x; echo "[$x] $?"
@@ -69,7 +71,7 @@ print g | time { read x; }; echo "[$x]"; print h | time while read x; do y=$x; d
 print a | time time read x 2>/dev/null; echo "[$x]"; time print a | time read x 2>/dev/null; echo "[$x]"
 
 --- a bare time before a pipe
-{ TIMEFMT='T %J'; time | cat; echo $? $pipestatus; print a | time | cat; echo $? $pipestatus } 2>&1
+{ TIMEFMT='T %J'; time | cat; echo $? $pipestatus; : | time | cat; echo $? $pipestatus } 2>&1
 
 --- behind a redirection, and quoted it is the program
 { TIMEFMT='T %J'; print a | >o time cat; cat o; print a | >o time read x; echo "[$x]" } 2>&1; print a | \time -p cat 2>/dev/null
