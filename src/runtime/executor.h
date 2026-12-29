@@ -1371,6 +1371,7 @@ private:
 	};
 	void run_pending_traps();
 	void run_round_traps(int& status);
+	[[nodiscard]] bool run_traps_in_list(int& status);
 	[[nodiscard]] int run_traps_of_the_line();
 	void abandon_line(int status);
 	// Runs the EXIT trap. True when the BODY itself called `exit`, in which case

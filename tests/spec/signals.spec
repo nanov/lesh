@@ -491,3 +491,27 @@ trap 'echo chld' CHLD
 /bin/sleep .1 & wait; echo $?
 /bin/sleep .1 & /bin/sleep .5 & wait; [ $? -gt 128 ]; echo $?; wait; echo $?
 (/bin/sleep .5; exit 7) & p=$!; /bin/sleep .1 & wait $p; [ $? -gt 128 ]; echo $?; wait $p; echo $?
+
+--- a trap runs before the right side of && and || (#533)
+trap 'echo T' USR1; kill -USR1 $$ && echo x; ! kill -USR1 $$ || echo y; true && kill -USR1 $$ && echo "z $?"
+{ kill -USR1 $$; false; } || echo "f $?"; kill -USR1 $$ && false || echo g; if kill -USR1 $$ && echo c; then echo i; fi
+kill -USR1 $$ && trap - USR1; echo end
+
+--- the left side's status decides, not the trap's, unless the trap leaves
+trap '(exit 7)' USR1; kill -USR1 $$ && echo "x $?"
+"$TESTEE" -c 'trap "exit 5" USR1; kill -USR1 $$ && echo no'; echo $?
+trap 'echo T; break' USR1; for i in 1 2; do kill -USR1 $$ && echo no; echo no; done
+trap 'echo T; continue' USR1; for i in 1 2; do kill -USR1 $$ && echo no; echo no; done; echo end
+
+--- also before an external command, exec, a subshell and one in a subshell
+"$TESTEE" -c 'trap "echo T" USR1; kill -USR1 $$ && /bin/echo x'
+"$TESTEE" -c 'trap "echo T" USR1; kill -USR1 $$ && exec /bin/echo x'
+trap 'echo T' USR1; kill -USR1 $$ && (echo s)
+x=$(trap 'echo U' USR1; /bin/sh -c 'kill -USR1 $PPID' && echo x; :); echo $x
+(trap 'echo U' USR1; /bin/sh -c 'kill -USR1 $PPID' && /bin/echo x; :)
+
+--- a trap that fails ends the shell under errexit there
+set -e; trap 'echo T; false' USR1; kill -USR1 $$ && echo no; echo no
+
+--- return in it leaves the function
+f() { kill -USR1 $$ && echo no; echo no; }; trap 'echo T; return 4' USR1; f; echo $?

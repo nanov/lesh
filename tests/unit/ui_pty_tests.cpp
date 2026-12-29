@@ -4415,6 +4415,16 @@ TEST_P(UiPtyJobs, AChldTrapHearsOfBackgroundJobsOnly) {
 	EXPECT_EQ(heard(), 7u) << seen();
 }
 
+// #533: the interrupted left side has failed, and `||` is not to go on from there.
+TEST_P(UiPtyJobs, CtrlCEndsAListBeforeItsRightSide) {
+	shell->type("/bin/sh -c 'echo up-$((1 + 1)); sleep 30' || echo wr$((1 + 1))ong\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("echo st:$?:")) << seen();
+	EXPECT_TRUE(shell->wait_for("st:130:")) << seen();
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+}
+
 TEST_P(UiPtyJobs, AStoppedMiddleStageReturnsThePrompt) {
 	// ADR-0011's hang: the stage that stopped stood behind one that never would.
 	shell->type("/bin/sleep 1000 | /bin/sh -c 'echo up-$((1 + 1)) >&2; kill -STOP $$; echo woke-$((1 + 1))' | cat\r");

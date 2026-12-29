@@ -5599,6 +5599,12 @@ int tree_walking_executor::run_and_or(const tree& t, node_index n) {
 			continue;
 		}
 
+		// A TRAP RUNS BEFORE THE RIGHT SIDE (#533), which the left side's status has
+		// let in already.
+		if (_state.signals().any_pending()) [[unlikely]]
+			if (!run_traps_in_list(status))
+				return status;
+
 		// The right operand of every operator but the outermost is a left operand
 		// of the one above it.
 		if (i == 0) {
@@ -5694,6 +5700,18 @@ bool tree_walking_executor::consume_loop_flow(bool& should_break) {
 // zsh's error abort leaves a loop with 1, whatever failed in it.
 int tree_walking_executor::left_loop(int status) const noexcept {
 	return _aborting && _state.like_zsh() ? 1 : status;
+}
+
+// False when a trap ended more than itself; `status` is then what it left.
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::run_traps_in_list(int& status) {
+	{
+		// In zsh the trap is a part of the left side, whose failures are tested.
+		std::optional<errexit_suppression> quiet;
+		if (_state.like_zsh())
+			quiet.emplace(*this);
+		run_round_traps(status);
+	}
+	return !_exit_requested && _flow == control_flow::normal;
 }
 
 [[gnu::cold, gnu::noinline]] void tree_walking_executor::run_round_traps(int& status) {
