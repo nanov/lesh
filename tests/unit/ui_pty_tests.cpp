@@ -4398,21 +4398,29 @@ TEST_P(UiPtyJobs, AStoppedCommandIsAJobThatFgAndBgContinue) {
 TEST_P(UiPtyJobs, AChldTrapHearsOfBackgroundJobsOnly) {
 	ASSERT_TRUE(run("trap 'echo heard-$((1 + 1))' CHLD")) << seen();
 	const auto heard = [&] { return shell->count_of("heard-2"); };
+	// WHEN a job has ended or stopped is the machine's: a sleep that is to outlast it
+	// did not always, with a build beside the test. Once more than that is a failure.
+	const auto hears = [&](std::size_t times) {
+		return shell->wait_for("heard-2", times) && heard() == times;
+	};
 	ASSERT_TRUE(run("/usr/bin/true; x=$(/usr/bin/true); /bin/echo a | /bin/cat; ( : )")) << seen();
 	EXPECT_EQ(heard(), 0u) << seen();
 	ASSERT_TRUE(run("sleep 0.2 | sleep 0.1 &")) << seen();
 	ASSERT_TRUE(shell->wait_for("heard-2")) << seen();
 	ASSERT_TRUE(run("sleep 0.1 & sleep 0.1 & wait")) << seen();
-	EXPECT_EQ(heard(), 3u) << seen();
+	EXPECT_TRUE(hears(3)) << seen();
 	ASSERT_TRUE(run("sleep 0.1 & sleep 0.1 & sleep 0.4")) << seen();
-	EXPECT_EQ(heard(), 5u) << seen();
+	EXPECT_TRUE(hears(5)) << seen();
 	ASSERT_TRUE(run("sleep 0.1 & fg")) << seen();
 	EXPECT_EQ(heard(), 5u) << seen();
-	ASSERT_TRUE(run("sleep 30 &")) << seen();
+	// Not in its exec, which takes up to 50 ms in a child of the ASan build. A SIGSTOP
+	// that comes in it waits for its end: 41 ms on a quiet machine, and in 2 of 500 on
+	// a hot one it had not stopped the program after 300 ms.
+	ASSERT_TRUE(run("sleep 30 &") && shell->wait_until_running("sleep")) << seen();
 	ASSERT_TRUE(run("kill -STOP %1; sleep 0.1; :")) << seen();
-	EXPECT_EQ(heard(), 6u) << seen();
+	EXPECT_TRUE(hears(6)) << seen();
 	ASSERT_TRUE(run("kill -KILL %1; sleep 0.1; :")) << seen();
-	EXPECT_EQ(heard(), 7u) << seen();
+	EXPECT_TRUE(hears(7)) << seen();
 }
 
 // #533: the interrupted left side has failed, and `||` is not to go on from there.

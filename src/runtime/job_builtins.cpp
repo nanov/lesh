@@ -1205,6 +1205,8 @@ bool tree_walking_executor::has_job_news() {
 	if (table == nullptr)
 		return false;
 	poll_jobs(table);
+	if (_state.like_zsh() && _trap_news != 0)
+		return true;
 	for (const tl::unique<job>& one : table->all())
 		if (one->changed)
 			return true;

@@ -2226,8 +2226,14 @@ std::int32_t session::execute(std::string_view line) {
 		if (warned && !line.empty() && _executor.ran_command())
 			_warned_of_jobs = false;
 		_warned_of_jobs = _warned_of_jobs || _executor.listed_jobs();
-		if (tl::string said; _executor.job_news(said)) [[unlikely]]
+		if (tl::string said; _executor.job_news(said)) [[unlikely]] {
 			std::fwrite(said.data(), 1, said.size(), stderr);
+			// Behind the line's last boundary, so the CHLD trap has yet to hear of it.
+			if (_state.signals().trap_owed(true)) {
+				std::fflush(stderr);
+				(void)_executor.traps_at_prompt();
+			}
+		}
 		note_working_directory();
 		before_prompt(_state.last_status(), _last_duration_ms);
 	}

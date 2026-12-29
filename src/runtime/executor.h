@@ -228,7 +228,7 @@ public:
 	// What the jobs did since it was last asked, in the preset's words (#275):
 	// a job that ended leaves the table. False, and nothing asked, without jobs.
 	bool job_news(tl::string& out);
-	// Whether a job did something `job_news` has not told of.
+	// Whether a job did something `job_news` has not told of, or the CHLD trap not heard.
 	[[nodiscard]] bool has_job_news();
 	void tell_of_job(std::string_view said) const;
 	[[nodiscard]] bool tells_of_start() const noexcept;
