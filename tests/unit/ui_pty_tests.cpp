@@ -4586,10 +4586,13 @@ TEST_P(UiPtyJobs, AnExecOfTheInputLeavesTheEditorItsTerminal) {
 	ASSERT_TRUE(prompt()) << seen();
 }
 
-// #528: macOS does not poll `/dev/tty`, which is this shell's whole input.
+// #528: macOS does not poll `/dev/tty`, which is this shell's whole input. And #537: a
+// notice is told though the shell's terminal is open for reading only. The device by its
+// name stays so; `/dev/tty` only until the editor has polled it.
 TEST_P(UiPtyJobs, AShellStartedOnDevTtyReadsItsLines) {
 	const std::string lesh = "'" + std::filesystem::absolute(LESH_BINARY).string() + "'";
-	for (const std::string& line : {lesh + " </dev/tty", lesh + " </dev/tty >/dev/tty 2>&1"}) {
+	for (const std::string& line : {lesh + " </dev/tty", lesh + " </dev/tty >/dev/tty 2>&1",
+	                                lesh + " <$(/usr/bin/tty)"}) {
 		shell->type(line + "\r");
 		ASSERT_TRUE(shell->wait_for(kPrompt, shell->count_of(kPrompt) + 1)) << seen();
 		ASSERT_TRUE(run("echo level-$SHLVL")) << line << seen();

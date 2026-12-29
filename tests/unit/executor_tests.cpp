@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -3819,4 +3820,22 @@ TEST_F(ExecutorTest, ZshPrecommandModifiers) {
 	// The sh preset has none of them: `noglob` is a command name.
 	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("noglob echo x 2>/dev/null; echo $?"), "127\n");
+}
+
+// #537: a notice for a terminal that is gone (EIO) is dropped. It goes nowhere else, and
+// the shell neither waits nor tries again.
+TEST(WriteToTerminal, ATerminalThatIsGoneIsNotTriedAgain) {
+	int keyboard = -1;
+	int terminal = -1;
+	ASSERT_EQ(::openpty(&keyboard, &terminal, nullptr, nullptr, nullptr), 0);
+	::close(keyboard);
+	shell_state state;
+	state.set_tty_fd(terminal);
+	::testing::internal::CaptureStderr();
+	write_to_terminal(state, "lesh: suspended  sleep 9\n");
+	const int failed = errno;
+	EXPECT_EQ(::testing::internal::GetCapturedStderr(), "");
+	EXPECT_EQ(failed, EIO);
+	state.set_tty_fd(-1);
+	::close(terminal);
 }

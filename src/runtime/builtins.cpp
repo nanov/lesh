@@ -4897,16 +4897,28 @@ byte_read read_one_character(shell_state& state, int fd, tl::string& out) {
 } // namespace
 
 void write_to_terminal(const shell_state& state, std::string_view text) {
-	const int fd = state.tty_fd() >= 0 ? state.tty_fd() : STDERR_FILENO;
+	int fd = state.tty_fd() >= 0 ? state.tty_fd() : STDERR_FILENO;
+	int opened = -1;
+	bool again = state.tty_fd() >= 0;
 	std::fflush(stdout);
+	std::fflush(stderr);
 	while (!text.empty()) {
 		const ssize_t wrote = ::write(fd, text.data(), text.size());
+		if (wrote > 0) {
+			text.remove_prefix(static_cast<size_t>(wrote));
+			continue;
+		}
 		if (wrote < 0 && errno == EINTR)
 			continue;
-		if (wrote <= 0)
-			return;
-		text.remove_prefix(static_cast<size_t>(wrote));
+		// The descriptor is a copy of standard input, and `lesh </dev/tty` opens that for
+		// reading only. Once, and for EBADF alone: a terminal that is gone stays gone.
+		if (wrote == 0 || errno != EBADF || !std::exchange(again, false))
+			break;
+		opened = ::open("/dev/tty", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+		fd = opened >= 0 ? opened : STDERR_FILENO;
 	}
+	if (opened >= 0)
+		(void)::close(opened);
 }
 
 rm_answer ask_rm_star(shell_state& state, std::string_view directory) {

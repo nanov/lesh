@@ -228,21 +228,10 @@ void tree_walking_executor::forget_job(job_table& table, const job& one, bool wa
 // zsh's go to the terminal, wherever the output of the `&`, `wait` or `fg` goes; bash's
 // to standard error (#537).
 void tree_walking_executor::tell_of_job(std::string_view said) const {
-	const int tty = _state.like_zsh() ? _state.tty_fd() : -1;
-	if (tty < 0) {
+	if (_state.like_zsh() && _state.tty_fd() >= 0)
+		write_to_terminal(_state, said);
+	else
 		put(said);
-		return;
-	}
-	std::fflush(stdout);
-	std::fflush(stderr);
-	while (!said.empty()) {
-		const ssize_t wrote = ::write(tty, said.data(), said.size());
-		if (wrote < 0 && errno == EINTR)
-			continue;
-		if (wrote <= 0)
-			return;
-		said.remove_prefix(static_cast<size_t>(wrote));
-	}
 }
 
 // Whether a `&` says `[1] 4242`. zsh: wherever it stands, unless `unsetopt monitor`.
