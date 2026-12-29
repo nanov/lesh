@@ -36,10 +36,19 @@
 // group could still be joined by a spawn, loses keys: one that comes to a group with
 // no living process, between tcsetpgrp and the spawn, is seen by nobody.
 //
-// ONE CTRL-Z CAN BE LOST, and not by lesh: Darwin drops a SIGTSTP that comes to a
-// process in the middle of its exec (19 of 600 sent within 3 ms of the exec by a
-// C program without a shell; SIGINT 0 of 600). Typed in the first milliseconds of a
-// pipeline it can stop the shell's stage and not the producer, or neither.
+// A KEY CAN BE LOST in two places, and typed again it works:
+//
+//   - in a producer's exec, a Ctrl-Z: Darwin drops a SIGTSTP that comes to a process
+//     in the middle of it (75 of 900 sent within 1.5 ms of the fork by a C program
+//     without a shell, so about 0.13 ms; SIGINT 0 of 600). It can stop the shell's
+//     stage and not the producer, or neither;
+//   - at the end of the last producer, a Ctrl-Z and a Ctrl-C: from its exit until the
+//     shell has heard of it and taken the terminal, 0.65 ms in the middle and 4.3 at
+//     the most of 100. The key goes to a group in which nobody can take it, and
+//     leaves no trace: no event, no signal in the status, nothing on the terminal but
+//     the echo. A stage that reads to the end of its input has waited for the
+//     producer there (stage_input_ended); one that computes goes on. zsh loses both
+//     keys there as well.
 //
 // Whether the shell runs a stage is decided before anything forks
 // (stage_runs_at_prompt): all that a script's shell runs, but for `exec cmd` and
