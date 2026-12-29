@@ -5615,6 +5615,32 @@ TEST_P(UiPtyJobs, TrapsDuringTheLastStage) {
 	EXPECT_TRUE(run("trap - CHLD")) << seen();
 }
 
+TEST_P(UiPtyJobs, ATrapOnChldDoesNotHearOfTheLastStage) {
+	// Its producers and programs are the job in the foreground (#531). zsh runs the
+	// trap once when the stage has waited for a program.
+	ASSERT_TRUE(run("n=0; trap 'echo heard; ((++n))' CHLD")) << seen();
+	ASSERT_TRUE(run("/bin/sh -c 'echo a; exec sleep 0.4' | { read x; /usr/bin/true; y=$(/bin/echo b); /bin/echo c | "
+	                "/bin/cat | read z; (/usr/bin/true); /bin/sleep 0.6; /usr/bin/true }; echo one:$x$y$z:$n:")) << seen();
+	EXPECT_TRUE(shell->wait_for("one:abc:0:")) << seen();
+	ASSERT_TRUE(run("trap - CHLD; /bin/sh -c 'echo a; exec sleep 0.2' | { trap 'echo heard; ((++n))' CHLD; read x; "
+	                "/bin/sleep 0.4 }; echo two:$x:$n:")) << seen();
+	EXPECT_TRUE(shell->wait_for("two:a:0:")) << seen();
+	// Of a `&` in it once, as anywhere. One that ends while the trap waits for a
+	// program is dropped, whether that joined producers or not.
+	ASSERT_TRUE(run("/bin/sh -c 'echo a; exec sleep 0.8' | { read x; /bin/sleep 0.2 & /bin/sleep 0.5 }; echo three:$x:$n:"))
+		<< seen();
+	EXPECT_TRUE(shell->wait_for("three:a:1:")) << seen();
+	ASSERT_TRUE(run("trap '((++n)); : >~/in; /bin/sh -c \"until [ -e ~/out ]; do sleep 0.02; done\"' CHLD")) << seen();
+	const std::string second = "/bin/sh -c 'until [ -e ~/in ]; do sleep 0.02; done; (sleep 0.3; : >~/out) &' & ";
+	for (const std::string producer : {"/bin/sh -c 'echo a; until [ -e ~/gate ]; do sleep 0.02; done'", "/bin/echo a"}) {
+		ASSERT_TRUE(run("n=0; rm -f ~/in ~/out ~/gate")) << seen();
+		ASSERT_TRUE(run(second + "/bin/sleep 0.1 & " + producer +
+		                " | { read x; repeat 5 /bin/sleep 0.05; : >~/gate }; echo four:$x:$n:")) << seen();
+		EXPECT_TRUE(shell->wait_for("four:a:1:", producer == "/bin/echo a" ? 2 : 1)) << seen();
+	}
+	EXPECT_TRUE(run("trap - CHLD")) << seen();
+}
+
 TEST_P(UiPtyJobs, AProducerReadsTheTerminalWhileATrapRunsAPipeline) {
 	// The trap's pipeline is in the producers' group, and waits until one has read.
 	ASSERT_TRUE(run("trap '[[ ! -s ~/pid || -e ~/on ]] || { /bin/sh -c \": >~/on; echo up-\\$((1 + 1)) >&2; "
