@@ -1446,7 +1446,9 @@ bool is_fifo(const char* path) noexcept {
 // fifo's other end, or 0. SIGCHLD ends none. In a layered `$( )` a SIGINT is the
 // body's end and any other is the shell's, which waits for the body. Where the
 // shell opens in the place of a command, only what would have ended the command.
-int tree_walking_executor::open_ends_for() const {
+int tree_walking_executor::open_ends_for() {
+	if (g_stage_news != 0) [[unlikely]]
+		look_while_waiting();
 	const signal_state& signals = _state.signals();
 	if (!signals.any_pending()) [[likely]]
 		return 0;
@@ -3167,6 +3169,7 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 		return false;
 	}
 	++_forked_out_of_layer;
+	join_capture(pid);
 	pass_missed_interrupt(&pid, 1);
 	int wait_status = 0;
 	if (ends[0] < 0) {
@@ -3182,10 +3185,14 @@ bool tree_walking_executor::fork_out_of_layer(shell_state::unscoped why) {
 		char buffer[4096];
 		pollfd watched[2] = {{ends[0], POLLIN, 0}, {life[0], POLLIN, 0}};
 		for (;;) {
+			if (g_stage_news != 0) [[unlikely]]
+				look_while_waiting();
 			{
 				interruptible_wait wait{ends[0]};
 				if (hung_up())
 					break;
+				if (g_stage_news != 0) [[unlikely]]
+					continue;
 				const int ready = ::poll(watched, watched[1].fd >= 0 ? 2 : 1, -1);
 				if (ready < 0 && errno != EINTR)
 					break;
@@ -3285,7 +3292,7 @@ void tree_walking_executor::drain_pending_captures(const tl::string* sink) noexc
 		}
 		char buffer[4096];
 		for (;;) {
-			const ssize_t got = read_unless(pending.fd, buffer, sizeof(buffer), &hung_up);
+			const ssize_t got = read_capture(pending.fd, buffer, sizeof(buffer));
 			if (got < 0 && errno == EINTR && !hung_up())
 				continue;
 			if (got <= 0 || !capture_takes(*pending.sink, buffer, static_cast<size_t>(got)))
@@ -5106,7 +5113,7 @@ void tree_walking_executor::run_pending_traps() {
 		return;  // the common case, kept cheap
 	if (tl::memory_limit::passed()) [[unlikely]]
 		memory_limit_passed();
-	if (g_stage_news != 0) [[unlikely]] {
+	if (g_stage_news != 0 || _stage_look_owed) [[unlikely]] {
 		const control_flow before = _flow;
 		look_at_stages();
 		if (_flow != before)
@@ -9397,8 +9404,10 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	sigset_t mask;
 	(void)::sigprocmask(SIG_BLOCK, nullptr, &mask);
 	::posix_spawnattr_setsigmask(&attr, &mask);
-	if (_state.forms_process_groups() && !ctx.in_shells_group) {
-		::posix_spawnattr_setpgroup(&attr, ctx.group);
+	// In the last stage of a pipeline at a prompt a `$( )`'s is the producers' (#523).
+	const pid_t group = !ctx.in_shells_group ? ctx.group : _stage_job != nullptr ? stage_group() : 0;
+	if ((_state.forms_process_groups() && !ctx.in_shells_group) || group != 0) {
+		::posix_spawnattr_setpgroup(&attr, group);
 		flags |= POSIX_SPAWN_SETPGROUP;
 	}
 	::posix_spawnattr_setflags(&attr, flags);
@@ -9415,7 +9424,7 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	                    .defaults = defaults,
 	                    .mask = mask,
 	                    .set_group = (flags & POSIX_SPAWN_SETPGROUP) != 0,
-	                    .group = ctx.group,
+	                    .group = group,
 	                    .tty = tty};
 	const auto run = [&] {
 		const stop_ignored_for_spawn stops;
@@ -9503,7 +9512,9 @@ void tree_walking_executor::reset_job_control_signals(int tty_fd) noexcept {
 }
 
 void tree_walking_executor::reclaim_terminal() noexcept {
-	const int tty_fd = _state.tty_fd();
+	int tty_fd = _state.tty_fd();
+	if (_stage_job != nullptr && !_stage_job->in_child) [[unlikely]]
+		tty_fd = _stage_job->tty;
 	if (tty_fd < 0)
 		return;
 	// SIGTTOU is ignored in the shell for the whole interactive session
@@ -12482,7 +12493,7 @@ void tree_walking_executor::sigchld_trap_set() {
 // reaped then.
 [[gnu::noinline]] pid_t tree_walking_executor::reap_for_wait(pid_t pid, int* status, int& signo) {
 	signo = await_exit(pid);
-	return signo != 0 ? 0 : reap(pid, 0, status);
+	return signo != 0 ? 0 : reap_now(pid, 0, status);
 }
 
 // bash's `wait -n`: the first of these jobs to end, one that has ended already
@@ -14427,6 +14438,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 				known.push(job_phase::running);
 			}
 			job.group = group;
+			job.tty = _state.tty_fd();
 			job.pids = {pids.data(), pids.size()};
 			job.ended = {ended.data(), ended.size()};
 			job.now = {known.data(), known.size()};
@@ -14780,7 +14792,7 @@ void tree_walking_executor::record_pipeline(int* statuses, uint32_t count, bool 
 void tree_walking_executor::drain_capture(int fd, tl::arena_array<char>& out) {
 	char buffer[4096];
 	while (!hung_up()) {
-		const ssize_t got = read_unless(fd, buffer, sizeof(buffer), &hung_up);
+		const ssize_t got = read_capture(fd, buffer, sizeof(buffer));
 		if (got < 0 && errno == EINTR)
 			continue;
 		if (got <= 0 || !capture_takes(out, buffer, static_cast<size_t>(got)))
@@ -14915,7 +14927,12 @@ int tree_walking_executor::read_capture_file(const tree& inner, node_index redir
 	std::memcpy(path, expanded.data(), expanded.size());
 	path[expanded.size()] = '\0';
 
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	// In the last stage of a pipeline a Ctrl-C is the producers', and ends the wait
+	// for a fifo's other end all the same (#523).
+	int fd = _stage_job != nullptr ? open_target(path, O_RDONLY | O_CLOEXEC)
+	                               : open(path, O_RDONLY | O_CLOEXEC);
+	if (fd == kOpenGivenUp) [[unlikely]]
+		return 128 + SIGINT;
 	if (fd == -1) {
 		// In the words a redirection's open says it, as the forked lane does.
 		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
@@ -14941,7 +14958,8 @@ int tree_walking_executor::read_capture_file(const tree& inner, node_index redir
 	// A Ctrl-C at a prompt stops the read where a fork's child would have died
 	// of it: `$(</dev/zero)` has no end of its own.
 	while (!interrupted_at_the_keyboard() && !hung_up()) {
-		const ssize_t got = read(fd, buffer, sizeof buffer);
+		const ssize_t got = _stage_job != nullptr ? read_capture(fd, buffer, sizeof buffer)
+		                                          : read(fd, buffer, sizeof buffer);
 		if (got == 0)
 			break;
 		if (got < 0) {
@@ -15260,6 +15278,7 @@ bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
 		plan.remembered = _state.lane_command(argv[0], plan.path);
 	const spawned child = spawn_without_fork(
 		argv, {.output_fd = pipe_fds[1], .in_shells_group = true}, plan, inner, command);
+	join_capture(child.pid);
 	close(pipe_fds[1]);
 	pass_missed_interrupt(&child.pid, 1);
 	// Drained even when nothing ran: `$(nosuch 2>&1)` put its diagnostic here.
@@ -15463,18 +15482,6 @@ bool tree_walking_executor::capture_in_layer(const tree& inner, std::string_view
 
 namespace {
 
-// EINTR is not the end, as in drain_capture.
-void read_to_end(int fd, tl::string& sink) noexcept {
-	char buffer[4096];
-	while (!hung_up()) {
-		const ssize_t got = read_unless(fd, buffer, sizeof(buffer), &hung_up);
-		if (got < 0 && errno == EINTR)
-			continue;
-		if (got <= 0 || !capture_takes(sink, buffer, static_cast<size_t>(got)))
-			return;
-	}
-}
-
 // One read of a pipe poll said is ready: false at its end.
 bool read_once(int fd, tl::string& sink) noexcept {
 	char buffer[4096];
@@ -15483,13 +15490,6 @@ bool read_once(int fd, tl::string& sink) noexcept {
 		return errno == EINTR || errno == EAGAIN;
 	return got != 0 && capture_takes(sink, buffer, static_cast<size_t>(got));
 }
-
-// How reading a spawned command's capture ended: at the pipe's end (`eof`),
-// or at the command's exit with the pipe ended too (`exited`) or still held
-// open by something it left running (`held`). The command is never reaped
-// here: in every case it is the caller's to reap, and after an exit the
-// reap does not block.
-enum class drain_end : uint8_t { eof, exited, held };
 
 // What the command wrote before it exited is in the pipe by then: taken now,
 // without waiting for anyone else's.
@@ -15506,6 +15506,20 @@ drain_end after_exit(int fd, tl::string& sink) noexcept {
 	}
 }
 
+} // namespace
+
+// EINTR is not the end, as in drain_capture.
+void tree_walking_executor::read_to_end(int fd, tl::string& sink) noexcept {
+	char buffer[4096];
+	while (!hung_up()) {
+		const ssize_t got = read_capture(fd, buffer, sizeof(buffer));
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0 || !capture_takes(sink, buffer, static_cast<size_t>(got)))
+			return;
+	}
+}
+
 // READS THE CAPTURE WHILE THE COMMAND RUNS, AND STOPS AT ITS EXIT (#331 phase
 // 5). The forked body waited for the command, not for its pipe: `$(sh -c
 // '(sleep 1; echo late) &'; echo now)` gave `now` first, its child's wait
@@ -15514,7 +15528,7 @@ drain_end after_exit(int fd, tl::string& sink) noexcept {
 // NOTE_EXIT on Darwin, where kqueue is already among the imports; elsewhere a
 // poll that looks at the child, without reaping it, at a backing-off
 // interval.
-drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
+drain_end tree_walking_executor::read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 #if defined(__APPLE__)
 	const int kq = ::kqueue();
 	if (kq >= 0) {
@@ -15534,9 +15548,13 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 		}
 		while (watched) {
 			struct kevent64_s events[2];
+			if (g_stage_news != 0) [[unlikely]]
+				look_while_waiting();
 			interruptible_wait wait{kq};
 			if (hung_up())
 				break;
+			if (g_stage_news != 0) [[unlikely]]
+				continue;
 			const int got = ::kevent64(kq, nullptr, 0, events, 2, 0, nullptr);
 			if (got < 0) {
 				if (errno == EINTR || wait.cut())
@@ -15566,6 +15584,8 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 	pollfd p{fd, POLLIN, 0};
 	int timeout = 1;
 	while (!hung_up()) {
+		if (g_stage_news != 0) [[unlikely]]
+			look_while_waiting();
 		const int ready = ::poll(&p, 1, timeout);
 		if (ready > 0) {
 			if (!read_once(fd, sink))
@@ -15582,8 +15602,6 @@ drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept {
 	return drain_end::eof;
 #endif
 }
-
-} // namespace
 
 // SHELL CODE THE COMMAND SEARCH MAY RUN (#437): zsh's command_not_found_handler
 // and, for a simple command, autocd (`stages` leaves it out: lesh's forked
@@ -15722,6 +15740,7 @@ int tree_walking_executor::spawn_in_layer(tl::arena_array<char*>& argv,
 		argv, {.output_fd = sink != nullptr ? ends[1] : STDOUT_FILENO, .in_shells_group = true},
 		plan, t, n);
 	_state.set_captured_output(sink);
+	join_capture(child.pid);
 	pass_missed_interrupt(&child.pid, 1);
 	if (sink != nullptr) {
 		::close(ends[1]);
@@ -16209,15 +16228,6 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	if (_state.signals().exit_is_function()) [[unlikely]]
 		runs_trapexit = _state.substitution_runs_exit_function();
 	const bool own_process = runs_trapexit || _state.needs_own_process(code);
-	// In the last stage of a pipeline at a prompt the terminal is the producers',
-	// and the body runs in the shell's group (#523).
-	struct stage_lease {
-		tree_walking_executor* of;
-		~stage_lease() {
-			if (of != nullptr) [[unlikely]]
-				of->give_stage_terminal_back();
-		}
-	} const lease{_stage_job != nullptr && take_stage_terminal() ? this : nullptr};
 	if (!own_process) {
 		// Its pipeline or spawned command writes this capture's pipe, not the
 		// layer's string: a layer around it does not fork out from in there.
@@ -16327,6 +16337,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		_exit(status);
 	}
 
+	join_capture(pid);
 	close(pipe_fds[1]);
 	pass_missed_interrupt(&pid, 1);
 	drain_capture(pipe_fds[0], out);
@@ -16491,6 +16502,7 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 		std::fflush(nullptr);
 		_exit(status);
 	}
+	join_capture(pid);
 	::close(child_end);
 	_state.note_process_sub(pid);
 

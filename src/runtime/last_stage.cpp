@@ -62,7 +62,6 @@ constexpr auto kOneKey = std::chrono::seconds{keyboard_relay::kHandoffBound};
 // key typed after the join comes to the program twice: to many the second Ctrl-C
 // means "at once", so it is short.
 constexpr auto kDying = std::chrono::milliseconds{50};
-constexpr auto kPromptSubst = static_cast<size_t>(zsh_opt::row("promptsubst"));
 
 // The builtins that start no process, run no code and leave the jobs alone.
 // Sorted. `eval`, `.`, `trap`, `wait` and `fg` are not among them.
@@ -74,84 +73,6 @@ constexpr std::string_view kPlain[] = {
 	"unalias",  "unset",   "unsetopt",  "vared",
 };
 static_assert(std::is_sorted(std::begin(kPlain), std::end(kPlain)));
-
-// Whether expanding `text` can run nothing that the text itself shows: no `$( )`,
-// no backquote, no process substitution, no `${(e)x}` or `${(%)x}`, which expand a
-// value, and no glob qualifier with code (`*(e:cmd:)`, `*(+f)`). `calls`: the shell
-// has math functions of its own, which `$(( ))` may call.
-// `depth`: how many parentheses of arithmetic it begins in.
-[[nodiscard]] bool expands_without_commands(std::string_view text, bool calls,
-                                            uint32_t depth = 0) noexcept {
-	bool quoted = false;   // in "..."
-	uint32_t braces = 0;   // in ${ }, where a quote says nothing here
-	char before = '\0';
-	for (size_t i = 0; i < text.size(); before = text[i++]) {
-		const std::string_view rest = text.substr(i);
-		const char c = rest[0];
-		if (c == '\\') {
-			++i;
-			if (i == text.size())
-				break;
-			continue;
-		}
-		if (c == '`')
-			return false;
-		if (rest.starts_with("$((")) {
-			if (calls)
-				return false;
-			i += 2;
-			depth += 2;
-			continue;
-		}
-		if (rest.starts_with("$("))
-			return false;
-		if (rest.starts_with("${")) {
-			++braces;
-			if (rest.starts_with("${(") &&
-			    rest.substr(0, rest.find(')')).find_first_of("e%") != std::string_view::npos)
-				return false;
-			++i;
-			continue;
-		}
-		if (c == '}' && braces != 0)
-			--braces;
-		if (depth != 0) {  // no word, and so no glob
-			depth += c == '(' ? 1 : c == ')' ? -1 : 0;
-			continue;
-		}
-		if (c == '"' && braces == 0)
-			quoted = !quoted;
-		if (quoted)
-			continue;
-		if (c == '\'' && braces == 0) {
-			const size_t end = text.find('\'', i + 1);
-			i = end == std::string_view::npos ? text.size() - 1 : end;
-			continue;
-		}
-		if (rest.starts_with("<(") || rest.starts_with(">("))
-			return false;
-		// `=(cmd)` begins a word, and `a=(x)` does not.
-		const bool begins = before == '\0' || std::string_view{" \t\n(="}.find(before) != std::string_view::npos;
-		if (begins && rest.starts_with("=("))
-			return false;
-		if (c == '(' && braces == 0 && !begins && before != '[' && before != '|' &&
-		    rest.substr(0, rest.rfind(')')).find_first_of("e+") != std::string_view::npos)
-			return false;
-	}
-	return true;
-}
-
-// Whether the stage redirects its own standard input: under multios that and the
-// pipe are read together, by a process.
-[[nodiscard]] bool reads_more_than_the_pipe(const tree& t, node_index stage) noexcept {
-	for (uint32_t i = 0; i < t[stage].children_count; ++i) {
-		const node& r = t[t.child_of(t[stage], i)];
-		if (r.kind == node_kind::redirect && (r.aux == 0xFFFFFFFFu || r.aux == 0) &&
-		    t.text_of_token(syntax::redirect_operator(t, r)).starts_with('<'))
-			return true;
-	}
-	return false;
-}
 
 [[nodiscard]] bool stopped_by_the_terminal(int wait_status) noexcept {
 	return WIFSTOPPED(wait_status) &&
@@ -171,17 +92,13 @@ bool tree_walking_executor::stage_runs_at_prompt(const tree& t, node_index stage
 		return false;
 	// Without SIGCHLD nothing says what became of the other stages.
 	return _state.signals().disposition_of(SIGCHLD) != disposition::ignore && !in_layer() &&
-	       _capture_layers == 0 && _state.captured_output() == nullptr &&
-	       !reads_more_than_the_pipe(t, stage);
+	       _capture_layers == 0 && _state.captured_output() == nullptr;
 }
 
-// WHAT THE TEXT DOES NOT SHOW may still run a `$( )` in the stage: a value that is
-// a glob with code (`${~x}`), an array subscript with one, a trap's commands. It
-// has the terminal for its length (stage_lease). A Ctrl-Z in it is answered when it
-// is over, as a prompt's `$( )` never stops.
+// Whether every command of the stage is a program, or a builtin that runs no shell
+// code itself.
 bool tree_walking_executor::stage_is_plain(const tree& t, node_index n) const {
 	const node& self = t[n];
-	const bool calls = (_state.recorded_mode() & arith_calls) != 0;
 	switch (self.kind) {
 		case node_kind::pipeline: return true;  // asked when it runs
 		case node_kind::simple_command: return stage_command_is_plain(t, n);
@@ -189,16 +106,8 @@ bool tree_walking_executor::stage_is_plain(const tree& t, node_index n) const {
 		case node_kind::assignment:
 		case node_kind::extended_assignment:
 		case node_kind::redirect:
+		case node_kind::here_doc:
 		case node_kind::arith_command:
-			if ((self.kind == node_kind::arith_command && calls) ||
-			    !expands_without_commands(t.text_of(self), calls,
-			                              self.kind == node_kind::arith_command ? 1 : 0))
-				return false;
-			break;
-		case node_kind::for_arith:
-			if (calls || !expands_without_commands(t.text_of_token(t.token_at(self.first_token + 1)), calls, 1))
-				return false;
-			break;
 		case node_kind::compound_list:
 		case node_kind::and_or:
 		case node_kind::negation:
@@ -206,6 +115,7 @@ bool tree_walking_executor::stage_is_plain(const tree& t, node_index n) const {
 		case node_kind::while_loop:
 		case node_kind::until_loop:
 		case node_kind::for_loop:
+		case node_kind::for_arith:
 		case node_kind::repeat_loop:
 		case node_kind::case_clause:
 		case node_kind::case_item:
@@ -220,35 +130,19 @@ bool tree_walking_executor::stage_is_plain(const tree& t, node_index n) const {
 		case node_kind::cond_or: break;
 		default: return false;
 	}
-	uint32_t redirections = 0;
-	for (uint32_t i = 0; i < self.children_count; ++i) {
-		const node_index child = t.child_of(self, i);
-		redirections += t[child].kind == node_kind::redirect ? 1 : 0;
-		if (!stage_is_plain(t, child))
+	for (uint32_t i = 0; i < self.children_count; ++i)
+		if (!stage_is_plain(t, t.child_of(self, i)))
 			return false;
-	}
-	return redirections < 2;  // two may be one multios, and that a process
+	return true;
 }
 
 bool tree_walking_executor::stage_command_is_plain(const tree& t, node_index n) const {
 	const node& self = t[n];
-	uint32_t redirections = 0;
-	enum class at : uint8_t { name, after_builtin, words, no_words } where = at::name;
-	bool prints = false;  // `print`, under promptsubst
+	enum class at : uint8_t { name, after_builtin, no_words } where = at::name;
 	for (uint32_t i = 0; i < self.children_count; ++i) {
-		const node_index child = t.child_of(self, i);
-		const node& one = t[child];
-		if (one.kind != node_kind::word || where == at::words) {
-			redirections += one.kind == node_kind::redirect ? 1 : 0;
-			if (redirections > 1 || !stage_is_plain(t, child))
-				return false;
-			// `print -P $v` runs the `$( )` in it.
-			if (const std::string_view word = t.text_of(one);
-			    prints && one.kind == node_kind::word && word.starts_with('-') &&
-			    word.find('P') != std::string_view::npos)
-				return false;
+		const node& one = t[t.child_of(self, i)];
+		if (one.kind != node_kind::word)
 			continue;
-		}
 		// `exec 3<f`, and never `exec cmd`: nobody means to close the terminal
 		// with a pipeline.
 		if (where == at::no_words)
@@ -268,27 +162,9 @@ bool tree_walking_executor::stage_command_is_plain(const tree& t, node_index n) 
 			continue;
 		}
 		const builtin_lookup found = find_builtin(_state, name);
-		if (found.kind == builtin_kind::none && !found.extension) {
-			where = at::words;  // a program, in the producers' group
-			continue;
-		}
-		if (!std::ranges::binary_search(kPlain, name))
-			return false;
-		if (found.kind == builtin_kind::none || found.extension)
-			return false;
-		// They run the chpwd hook.
-		if ((name == "cd" || name == "chdir" || name == "pushd" || name == "popd") &&
-		    _state.has_hook(shell_state::hook_function::chpwd))
-			return false;
-		// So do the prompts of `vared`.
-		if (_state.zsh_option_on(kPromptSubst)) [[unlikely]] {
-			if (name == "vared")
-				return false;
-			prints = name == "print";
-		}
-		if (name == "let" && (_state.recorded_mode() & arith_calls) != 0)
-			return false;
-		where = at::words;
+		return found.kind == builtin_kind::none
+		           ? !found.extension  // a program, in the producers' group
+		           : !found.extension && std::ranges::binary_search(kPlain, name);
 	}
 	return true;
 }
@@ -305,7 +181,7 @@ int tree_walking_executor::run_last_stage_at_prompt(stage_job& job, node_index s
 	}
 	_stage_job = job.outer;
 	if (_stage_job == nullptr)
-		_stage_stop_owed = false;
+		_stage_stop_owed = _stage_look_owed = false;
 	if (job.in_child) {
 		if (job.leaves)
 			leave_rest(status);
@@ -361,7 +237,7 @@ void tree_walking_executor::look_at_stage(stage_job& job, size_t which) {
 		note_stage(job, which, got > 0 ? status : kNoChild);
 		// It wanted the terminal while the shell had it, and has it now.
 		if (job.now[which] == job_phase::stopped && stopped_by_the_terminal(status) &&
-		    !_stage_terminal_taken && ::tcgetpgrp(_state.tty_fd()) == job.group) {
+		    !_stage_terminal_taken && ::tcgetpgrp(job.tty) == job.group) {
 			job.now[which] = job_phase::running;
 			(void)::kill(-job.group, SIGCONT);
 		}
@@ -390,19 +266,20 @@ bool tree_walking_executor::stage_can_stop() const noexcept {
 // on, and it is answered as soon as the stage's own commands do.
 void tree_walking_executor::stop_later(pid_t group) noexcept {
 	_stage_stop_owed = true;
+	look_later();
 	(void)::kill(-group, SIGCONT);
 }
 
 void tree_walking_executor::pay_owed_stop() noexcept {
 	if (!stage_can_stop())
-		return;
+		return look_later();
 	_stage_stop_owed = false;
 	if (const pid_t group = stage_group(); group != 0) {
 		(void)::kill(-group, SIGTSTP);
 		return;
 	}
 	g_key_stop = 1;
-	note_stage_news();
+	look_later();
 }
 
 void tree_walking_executor::interrupt_noted() noexcept {
@@ -411,38 +288,86 @@ void tree_walking_executor::interrupt_noted() noexcept {
 		at->noted = now;
 }
 
+// A Ctrl-C the producers had and the shell had not: its own from here on.
+void tree_walking_executor::note_key_interrupt() noexcept {
+	interrupt_noted();
+	_state.signals().note_pending(SIGINT);
+}
+
+// Once, however many of them it killed, and the program beside them.
+bool tree_walking_executor::interrupt_among_producers() noexcept {
+	bool interrupted = false;
+	const auto now = tl::steady_clock::now();
+	for (stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer) {
+		bool key = false;
+		for (size_t i = 0; i < at->pids.size(); ++i)
+			key = key || (at->now[i] == job_phase::ended && WIFSIGNALED(at->ended[i]) &&
+			              WTERMSIG(at->ended[i]) == SIGINT);
+		if (key && !std::exchange(at->interrupted, true))
+			interrupted = interrupted || now - at->noted > kOneKey;
+	}
+	return interrupted;
+}
+
+void tree_walking_executor::look_while_waiting() noexcept {
+	g_stage_news = 0;
+	if (_stage_job == nullptr || _stage_job->in_child)
+		return;
+	(void)look_at_producers();
+	if (const pid_t group = stage_group(); group != 0 && producer_stopped())
+		stop_later(group);
+	if (interrupt_among_producers())
+		note_key_interrupt();
+	look_later();
+}
+
+void tree_walking_executor::put_in_stage(pid_t pid) noexcept {
+	const pid_t group = stage_group();
+	if (group == 0)
+		return;
+	(void)::setpgid(pid, group);
+	// The key came before it was among them.
+	if (const int key = look_at_producers(); key == SIGINT || key == SIGQUIT)
+		(void)::kill(pid, key);
+	look_later();
+}
+
+void tree_walking_executor::leave_stages_in_child() noexcept {
+	if (const pid_t group = stage_group(); group != 0)
+		(void)::setpgid(0, group);
+	for (stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
+		at->in_child = true;
+	_stage_terminal_taken = _stage_stop_owed = _stage_look_owed = false;
+	g_stage_watch = 0;
+	g_stage_news = 0;
+}
+
 // What became of the other stages, and what that means for the shell's own.
 void tree_walking_executor::look_at_stages() {
 	g_stage_news = 0;
+	_stage_look_owed = false;
 	(void)look_at_producers();
 	if (_stage_job == nullptr || _stage_job->in_child || _stage_job->cut_by != 0)
 		return;
 	stage_job& job = *_stage_job;
 	bool over = false;
-	bool interrupted = false;
+	const bool interrupted = interrupt_among_producers();
 	bool quit = take_key_quit();
 	bool running = false;
-	const auto now = tl::steady_clock::now();
 	for (stage_job* at = &job; at != nullptr && !at->in_child; at = at->outer) {
 		over = (at->left == 0 && !std::exchange(at->reclaimed, true)) || over;
-		bool key = false;
 		for (size_t i = 0; i < at->pids.size(); ++i) {
 			const int ended = at->ended[i];
-			if (at->now[i] == job_phase::ended && WIFSIGNALED(ended)) {
-				key = key || WTERMSIG(ended) == SIGINT;
-				quit = quit || WTERMSIG(ended) == SIGQUIT;
-			}
+			quit = quit || (at->now[i] == job_phase::ended && WIFSIGNALED(ended) &&
+			                WTERMSIG(ended) == SIGQUIT);
 			running = running || at->now[i] == job_phase::running ||
 			          (at->now[i] == job_phase::stopped && stopped_by_the_terminal(ended));
 		}
-		// Once, however many of them it killed, and the program beside them.
-		if (key && !std::exchange(at->interrupted, true))
-			interrupted = interrupted || now - at->noted > kOneKey;
 	}
 	if (over)
 		reclaim_terminal();
 	if (interrupted)
-		note_interrupt_after_handoff(SIGINT);
+		note_key_interrupt();
 
 	const pid_t group = stage_group();
 	if (quit && !interrupted && in_the_stage() &&
@@ -510,10 +435,11 @@ pid_t tree_walking_executor::reap_in_stage(std::span<const pid_t> pids, int flag
                                            int* status) noexcept {
 	const int until = WEXITED | ((flags & WUNTRACED) != 0 ? WSTOPPED : 0);
 	const auto joined = tl::steady_clock::now();
+	const bool foreground = (flags & WUNTRACED) != 0;
 	bool first = true;
 	for (;;) {
 		g_stage_news = 0;
-		if (const int key = look_at_producers(); key != 0 && (flags & WUNTRACED) != 0 &&
+		if (const int key = look_at_producers(); key != 0 && foreground &&
 		                                        (first || tl::steady_clock::now() - joined < kDying))
 			for (const pid_t pid : pids)
 				(void)::kill(pid, key);
@@ -522,6 +448,9 @@ pid_t tree_walking_executor::reap_in_stage(std::span<const pid_t> pids, int flag
 		const bool stops = stage_can_stop();
 		if (group != 0 && !stops && producer_stopped())
 			stop_later(group);
+		// Typed while the shell expanded the program's words.
+		if (_stage_stop_owed && foreground && stops && group != 0)
+			pay_owed_stop();
 		pid_t over = 0;
 		for (size_t i = 0; over == 0 && i < pids.size(); ++i)
 			over = still_running(pids[i], until) ? 0 : pids[i];
@@ -557,7 +486,12 @@ pid_t tree_walking_executor::reap_in_stage(std::span<const pid_t> pids, int flag
 				continue;
 			}
 		}
-		note_stage_news();  // the next boundary looks at what this only waited past
+		// At a prompt a `$( )` is in the shell's group, and the key comes to both. Here
+		// it came to the producers', which had the terminal, and may all be over.
+		if (!foreground && got > 0 && WIFSIGNALED(*status) && WTERMSIG(*status) == SIGINT &&
+		    !_stage_job->in_child && ::tcgetpgrp(_stage_job->tty) != ::getpgrp())
+			note_key_interrupt();
+		look_later();  // the next boundary looks at what this only waited past
 		return got;
 	}
 }
@@ -604,20 +538,16 @@ void tree_walking_executor::cut_stages() noexcept {
 	_flow = control_flow::interrupted;
 }
 
-// And in the child that goes on with them their producers are nobody's.
+// In the child that goes on with them.
 void tree_walking_executor::goes_on_in_child(bool leaves) noexcept {
 	stage_job* outermost = nullptr;
-	for (stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer) {
-		at->in_child = true;
+	for (stage_job* at = _stage_job; at != nullptr; at = at->outer) {
 		at->cut_by = 0;
 		if (at->callbacks == _callback_depth)
 			outermost = at;
 	}
 	if (leaves && outermost != nullptr)
 		outermost->leaves = true;
-	_stage_terminal_taken = _stage_stop_owed = false;
-	g_stage_watch = 0;
-	g_stage_news = 0;
 	_flow = control_flow::normal;
 }
 
@@ -760,7 +690,7 @@ void tree_walking_executor::return_stage_terminal(stage_job& job) noexcept {
 	// before it dies takes what was typed after the key.
 	if (_state.signals().pending(SIGINT) && !std::exchange(job.interrupted, true))
 		(void)::kill(-job.group, SIGINT);
-	(void)::tcsetpgrp(_state.tty_fd(), job.group);
+	(void)::tcsetpgrp(job.tty, job.group);
 	bool wanted = false;
 	for (stage_job* at = &job; at != nullptr && !at->in_child; at = at->outer)
 		for (size_t i = 0; at->cut_by != SIGTSTP && i < at->pids.size(); ++i)

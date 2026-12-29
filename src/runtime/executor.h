@@ -179,6 +179,13 @@ struct job_count {
 	std::size_t stopped = 0;
 };
 
+// How reading a spawned command's capture ended: at the pipe's end (`eof`),
+// or at the command's exit with the pipe ended too (`exited`) or still held
+// open by something it left running (`held`). The command is never reaped
+// here: in every case it is the caller's to reap, and after an exit the
+// reap does not block.
+enum class drain_end : uint8_t { eof, exited, held };
+
 class tree_walking_executor final : public executor, private shell_state::hook_runner {
 public:
 	// THE WAY OUT OF A SESSION WITH JOBS (#460), for the session to decide on.
@@ -989,6 +996,7 @@ private:
 		const syntax::tree* t = nullptr;
 		syntax::node_index n{};
 		pid_t group = 0;
+		int tty = -1;                // the shell's, which it has not in a layer
 		std::span<const pid_t> pids;
 		std::span<int> ended;        // the wait statuses
 		std::span<job_phase> now;
@@ -1036,6 +1044,31 @@ private:
 	void stop_later(pid_t group) noexcept;
 	void pay_owed_stop() noexcept;
 	void interrupt_noted() noexcept;
+	void note_key_interrupt() noexcept;
+	[[nodiscard]] bool interrupt_among_producers() noexcept;
+	// In a wait that is no command boundary: a `$( )`'s, an open's.
+	[[gnu::cold, gnu::noinline]] void look_while_waiting() noexcept;
+	void look_later() noexcept {
+		_stage_look_owed = true;
+		g_any_pending = 1;
+	}
+	// The child of a `$( )` was started: in the producers' group, as a program is.
+	void join_capture(pid_t pid) noexcept {
+		if (_stage_job != nullptr && pid > 0) [[unlikely]]
+			put_in_stage(pid);
+	}
+	[[gnu::cold, gnu::noinline]] void put_in_stage(pid_t pid) noexcept;
+	// Every child of the shell, first thing: the producers are not its, and it is
+	// beside them until it makes a group of its own.
+	[[gnu::cold, gnu::noinline]] void leave_stages_in_child() noexcept;
+	// `read` of a capture. EINTR when a signal or the producers have news.
+	[[nodiscard]] ssize_t read_capture(int fd, char* into, size_t size) noexcept {
+		if (g_stage_news != 0) [[unlikely]]
+			look_while_waiting();
+		return read_unless(fd, into, size, [] { return hung_up() || g_stage_news != 0; });
+	}
+	void read_to_end(int fd, tl::string& sink) noexcept;
+	drain_end read_while_running(int fd, pid_t pid, tl::string& sink) noexcept;
 	void suspend_stage();
 	int suspend_stage_in_program(const syntax::tree& t, syntax::node_index n,
 	                             std::span<const pid_t> pids, std::span<const int> ended);
@@ -1433,7 +1466,7 @@ private:
 	bool open_onto(syntax::token_kind op, int fd, std::string_view target);
 	[[nodiscard]] int open_target(char* path, int flags);
 	[[nodiscard]] int open_unless_signalled(char* path, int flags);
-	[[nodiscard]] int open_ends_for() const;
+	[[nodiscard]] int open_ends_for();
 	// A token's text with its line continuations removed, the rewritten copy - when
 	// one is needed at all - taken from `blocks`. See the definition.
 	[[nodiscard]] std::string_view joined_text(std::string_view text,
@@ -1913,12 +1946,20 @@ private:
 	// EVERY FORK OF THE SHELL is one of these two: see process_room.h for what
 	// they do when there is no process to be had, and signals.h for the second.
 	[[nodiscard]] pid_t fork_child() noexcept {
-		const pid_t pid = fork_shell();
-		return pid != -1 ? pid : fork_once_there_is_room(fork_shell);
+		pid_t pid = fork_shell();
+		if (pid == -1) [[unlikely]]
+			pid = fork_once_there_is_room(fork_shell);
+		if (pid == 0 && _stage_job != nullptr) [[unlikely]]
+			leave_stages_in_child();
+		return pid;
 	}
 	[[nodiscard]] pid_t fork_child_for_keys() noexcept {
-		const pid_t pid = fork_for_keys();
-		return pid != -1 ? pid : fork_once_there_is_room(fork_for_keys);
+		pid_t pid = fork_for_keys();
+		if (pid == -1) [[unlikely]]
+			pid = fork_once_there_is_room(fork_for_keys);
+		if (pid == 0 && _stage_job != nullptr) [[unlikely]]
+			leave_stages_in_child();
+		return pid;
 	}
 	[[gnu::noinline]] pid_t fork_once_there_is_room(pid_t (*fork)() noexcept) noexcept;
 	[[nodiscard, gnu::noinline]] bool await_process(process_room& room, int& error) noexcept;
@@ -2599,6 +2640,7 @@ private:
 	stage_job* _stage_job = nullptr;
 	bool _stage_terminal_taken = false;  // by the shell, for a read of its own
 	bool _stage_stop_owed = false;       // a Ctrl-Z that came where nothing can stop
+	bool _stage_look_owed = false;       // news a wait has seen, for the next boundary
 	// The reader a Ctrl-Z may make a job, and the job once it has (#484).
 	struct {
 		stoppable_reader offer;
@@ -2614,11 +2656,7 @@ private:
 	class callback_scope {
 	public:
 		explicit callback_scope(tree_walking_executor& ex) noexcept : _ex(ex) { ++_ex._callback_depth; }
-		~callback_scope() {
-			--_ex._callback_depth;
-			if (_ex._stage_stop_owed) [[unlikely]]
-				note_stage_news();
-		}
+		~callback_scope() { --_ex._callback_depth; }
 		callback_scope(const callback_scope&) = delete;
 		callback_scope& operator=(const callback_scope&) = delete;
 

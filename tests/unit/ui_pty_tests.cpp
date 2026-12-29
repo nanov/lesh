@@ -5146,27 +5146,102 @@ TEST_P(UiPtyJobs, TheLastStageTakesWordsThatLookLikeCode) {
 	ASSERT_TRUE(run("echo a.txt | { read x; case $x in (*.txt|e*) y=\"see (e) it's\"; esac }; echo three:$y:"))
 		<< seen();
 	EXPECT_TRUE(shell->wait_for("three:see (e) it's:")) << seen();
-	// And these do hold code: a process, as before.
-	ASSERT_TRUE(run("x=0; : >~/f1; echo a | { read x; y=(~/f*(e:true:)) }; echo four:$x:")) << seen();
-	EXPECT_TRUE(shell->wait_for("four:0:")) << seen();
-	ASSERT_TRUE(run("setopt promptsubst; echo a | { read x; print -P $x }; echo five:$x:")) << seen();
-	EXPECT_TRUE(shell->wait_for("five:0:")) << seen();
+	// And these do hold code.
+	ASSERT_TRUE(run("x=0; : >~/f1; echo a | { read x; y=(~/f*(e:true:)) }; echo four:$x:$#y:")) << seen();
+	EXPECT_TRUE(shell->wait_for("four:a:1:")) << seen();
+	ASSERT_TRUE(run("setopt promptsubst; echo a | { read x; y=$(print -P '$(/bin/echo $x)') }; echo five:$y:")) << seen();
+	EXPECT_TRUE(shell->wait_for("five:a:")) << seen();
 }
 
-TEST_P(UiPtyJobs, ACommandSubstitutionTheScanCannotSeeHasTheTerminal) {
+TEST_P(UiPtyJobs, WhatTheLastStageReadsAndWritesByTheWay) {
+	ASSERT_TRUE(run("/bin/echo a | read x </dev/null; echo one:$x:")) << seen();
+	EXPECT_TRUE(shell->wait_for("one:a:")) << seen();
+	ASSERT_TRUE(run("x=; /bin/echo a | while read l; do x=$x$l; done <<<b; echo two:$x:")) << seen();
+	EXPECT_TRUE(shell->wait_for("two:ab:")) << seen();
+	ASSERT_TRUE(run("/bin/echo a | { read x; print $x >~/m1 >~/m2; /bin/echo $x >~/m3 >~/m4; "
+	                "y=$(cat ~/m[1-4] | tr -d '\n') }; echo three:$x:$y:")) << seen();
+	EXPECT_TRUE(shell->wait_for("three:a:aaaa:")) << seen();
+	ASSERT_TRUE(run("/bin/echo a | { read x; read y < <(/bin/echo b); read z < =(/bin/echo c) }; echo four:$x$y$z:"))
+		<< seen();
+	EXPECT_TRUE(shell->wait_for("four:abc:")) << seen();
+	ASSERT_TRUE(run("x=; /bin/echo a | { read x; echo $x > >(cat >~/o); y=$(<~/o) }; echo five:$x$y:")) << seen();
+	EXPECT_TRUE(shell->wait_for("five:aa:")) << seen();
+}
+
+TEST_P(UiPtyJobs, ACommandSubstitutionReadsThePipeBehindAProducerOnTheTerminal) {
+	// The producer keeps the terminal, and what the stage starts for a `$( )` never
+	// takes it: in the stage's words, in a glob's code, in a trap.
+	ASSERT_TRUE(run(": >~/f1; g='~/f1(e:gg:)'; gg() { v=$(/usr/bin/head -1) }; "
+	                "trap 'v=$(/usr/bin/head -1); /bin/sh -c '\\''echo sec-$((1 + 1)) >&2; exec head -1'\\'' >~/w' USR1")) << seen();
+	for (const std::string stage : {"v=$(/usr/bin/head -1)", "v=$(z=1; /usr/bin/head -1)",
+	                                "v=$(/usr/bin/head -1 | /bin/cat)", ": ${~g}",
+	                                "/bin/kill -USR1 $$; w=$(<~/w)"}) {
+		const std::size_t up = shell->count_of("up-2") + 1;
+		shell->type("w=; /bin/sh -c 'echo a; echo up-$((1 + 1)) >&2; exec cat' | { read x; " + stage +
+		            " }; echo \"got:$x:$v:$w:\"\r");
+		ASSERT_TRUE(shell->wait_until_up(up)) << stage << seen();
+		shell->type("one\r");
+		const bool trap = stage.find("USR1") != std::string::npos;
+		if (trap) {
+			ASSERT_TRUE(shell->wait_for("sec-2")) << seen();
+			shell->type("two\r");
+		}
+		shell->type("\x04");
+		ASSERT_TRUE(trap ? shell->wait_for("got:a:one:two:") : shell->wait_for("got:a:one::", up)) << stage << seen();
+		ASSERT_TRUE(prompt()) << stage << seen();
+	}
+}
+
+TEST_P(UiPtyJobs, KeysInACommandSubstitutionOfTheLastStage) {
+	for (const std::string& producer : {std::string{"/bin/echo a"},
+	                                    std::string{"/bin/sh -c 'echo a; exec sleep 1000'"}}) {
+		for (const std::string body : {"/bin/sh -c 'echo up-$((1 + 1)) >&2; read q </dev/tty; echo $q'",
+		                               "z=1; /bin/sh -c 'echo up-$((1 + 1)) >&2; read q </dev/tty; echo $q'",
+		                               "/bin/sh -c 'echo up-$((1 + 1)) >&2; read q </dev/tty; echo $q' | /bin/cat"}) {
+			const std::string line = producer + " | { read x; y=$(" + body + "); echo in-$y-; }; echo wr$((1 + 1))ong\r";
+			std::size_t up = shell->count_of("up-2") + 1;
+			const std::size_t over = shell->count_of("st:130:") + 1;
+			shell->type(line);
+			ASSERT_TRUE(shell->wait_until_up(up)) << body << seen();
+			shell->type("\x03");
+			ASSERT_TRUE(run("echo \"st:$?:\"")) << body << seen();
+			ASSERT_TRUE(shell->wait_for("st:130:", over)) << body << seen();
+		}
+	}
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+	EXPECT_EQ(shell->count_of("in--"), 0u) << seen();
+	// A Ctrl-Z stops nothing there, as at a prompt, and the stage once it is over.
+	shell->type("/bin/sh -c 'echo a; exec sleep 1000' | { read x; y=$(/bin/sh -c 'echo up-$((1 + 1)) >&2; "
+	            "read q </dev/tty; echo $q'); echo in-$y-; }; echo wr$((1 + 1))ong\r");
+	ASSERT_TRUE(shell->wait_until_up(shell->count_of("up-2") + 1)) << seen();
+	shell->type("\x1a");
+	ASSERT_TRUE(shell->wait_for("^Z")) << seen();
+	shell->type("l\r");
+	ASSERT_TRUE(shell->wait_for("lesh: suspended") && prompt()) << seen();
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+	shell->type("fg\r");
+	EXPECT_TRUE(shell->wait_for("in-l-")) << seen();
+	shell->type("\x03");
+	EXPECT_TRUE(prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, ACommandSubstitutionThatIsNotInTheTextReadsTheTerminal) {
 	// A glob with code in a value. The body reads the terminal, and hears its keys.
 	ASSERT_TRUE(run(": >~/f1; g='~/f1(e:gg:)'; gg() { v=$(/bin/sh -c 'echo up-$((1 + 1)) >&2; read q </dev/tty; "
 	                "echo $q') }")) << seen();
 	std::size_t up = 0;
 	for (const std::string& producer : {std::string{"/bin/echo a"}, std::string{"/bin/sh -c 'echo a; read q </dev/tty; echo $q'"}}) {
-		// The producer that reads it too gets the line after.
+		// The producer that reads it too gets the other line.
 		const std::string line = producer + " | { read x; : ${~g}; read z }; echo got:$x:$v:$z:\r";
 		shell->type(line);
 		ASSERT_TRUE(shell->wait_until_up(++up)) << seen();
 		shell->type("l\r");
 		if (up == 3)
 			shell->type("m\r");
-		ASSERT_TRUE(shell->wait_for(up == 1 ? "got:a:l::" : "got:a:l:m:") && prompt()) << seen();
+		ASSERT_TRUE(shell->wait_for("got:a:", up / 2 + 1) && prompt()) << seen();
+		EXPECT_EQ(shell->count_of("got:a:l::") + shell->count_of("got:a:l:m:") + shell->count_of("got:a:m:l:"),
+		          up / 2 + 1)
+			<< seen();
 		shell->type(line);
 		ASSERT_TRUE(shell->wait_until_up(++up)) << seen();
 		shell->type("\x03");
@@ -5227,6 +5302,32 @@ TEST_P(UiPtyJobs, AKeyComesOnceToAProgramOfTheLastStage) {
 	shell->type("\x03");
 	ASSERT_TRUE(run("echo st:$?:$(wc -l <~/ints | tr -d ' '):")) << seen();
 	EXPECT_TRUE(shell->wait_for("st:130:1:")) << seen();
+	// Typed before there is a program - the shell is about to start it, and waits
+	// for its last word - it is the program's too.
+	const std::string fifo = home.path() + "/fifo";
+	for (const std::string key : {"\x03", "\x1a"}) {
+		(void)::unlink(fifo.c_str());
+		ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+		const std::size_t up = shell->count_of("up-2") + 1;
+		shell->type("/bin/sh -c 'echo a; echo up-$((1 + 1)) >&2; exec sleep 1000' | { read x; "
+		            "/bin/sh -c 'sleep 0.3; echo ran-$0' $(<~/fifo); echo wr$((1 + 1))ong }; echo wr$((1 + 1))ong\r");
+		ASSERT_TRUE(shell->wait_until_up(up) && shell->wait_until_running("sleep")) << seen();
+		shell->type(key);
+		ASSERT_TRUE(shell->wait_for(key == "\x03" ? "^C" : "^Z", key == "\x03" ? 2 : 1)) << seen();
+		shell->drain_for(std::chrono::milliseconds{50});
+		const int go = ::open(fifo.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+		ASSERT_EQ(::write(go, "w", 1), 1);
+		shell->drain_for(std::chrono::milliseconds{200});
+		(void)::close(go);
+		ASSERT_TRUE(run("echo \"at:$?:\"")) << seen();
+		EXPECT_TRUE(shell->wait_for(key == "\x03" ? "at:130:" : "at:" + std::to_string(128 + SIGTSTP) + ":"))
+			<< seen();
+		EXPECT_EQ(shell->count_of("ran-w"), 0u) << seen();
+	}
+	shell->type("fg\r");
+	EXPECT_TRUE(shell->wait_for("ran-w")) << seen();
+	shell->type("\x03");
+	EXPECT_TRUE(prompt()) << seen();
 }
 
 TEST_P(UiPtyJobs, AProgramAndAFullPipeStopTwice) {
