@@ -5186,6 +5186,23 @@ void tree_walking_executor::run_pending_traps() {
 			deferred.set(static_cast<size_t>(signo));
 			continue;
 		}
+		const emulation shell = _state.current_emulation().shell;
+		uint32_t runs = 1;
+		// In sh for `wait`, which is to find no news in what this trap has told.
+		if (signo == SIGCHLD)
+			poll_jobs(own_jobs());
+		if (signo == SIGCHLD && shell != emulation::sh) {
+			if (shell == emulation::bash) {
+				reap_disowned();
+				if (int ended = 0;
+				    _process_sub_bang != 0 && reap(_process_sub_bang, WNOHANG, &ended) > 0)
+					jobs_to_add_to().remember(std::exchange(_process_sub_bang, 0),
+					                          status_from_wait(ended));
+			}
+			runs = std::exchange(_trap_news, 0);
+			if (runs == 0)
+				continue;
+		}
 		// The status around a trap is preserved: a trap must not clobber `$?` for
 		// the command that follows it.
 		const int saved = _state.last_status();
@@ -5198,16 +5215,30 @@ void tree_walking_executor::run_pending_traps() {
 		// runs the whole body, and leaves with the status it had.
 		const bool leaving = std::exchange(_exit_requested, false);
 		tl::string last;
-		const bool bash = _state.current_emulation().shell == emulation::bash;
+		const bool bash = shell == emulation::bash;
 		if (bash)
 			_state.running_command(last);
 		const command_pin_guard pinned{_state, bash ? &last : nullptr};
-		const int in_trap = run_trap_action(signo, function, command);
+		int in_trap = run_trap_action(signo, function, command);
+		while (--runs != 0 && !_exit_requested && _flow == control_flow::normal &&
+		       (!function || _trap_interrupts == 0)) {
+			if (!bash) {
+				if (_state.signals().disposition_of(signo) != disposition::handler)
+					break;
+				_state.set_last_status(saved);
+			}
+			in_trap = run_trap_action(signo, function, command);
+		}
 		_trap_running.reset(static_cast<size_t>(signo));
 		// The programs a CHLD trap ran are no reason to run it again: it would
-		// never end.
-		if (signo == SIGCHLD)
-			_state.signals().discard_pending(SIGCHLD);
+		// never end. Nor, in zsh, is a job that ended meanwhile.
+		if (signo == SIGCHLD) {
+			if (_state.like_zsh())
+				poll_jobs(own_jobs());
+			_trap_news = 0;
+			if (!bash)
+				_state.signals().discard_pending(SIGCHLD);
+		}
 		_state.set_trap_entry_status(outer);
 		// zsh: a TRAPxxx that returns non-zero is an interrupt.
 		if (function && _trap_interrupts != 0 && !_exit_requested && _flow == control_flow::normal) {
@@ -12056,6 +12087,9 @@ inline int tree_walking_executor::run_eval_operands(char* const* argv) {
 			this);
 	} else {
 		status = run_wait(argv.data());
+		if (std::exchange(_trap_ended_wait, false)) [[unlikely]]
+			status = _state.last_status();
+		end_wait();
 	}
 	flush_command_streams();
 	restore_fds(saved);
@@ -12082,6 +12116,15 @@ int tree_walking_executor::run_wait(char* const* argv) {
 	// and `wait --` waits for everything (#63). Reading argv[1] directly sent the
 	// separator itself to std::atoi.
 	const size_t first = first_operand(argv);
+	const bool heard = _state.traps_sigchld();
+	if (heard) [[unlikely]] {
+		const uint32_t before = _trap_news;
+		if (!_state.like_zsh())
+			poll_jobs(own_jobs());
+		if (_trap_news != before)
+			await_sigchld();  // for sh, which counts signals
+		_wait_began = _trap_news;
+	}
 	if (argv[first] == nullptr) {
 		// POSIX: with no operands, `wait` waits for ALL known children and its
 		// status is ZERO - not the last child's. Reporting the last one made
@@ -12113,6 +12156,8 @@ int tree_walking_executor::run_wait(char* const* argv) {
 				return 128 + signo;  // the rest stay waitable
 			if (table->numbered(number) != nullptr)
 				++i;  // it has stopped
+			if (heard && !chld_trap_after_reap()) [[unlikely]]
+				return 128 + SIGCHLD;
 		}
 		if (table != nullptr && bash)
 			table->forget_ended();
@@ -12128,6 +12173,8 @@ int tree_walking_executor::run_wait(char* const* argv) {
 			return 128 + SIGHUP;
 		if (signo != 0)
 			return status;
+		if (heard && !chld_trap_after_reap()) [[unlikely]]
+			return 128 + SIGCHLD;
 		if (status == 127 && argv[i][0] == '%' && _state.like_zsh())
 			return status;
 	}
@@ -12239,9 +12286,8 @@ int exit_descriptor(std::span<const pid_t> pids) noexcept {
 // POSIX XCU 2.11: a signal with a trap that arrives while `wait` blocks makes
 // it return at once, with a status above 128, and the trap runs after it. So
 // does Ctrl-C at a prompt, with no trap. That signal, or 0 once the child has
-// exited - or was never one - and the reap does not block. SIGCHLD is not one: a
-// CHLD trap fires for the very exit being waited for, and bash, zsh and dash all
-// report that child's status.
+// exited - or was never one - and the reap does not block. A CHLD trap has rules of
+// its own: see chld_trap_in_wait.
 //
 // NOT IN waitpid (#472). A signal that lands just before it is lost to it, and
 // an interactive host parks the wait and hears of a child only. What is waited
@@ -12250,6 +12296,14 @@ int exit_descriptor(std::span<const pid_t> pids) noexcept {
 // SA_RESTART.
 [[gnu::noinline]] int tree_walking_executor::await_exit(pid_t pid) {
 	signal_state& sigs = _state.signals();
+	const bool heard = hears_children();
+	struct held_signal {  // see chld_trap_in_wait
+		tree_walking_executor& shell;
+		~held_signal() {
+			if (std::exchange(shell._held_sigchld, false)) [[unlikely]]
+				shell._state.signals().note_pending(SIGCHLD);
+		}
+	} const held{*this};
 	if (pid <= 0 || (!sigs.any_signal_handler() && !sigs.interrupts_command(SIGINT)))
 		return 0;
 	const auto arrival = [&sigs]() {
@@ -12262,6 +12316,9 @@ int exit_descriptor(std::span<const pid_t> pids) noexcept {
 	};
 	if (const int signo = arrival(); signo != 0 || !still_running(pid))
 		return signo;
+	if (heard) [[unlikely]]
+		if (const wait_news news = chld_trap_in_wait(pid, false); news != wait_news::goes_on)
+			return news == wait_news::ends ? SIGCHLD : 0;
 	// Under job control a stop ends the wait too, which a SIGCHLD announces.
 	const int until = WEXITED | (_state.forms_process_groups() ? WSTOPPED : 0);
 	const int fd = exit_descriptor({&pid, 1});
@@ -12272,20 +12329,114 @@ int exit_descriptor(std::span<const pid_t> pids) noexcept {
 		while ((signo = arrival()) == 0 && !hung_up() &&
 		       ::waitid(P_PID, static_cast<id_t>(pid), &info, until | WNOWAIT) == -1 &&
 		       errno == EINTR) {
+			if (heard) [[unlikely]]
+				if (const wait_news news = chld_trap_in_wait(pid, true); news != wait_news::goes_on) {
+					signo = news == wait_news::ends ? SIGCHLD : 0;
+					break;
+				}
 		}
 		sigs.set_restart(true);
 		return signo;
 	}
 	while (still_running(pid, until)) {
-		const interruptible_wait wait{fd};
-		if ((signo = arrival()) != 0 || hung_up())
-			break;
-		before_blocking();
-		const int watched[] = {fd};
-		_state.cooperation().await_deadline(-1, watched);
+		{
+			const interruptible_wait wait{fd};
+			if ((signo = arrival()) != 0 || hung_up())
+				break;
+			// One that came since the last look is not slept over.
+			if (!heard || !sigs.pending(SIGCHLD)) [[likely]] {
+				before_blocking();
+				const int watched[] = {fd};
+				_state.cooperation().await_deadline(-1, watched);
+			}
+		}
+		if (heard) [[unlikely]]
+			if (const wait_news news = chld_trap_in_wait(pid, true); news != wait_news::goes_on) {
+				signo = news == wait_news::ends ? SIGCHLD : 0;
+				break;
+			}
 	}
 	::close(fd);
 	return signo;
+}
+
+// zsh and bash run a CHLD trap for another child at once, and `wait` goes on.
+// dash's `wait` ends with 128+SIGCHLD when another child has ended or stopped, and
+// bash's under `set -o posix` for the child it waits for as well; the trap runs
+// after it. `over`: `pid` has ended.
+auto tree_walking_executor::chld_trap_in_wait(pid_t pid, bool blocked) -> wait_news {
+	const auto ended = [pid] { return still_running(pid) ? wait_news::goes_on : wait_news::over; };
+	const emulation shell = _state.current_emulation().shell;
+	const bool posix = shell == emulation::bash && bash_posix();
+	if (shell == emulation::sh || posix) {
+		if (posix && !blocked)
+			return ended();
+		// Held until the wait is over: the next one is to cut it.
+		if (_state.signals().pending(SIGCHLD)) {
+			_state.signals().discard_pending(SIGCHLD);
+			_held_sigchld = true;
+		}
+		const uint32_t before = _trap_news;
+		poll_jobs(own_jobs());
+		_held_sigchld |= _trap_news != before;  // the reap may take a signal away
+		if (posix && !still_running(pid))
+			return wait_news::ends;
+		const wait_news now = ended();
+		return now == wait_news::goes_on && _trap_news != _wait_began ? wait_news::ends : now;
+	}
+	// The trap of `pid` itself comes after the reap.
+	if (!_state.signals().pending(SIGCHLD) || !still_running(pid))
+		return ended();
+	return run_chld_trap_in_wait() ? ended() : wait_news::ends;
+}
+
+bool tree_walking_executor::chld_trap_after_reap() {
+	const emulation shell = _state.current_emulation().shell;
+	if (_trap_news == 0 || shell == emulation::sh || !hears_children() ||
+	    (shell == emulation::bash && bash_posix()))
+		return true;
+	return run_chld_trap_in_wait();
+}
+
+// False when the trap ends the wait: `exit`, a TRAPCHLD that returns non-zero, and
+// `return` in bash. In zsh `return`, and in both `break` and `continue`, come after
+// the wait.
+bool tree_walking_executor::run_chld_trap_in_wait() {
+	if (run_traps_in_wait() == shell_state::trap_in_wait::goes_on)
+		return true;
+	if (_state.like_zsh() && !_exit_requested && _flow != control_flow::normal &&
+	    _flow != control_flow::interrupted) {
+		_held_flow = std::exchange(_flow, control_flow::normal);
+		_held_level = _flow_level;
+		return true;
+	}
+	_trap_ended_wait = true;
+	return false;
+}
+
+void tree_walking_executor::note_child_for_trap(int status) noexcept {
+	if (_state.current_emulation().shell != emulation::bash || _state.layer_depth() != 0 ||
+	    (!WIFEXITED(status) && !WIFSIGNALED(status)))
+		return;
+	++_trap_news;
+	_state.signals().note_pending(SIGCHLD);
+}
+
+void tree_walking_executor::note_job_for_trap(const job& one, job_phase was) noexcept {
+	if (_state.layer_depth() != 0)
+		return;
+	if (_state.current_emulation().shell == emulation::sh) {
+		++_trap_news;
+	} else if (_state.like_zsh() && one.phase() != was && one.phase() != job_phase::running) {
+		++_trap_news;
+		_state.signals().note_pending(SIGCHLD);
+	}
+}
+
+void tree_walking_executor::sigchld_trap_set() {
+	poll_jobs(own_jobs());
+	_trap_news = 0;
+	_state.signals().discard_pending(SIGCHLD);
 }
 
 // `wait`'s reap: 0 with `signo` set when a signal ended it, and the child is not
@@ -12332,6 +12483,11 @@ int tree_walking_executor::wait_for_any(std::span<const uint32_t> of, pid_t& end
 					return 128 + s;
 		if (hung_up()) [[unlikely]]
 			return 128 + SIGHUP;
+		if (sigs.pending(SIGCHLD) && hears_children() && !bash_posix()) [[unlikely]] {
+			if (!run_chld_trap_in_wait())
+				return 128 + SIGCHLD;
+			continue;
+		}
 		// None to be had when one ended meanwhile, which the next look sees, and
 		// for several children on Linux, which are looked at every 10 ms.
 		const int fd = exit_descriptor({running.data(), running.size()});
@@ -13606,7 +13762,7 @@ bool tree_walking_executor::stage_fits_lane(const tree& t, node_index stage, uin
 int tree_walking_executor::run_pipeline_without_fork(const tree& t, node_index n,
                                                      tl::arena_array<char>* capture,
                                                      uint64_t caught, int* ended_by) {
-	if (!_state.spawns_without_fork() || !_process_subs.empty())
+	if (!_state.spawns_without_fork() || !_process_subs.empty() || _state.counts_subshells())
 		return kLaneRefused;
 	// A terminal to hand over, or groups to form, is phase 8's. A `$( )`'s
 	// subshell had neither: it dropped the tty and stayed in the shell's group.
@@ -14791,6 +14947,8 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 		++_substitutions;
 		return true;
 	}
+	if (_state.counts_subshells()) [[unlikely]]
+		return false;
 	// zsh's DEBUG trap runs before the body's command in the subshell (#428),
 	// where `$(<file)` above runs no command.
 	if ((_state.signals().debug_trap() & signal_state::kDebugSubshell) != 0) [[unlikely]]
@@ -15199,7 +15357,7 @@ bool tree_walking_executor::body_fits_layer(const tree& t, std::string_view code
 // substitution's, after whatever the body printed before the fork.
 bool tree_walking_executor::capture_in_layer(const tree& inner, std::string_view code,
                                              tl::arena_array<char>& out) {
-	if (!_state.subshells_in_layer())
+	if (!_state.subshells_in_layer() || _state.counts_subshells())
 		return false;
 	// zsh's ZERR and DEBUG traps run in a subshell, and their actions could
 	// run anything.
@@ -15673,7 +15831,7 @@ int tree_walking_executor::run_layered_body(const tree& t, node_index body) {
 // child is forked first, and the `( )` replaces it (#306).
 bool tree_walking_executor::subshell_fits_layer() const noexcept {
 	if (!_state.subshells_in_layer() || _state.interactive() || _state.opts().monitor ||
-	    _state.tty_fd() >= 0 || _state.forms_process_groups())
+	    _state.tty_fd() >= 0 || _state.forms_process_groups() || _state.counts_subshells())
 		return false;
 	if (_state.opts().trace || _state.opts().no_exec)
 		return false;

@@ -396,18 +396,23 @@ TEST_F(CooperationTest, AChldTrapRunsRightAfterACaptureReapedBeforeItsSignal) {
 		std::string_view text;
 		return state.lookup("m", text) ? std::string{text} : std::string{"<unset>"};
 	};
-	for (const bool late : {false, true}) {
-		reap_first_cooperation host_late{late};
-		state.set_cooperation(host_late);
-		for (const char* body : {"/bin/echo a", ":; /bin/echo a; :", "/bin/echo a | cat",
-		                         ":; /bin/echo a | cat; :", ":; ulimit -n 64; echo a"}) {
-			(void)run(std::string{"n=0; trap 'n=1' CHLD; x=$("} + body + "); m=$n; trap - CHLD");
-			EXPECT_EQ(value_of_m(), "1") << body << " late " << late;
+	// Not in the zsh presets, where only a background job is news to the trap (#531).
+	for (const emulation shell : {emulation::sh, emulation::bash, emulation::lesh}) {
+		state.install_emulation({shell, true});
+		const char* const heard = shell == emulation::lesh ? "0" : "1";
+		for (const bool late : {false, true}) {
+			reap_first_cooperation host_late{late};
+			state.set_cooperation(host_late);
+			for (const char* body : {"/bin/echo a", ":; /bin/echo a; :", "/bin/echo a | cat",
+			                         ":; /bin/echo a | cat; :", ":; ulimit -n 64; echo a"}) {
+				(void)run(std::string{"n=0; trap 'n=1' CHLD; x=$("} + body + "); m=$n; trap - CHLD");
+				EXPECT_EQ(value_of_m(), heard) << body << " late " << late << " in " << static_cast<int>(shell);
+			}
+			state.set_subshells_in_layer(false);
+			(void)run("n=0; trap 'n=1' CHLD; x=$(:; echo a); m=$n; trap - CHLD");
+			EXPECT_EQ(value_of_m(), heard) << "forked, late " << late;
+			state.set_subshells_in_layer(true);
 		}
-		state.set_subshells_in_layer(false);
-		(void)run("n=0; trap 'n=1' CHLD; x=$(:; echo a); m=$n; trap - CHLD");
-		EXPECT_EQ(value_of_m(), "1") << "forked, late " << late;
-		state.set_subshells_in_layer(true);
 	}
 	state.set_cooperation(noop_cooperation());
 	(void)::sigaction(SIGCHLD, &before, nullptr);

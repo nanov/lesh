@@ -78,3 +78,21 @@ ln -s "$TESTEE" bash; trap '' INT USR1
 ln -s "$TESTEE" bash; trap '' INT; ./bash -c 'trap - INT; kill -INT $$; echo alive'
 === expect
 alive
+
+--- a CHLD trap runs once for each process that ended (#531)
+trap 'echo chld' CHLD
+/usr/bin/true; echo 1; x=$(/usr/bin/true); echo 2; x=$(:); echo 3; ( : ); echo 4; echo a | read x; echo 5
+/bin/echo a | /bin/cat | /bin/cat; echo 6; kill -CHLD $$; echo 7; x=$(</etc/shells); echo 8
+/bin/sleep .1 & /bin/sleep .4; echo 9; /bin/sleep .1 | /bin/sleep .1 & /bin/sleep .4; echo 10
+/bin/cat <(echo b); /bin/sleep .2; echo 11; /bin/sleep .1 & disown; /bin/sleep .3; echo 12
+
+--- in wait at once, and wait goes on
+trap 'echo chld' CHLD
+/bin/sleep .1 & { /bin/sleep .5; echo last; } & wait; echo "s $?"
+{ /bin/sleep .5; echo last; exit 7; } & p=$!; /bin/sleep .1 & wait $p; echo "s $?"
+/bin/sleep .1 & /bin/sleep .4 & wait -n; echo "n $?"; wait; echo end
+
+--- under posix it ends wait with 128 and the signal
+set -o posix; trap 'echo chld' CHLD; s=$((128 + $(kill -l CHLD)))
+{ /bin/sleep .1; exit 7; } & wait $!; [ $? = $s ]; echo $?; wait $!; echo $?
+/bin/sleep .1 & /bin/sleep .4 & wait; [ $? = $s ]; echo $?; wait; echo $?

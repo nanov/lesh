@@ -1070,6 +1070,8 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 	}
 	if (trap_signo >= 0) [[unlikely]] {
 		_signals.set_function_trap(trap_signo);
+		if (trap_signo == SIGCHLD)
+			note_sigchld_trap();
 		if (trap_signo == kExitTrap && !_options.on(zsh_opt::opt::posixtraps))
 			_signals.set_exit_level(scope_level());
 	}
@@ -8019,10 +8021,14 @@ void shell_state::put_saved_trap(saved_trap& t) {
 			*entry = t.definition;
 		}
 		_signals.set_function_trap(t.signo);
+		if (t.signo == SIGCHLD)
+			note_sigchld_trap();
 	} else {
 		switch (t.how) {
 		case disposition::handler:
 			_signals.set_trap(t.signo, t.command);
+			if (t.signo == SIGCHLD)
+				note_sigchld_trap();
 			break;
 		case disposition::ignore:
 			_signals.set_ignore(t.signo);
@@ -8050,6 +8056,8 @@ bool shell_state::change_trap(int signo, trap_change what, std::string_view comm
 		return false;
 	case trap_change::command:
 		_signals.set_trap(signo, command);
+		if (signo == SIGCHLD)
+			note_sigchld_trap();
 		break;
 	}
 	if (signo == kExitTrap && !_options.on(zsh_opt::opt::posixtraps))

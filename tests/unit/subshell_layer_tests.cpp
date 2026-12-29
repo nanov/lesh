@@ -1471,8 +1471,8 @@ TEST_F(SubshellLayerEquivalence, ASenderBelowTheCommandOrGoneIsTheCommands) {
 
 TEST_F(SubshellLayerEquivalence, ADefaultIgnoreOrIgnoredSignalFromTheCommandDoesNothing) {
 	// The subshell's default action for WINCH and CHLD discards them, and it
-	// kept an ignore: the body goes on, and the trap does not run for them. A
-	// command's exit still gives the shell its SIGCHLD, as the subshell's did.
+	// kept an ignore: the body goes on, and the trap does not run for them, nor for
+	// the command's exit, which is no background job's (#531).
 	EXPECT_EQ(run("exec 2>/dev/null\n"
 	              "trap 'echo trapped-winch' WINCH\n"
 	              "x=$(:; /bin/sh -c 'kill -s WINCH $PPID; eval \"$TAKEN\"'; echo printed); s=$?; echo \"[$x] $s\"\n"
@@ -1482,7 +1482,7 @@ TEST_F(SubshellLayerEquivalence, ADefaultIgnoreOrIgnoredSignalFromTheCommandDoes
 	              "trap '' HUP\n"
 	              "x=$(:; /bin/sh -c 'kill -s HUP $PPID; eval \"$TAKEN\"'; echo printed); s=$?; echo \"[$x] $s\"\n")
 	              .out,
-	          "[printed] 0\ntrapped-chld\n[printed] 0\n[printed] 0\n");
+	          "[printed] 0\n[printed] 0\n[printed] 0\n");
 }
 
 TEST_F(SubshellLayerEquivalence, AnOutsidersSignalStillRunsTheTrap) {

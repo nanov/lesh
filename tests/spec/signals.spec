@@ -480,3 +480,14 @@ trap "echo a" INT; trap -p | grep -c "^trap -- - USR1$"
 --- a brace group's or an if's EXIT trap is the shell's, run outside them
 "$TESTEE" -c '{ trap "echo foo" EXIT; } >/dev/null'; echo "st=$?"
 "$TESTEE" -c 'if true; then trap "echo foo" EXIT; fi >/dev/null'; echo "st=$?"
+
+--- a CHLD trap runs at the next command, once for what came since (#531)
+trap 'echo chld' CHLD
+/usr/bin/true; echo 1; x=$(:); echo 2; ( : ); echo 3; echo a | read x; echo 4
+/bin/sleep .1 & /bin/sleep .4; echo 5; kill -CHLD $$; echo 6
+
+--- a child that ends beside the one that wait waits for ends wait
+trap 'echo chld' CHLD
+/bin/sleep .1 & wait; echo $?
+/bin/sleep .1 & /bin/sleep .5 & wait; [ $? -gt 128 ]; echo $?; wait; echo $?
+(/bin/sleep .5; exit 7) & p=$!; /bin/sleep .1 & wait $p; [ $? -gt 128 ]; echo $?; wait $p; echo $?

@@ -287,3 +287,51 @@ TRAPEXIT() { echo hi }; x=$(trap); echo "<$x>"; x=`trap`; echo "<$x>"; x=$(:; ev
 
 --- a function lists none its caller set, unless posixtraps
 TRAPEXIT() { echo hi }; f() { trap; echo "$(trap)" }; f; g() { TRAPEXIT() { echo ho }; trap; f }; g; unfunction TRAPEXIT; setopt posixtraps; TRAPEXIT() { echo hi }; f
+
+# WHAT A CHLD TRAP HEARS OF (#531): one job that is not in the foreground, not a
+# process and not a signal.
+
+--- a CHLD trap hears of no foreground command, pipeline, subshell or substitution
+trap 'echo chld' CHLD
+/usr/bin/true; /usr/bin/true; echo 1; x=$(/usr/bin/true); x=$(:); echo 2; /bin/echo a | /bin/cat; echo a | read x; echo 3
+( : ); ( /usr/bin/true ); echo 4; for i in 1 2 3; do /usr/bin/true; done; echo 5; ! /usr/bin/true; echo 6
+/bin/cat <(echo b); kill -CHLD $$; echo 7
+
+--- once of each background job, a pipeline or a group being one
+trap 'echo chld' CHLD
+/bin/sleep .1 & /bin/sleep .4; echo 1
+/bin/sleep .1 & /bin/sleep .1 & /bin/sleep .4; echo 2
+/bin/sleep .1 | /bin/sleep .1 & /bin/sleep .4; echo 3
+{ /usr/bin/true; /usr/bin/true; } & /bin/sleep .3; echo 4
+coproc /bin/sleep .1; /bin/sleep .4; echo 5
+
+--- of none in a subshell, and of none that was disowned
+trap 'echo chld' CHLD
+x=$(/bin/sleep .1 & wait); ( /bin/sleep .1 & wait ); echo 1; /bin/sleep .1 & disown; /bin/sleep .3; echo 2
+( trap 'echo own' CHLD; /bin/sleep .1 & wait ); echo 3
+
+--- in wait at once, and wait goes on
+trap 'echo chld' CHLD
+/bin/sleep .1 & { /bin/sleep .5; echo last; } & wait; echo "s $?"
+{ /bin/sleep .5; echo last; (exit 7) } & p=$!; /bin/sleep .1 & wait $p; echo "s $?"
+trap 'echo "in $?"' CHLD; { /bin/sleep .1; (exit 7) } & (exit 3); wait $!; echo "s $?"
+
+--- the trap may wait for, or disown, the job that is waited for
+trap 'echo c; wait %2; echo d' CHLD; /bin/sleep .1 & /bin/sleep .5 & wait; echo r
+trap 'echo c; disown %2; echo d' CHLD; /bin/sleep .1 & /bin/sleep .5 & wait %2; echo r
+
+--- once for a stop and once for the end, not for the start after it
+trap 'echo chld' CHLD
+/bin/sleep 1 & p=$!; /bin/sleep .1; echo 1; kill -STOP $p; /bin/sleep .3; echo 2; kill -CONT $p; /bin/sleep .1; echo 3; wait; echo 4
+
+--- of no job that had ended before the trap was set, nor while the trap runs
+/bin/sleep .1 & /bin/sleep .3; trap 'echo chld' CHLD; /usr/bin/true; echo 1
+trap 'echo chld; [[ -n $n ]] || { n=1; /bin/sleep .5 }' CHLD; /bin/sleep .1 & /bin/sleep .3 & /bin/sleep .2; echo 2; wait; echo 3
+
+--- TRAPCHLD the same, with the signal in $1
+TRAPCHLD() { echo "fn $(kill -l $1)"; }; /usr/bin/true; echo 1; /bin/sleep .1 & wait; echo 2
+"$TESTEE" -fc 'TRAPCHLD() { echo c; return 1; }; /bin/sleep .1 & /bin/sleep .3 & wait; echo no'; echo end
+
+--- exit and return in a trap that wait runs
+"$TESTEE" -fc 'trap "exit 3" CHLD; /bin/sleep .1 & /bin/sleep .3 & wait; echo no'; echo $?
+f() { /bin/sleep .1 & /bin/sleep .3 & wait; echo no; }; trap 'echo c; return 3' CHLD; f; echo $?

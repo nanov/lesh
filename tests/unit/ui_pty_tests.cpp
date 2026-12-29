@@ -1427,8 +1427,7 @@ TEST(UiPtyGitMarks, JobsWaitAndAChldTrapSeeNothingOfIt) {
 		shell.type("echo st-$?; wait; echo waited-$?\r");
 		ASSERT_TRUE(shell.wait_for("st-7")) << shell.seen();
 		ASSERT_TRUE(shell.wait_for("waited-0")) << shell.seen();
-		EXPECT_LE(shell.count_of("trapped"), 1u) << "only the ( ) was a child of the user's: " << shell.seen();
-		const std::size_t before = shell.count_of("trapped");
+		EXPECT_EQ(shell.count_of("trapped"), 0u) << shell.seen();
 		ASSERT_TRUE(in.wait_until_asked(shell, 3)) << shell.seen();
 		in.open_the_gate();
 		shell.drain_for(std::chrono::milliseconds{200});
@@ -1436,19 +1435,19 @@ TEST(UiPtyGitMarks, JobsWaitAndAChldTrapSeeNothingOfIt) {
 		ASSERT_TRUE(in.wait_until_asked(shell, 4)) << shell.seen();
 		shell.type("echo end-$((1 + 1))\r");
 		ASSERT_TRUE(shell.wait_for("end-2")) << shell.seen();
-		EXPECT_EQ(shell.count_of("trapped"), before) << shell.seen();
+		EXPECT_EQ(shell.count_of("trapped"), 0u) << shell.seen();
 		// Nor when another trap runs at the prompt while git is asked.
 		ASSERT_TRUE(in.wait_until_asked(shell, 5)) << shell.seen();
 		ASSERT_EQ(::kill(shell.child(), SIGUSR1), 0);
 		ASSERT_TRUE(shell.wait_for("usr1")) << shell.seen();
 		shell.drain_for(std::chrono::milliseconds{100});
-		EXPECT_EQ(shell.count_of("trapped"), before) << shell.seen();
+		EXPECT_EQ(shell.count_of("trapped"), 0u) << shell.seen();
 		// The trap is there for what is the user's.
-		shell.type("/usr/bin/true; echo one-$((1 + 1))\r");
+		shell.type("/usr/bin/true & wait; echo one-$((1 + 1))\r");
 		ASSERT_TRUE(shell.wait_for("one-2")) << shell.seen();
-		EXPECT_EQ(shell.count_of("trapped"), before + 1) << shell.seen();
+		EXPECT_EQ(shell.count_of("trapped"), 1u) << shell.seen();
 		shell.type("sleep 0.2 &\r");
-		ASSERT_TRUE(shell.wait_for("trapped", before + 2)) << shell.seen();
+		ASSERT_TRUE(shell.wait_for("trapped", 2)) << shell.seen();
 	}
 }
 
@@ -2451,8 +2450,7 @@ TEST(UiPty, AChildTrapFiresAfterACommand) {
 	// `trap 'cmd' CHLD` installs `record_signal`; the old save-once hub stomped
 	// it at the next reassert and went on chaining to the disposition from before
 	// the trap existed, so `g_pending[CHLD]` was never set and the body never ran.
-	// `/bin/echo` and not the builtin, because a builtin forks no child and there
-	// would be no SIGCHLD to catch.
+	// In the background: zsh's trap hears of no foreground command (#531).
 	const scratch_home home{kRc};
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.alive());
@@ -2461,7 +2459,7 @@ TEST(UiPty, AChildTrapFiresAfterACommand) {
 	shell.type("trap 'echo caught-$((1 + 1))' CHLD\r");
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
 
-	shell.type("/bin/echo ran\r");
+	shell.type("/bin/echo ran &\r");
 	EXPECT_TRUE(shell.wait_for("caught-2")) << "the CHLD trap never fired; saw: " << shell.seen();
 }
 
@@ -4396,6 +4394,27 @@ TEST_P(UiPtyJobs, AStoppedCommandIsAJobThatFgAndBgContinue) {
 	EXPECT_EQ(shell->count_of("up-2"), 1u) << seen();
 }
 
+// #531, zsh's rule: the end or the stop of one job that is not in the foreground.
+TEST_P(UiPtyJobs, AChldTrapHearsOfBackgroundJobsOnly) {
+	ASSERT_TRUE(run("trap 'echo heard-$((1 + 1))' CHLD")) << seen();
+	const auto heard = [&] { return shell->count_of("heard-2"); };
+	ASSERT_TRUE(run("/usr/bin/true; x=$(/usr/bin/true); /bin/echo a | /bin/cat; ( : )")) << seen();
+	EXPECT_EQ(heard(), 0u) << seen();
+	ASSERT_TRUE(run("sleep 0.2 | sleep 0.1 &")) << seen();
+	ASSERT_TRUE(shell->wait_for("heard-2")) << seen();
+	ASSERT_TRUE(run("sleep 0.1 & sleep 0.1 & wait")) << seen();
+	EXPECT_EQ(heard(), 3u) << seen();
+	ASSERT_TRUE(run("sleep 0.1 & sleep 0.1 & sleep 0.4")) << seen();
+	EXPECT_EQ(heard(), 5u) << seen();
+	ASSERT_TRUE(run("sleep 0.1 & fg")) << seen();
+	EXPECT_EQ(heard(), 5u) << seen();
+	ASSERT_TRUE(run("sleep 30 &")) << seen();
+	ASSERT_TRUE(run("kill -STOP %1; sleep 0.1; :")) << seen();
+	EXPECT_EQ(heard(), 6u) << seen();
+	ASSERT_TRUE(run("kill -KILL %1; sleep 0.1; :")) << seen();
+	EXPECT_EQ(heard(), 7u) << seen();
+}
+
 TEST_P(UiPtyJobs, AStoppedMiddleStageReturnsThePrompt) {
 	// ADR-0011's hang: the stage that stopped stood behind one that never would.
 	shell->type("/bin/sleep 1000 | /bin/sh -c 'echo up-$((1 + 1)) >&2; kill -STOP $$; echo woke-$((1 + 1))' | cat\r");
@@ -5344,10 +5363,11 @@ TEST_P(UiPtyJobs, TrapsDuringTheLastStage) {
 	EXPECT_TRUE(shell->wait_for("st:130:")) << seen();
 	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
 	ASSERT_TRUE(run("unfunction TRAPINT; trap '/bin/echo c | read t; echo chld:$t:' CHLD")) << seen();
-	shell->type("/bin/echo a | " + std::string{kProducer} + " | { read x; z=2 }; echo last:$x:$z:\r");
+	shell->type("sleep 0.2 & " + std::string{kProducer} + " | { read x; z=2 }; echo last:$x:$z:\r");
 	ASSERT_TRUE(shell->wait_until_up(3)) << seen();
+	ASSERT_TRUE(shell->wait_for("chld:c:")) << seen();
 	shell->type("b\r");
-	EXPECT_TRUE(shell->wait_for("chld:c:") && shell->wait_for("last:b:2:")) << seen();
+	EXPECT_TRUE(shell->wait_for("last:b:2:")) << seen();
 	EXPECT_TRUE(run("trap - CHLD")) << seen();
 }
 
@@ -5357,7 +5377,7 @@ TEST_P(UiPtyJobs, AProducerWaitsForTheTerminalATrapHas) {
 	ASSERT_TRUE(run("trap '[[ ! -s ~/pid || -e ~/on ]] || { /bin/sh -c \": >~/on; until ps -o stat= -p "
 	                "\\$(cat ~/pid) | grep -q T; do sleep 0.02; done; echo c\" | read t; echo chld:$t: }' CHLD"))
 		<< seen();
-	shell->type("/bin/sh -c 'until [ -s ~/pid ]; do sleep 0.02; done' | /bin/sh -c 'echo $$ >~/pid; "
+	shell->type("/bin/sh -c 'until [ -s ~/pid ]; do sleep 0.02; done' & /bin/sh -c 'echo $$ >~/pid; "
 	            "until [ -e ~/on ]; do sleep 0.02; done; read q </dev/tty; echo $q' | read x; "
 	            "echo last:$x:\r");
 	ASSERT_TRUE(shell->wait_for("chld:c:")) << seen();

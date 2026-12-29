@@ -1485,6 +1485,7 @@ private:
 	// no lazy layer is open.
 	bool fork_out_of_layer(shell_state::unscoped why) override;
 	shell_state::trap_in_wait run_traps_in_wait() override;
+	void sigchld_trap_set() override;
 	[[nodiscard]] bool at_the_top() const noexcept {
 		return _function_depth == 0 && _source_depth == 0;
 	}
@@ -1821,6 +1822,8 @@ private:
 				_state.cooperation().wait_child(pid, leaving ? flags | WNOHANG : flags, status);
 			if (got > 0 || (got == 0 && !leaving)) [[likely]] {
 				_children_seen += got > 0 ? 1 : 0;
+				if (got > 0 && _state.traps_sigchld()) [[unlikely]]
+					note_child_for_trap(*status);
 				return got;
 			}
 			if (hung_up()) {
@@ -1838,9 +1841,31 @@ private:
 	// next command boundary looks for it (#445). See await_sigchld.
 	void await_reaped_sigchld() const noexcept {
 		// Not for one a hang-up left running (abandon_child).
-		if (_state.traps_sigchld() && !hung_up()) [[unlikely]]
+		// zsh's and bash's trap counts what was reaped, not the signals.
+		if (_state.traps_sigchld() && !hung_up() &&
+		    _state.current_emulation().shell == emulation::sh) [[unlikely]]
 			await_sigchld();
 	}
+	// WHAT A CHLD TRAP HEARS OF (#531). zsh: one job that ended or stopped, and is
+	// not the one in the foreground. bash: one child that ended. The signal only says
+	// that there may be news. In sh it is the signal, as in dash, and the count is of
+	// processes and ends `wait`. Counted since the trap was set.
+	[[gnu::cold]] void note_child_for_trap(int status) noexcept;
+	[[gnu::cold]] void note_job_for_trap(const job& one, job_phase was) noexcept;
+	std::uint32_t _trap_news = 0;
+	std::uint32_t _wait_began = 0;  // _trap_news then
+	bool _held_sigchld = false;     // taken by a `wait` that it does not end
+	[[nodiscard]] bool hears_children() const noexcept {
+		return _state.traps_sigchld() && _state.layer_depth() == 0 &&
+		       !_trap_running[static_cast<size_t>(SIGCHLD)];
+	}
+	// A CHLD trap in `wait`: whether `wait` goes on.
+	enum class wait_news : uint8_t { goes_on, over, ends };
+	[[gnu::cold]] wait_news chld_trap_in_wait(pid_t pid, bool blocked);
+	// After what `wait` reaped, with its status not yet `$?`.
+	[[nodiscard]] bool chld_trap_after_reap();
+	[[nodiscard]] bool run_chld_trap_in_wait();
+	bool _trap_ended_wait = false;  // whose status is then the wait's
 	// EVERY FORK OF THE SHELL is one of these two: see process_room.h for what
 	// they do when there is no process to be had, and signals.h for the second.
 	[[nodiscard]] pid_t fork_child() noexcept {

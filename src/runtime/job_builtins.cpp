@@ -149,6 +149,9 @@ const job_table* tree_walking_executor::jobs_in_sight() noexcept {
 }
 
 void tree_walking_executor::poll_job(job& one) noexcept {
+	const bool heard = _state.traps_sigchld();
+	const job_phase was = heard ? one.phase() : job_phase::running;
+	bool news = false;
 	for (job_process& p : one.processes) {
 		while (p.now != job_phase::ended) {
 			int status = 0;
@@ -156,8 +159,11 @@ void tree_walking_executor::poll_job(job& one) noexcept {
 			if (got == 0)
 				break;
 			(void)one.note(p.pid, got > 0 ? status : kNoChild);
+			news = true;
 		}
 	}
+	if (heard && news) [[unlikely]]
+		note_job_for_trap(one, was);
 	go_on_with_rest(one);
 }
 
@@ -954,11 +960,26 @@ int tree_walking_executor::wait_for_job(job_table& table, job& one, int& signo,
 			return 128 + signo;
 		if (hung_up()) [[unlikely]]
 			return 128 + SIGHUP;
+		if (_state.traps_sigchld()) [[unlikely]] {
+			// The trap ran `wait` or `disown` itself.
+			if (table.with_process(pid) != &one) {
+				int known = 0;
+				return table.recall(pid, /*keep=*/!_state.like_zsh(), known) ? known : 0;
+			}
+			if (one.process(pid)->now == job_phase::ended)
+				continue;  // reaped with the other jobs
+		}
+		const job_phase was = one.phase();
 		int status = 0;
 		const pid_t got = reap(pid, foreground_flags(), &status);
 		if (got <= 0 && hung_up()) [[unlikely]]
 			return 128 + SIGHUP;
 		(void)one.note(pid, got > 0 ? status : kNoChild);
+		if (_state.traps_sigchld()) [[unlikely]] {
+			note_job_for_trap(one, was);
+			if (_state.current_emulation().shell == emulation::sh)
+				await_sigchld();
+		}
 		if (one.phase() == job_phase::stopped)
 			return one.status();
 	}

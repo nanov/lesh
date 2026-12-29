@@ -858,6 +858,9 @@ public:
 		return _layers.empty() ? _signals.disposition_of(SIGCHLD) == disposition::handler
 		                       : ((_layers.back().subshell_signals >> SIGCHLD) & 1) != 0;
 	}
+	// bash's and dash's CHLD trap hears of every child, and so of every subshell:
+	// under one, none is a layer or a builtin of this process (#531).
+	[[nodiscard]] bool counts_subshells() const noexcept { return traps_sigchld() && !like_zsh(); }
 	// What the window cannot act out (signal_state::needs_a_subshell): the
 	// command keeps the lazy fork's real subshell.
 	[[nodiscard]] bool signals_need_a_subshell() const noexcept {
@@ -3048,6 +3051,9 @@ public:
 		// held until end_wait.
 		virtual trap_in_wait run_traps_in_wait() { return trap_in_wait::goes_on; }
 		virtual void end_wait() {}
+		// A trap on SIGCHLD was set (#531): it does not hear of a job that has
+		// ended already.
+		virtual void sigchld_trap_set() {}
 		// The last stage of a pipeline at a prompt (#523), which the shell runs:
 		// its pipe is at its end, true when a stage before it had news to look
 		// at; and the terminal, which those stages have, for a read of the
@@ -3126,6 +3132,10 @@ public:
 	}
 	[[nodiscard]] trap_in_wait run_traps_in_wait() {
 		return _hook_runner != nullptr ? _hook_runner->run_traps_in_wait() : trap_in_wait::goes_on;
+	}
+	void note_sigchld_trap() {
+		if (_hook_runner != nullptr)
+			_hook_runner->sigchld_trap_set();
 	}
 	void end_wait() {
 		if (_hook_runner != nullptr)
