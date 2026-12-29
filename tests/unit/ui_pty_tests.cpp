@@ -4451,6 +4451,23 @@ TEST_P(UiPtyJobs, CtrlCEndsAListBeforeItsRightSide) {
 	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
 }
 
+// #543: a program that SIGQUIT killed gives the line up in zsh, not in bash. A QUIT trap
+// runs, and the line goes on.
+TEST_P(UiPtyJobs, AProgramKilledByQuitEndsTheLine) {
+	ASSERT_TRUE(run("q() { /bin/sh -c 'kill -QUIT $$'; }; f() { q; echo wr$((1 + 1))ong; }")) << seen();
+	std::size_t turn = 0;
+	for (const std::string line : {"f; echo wr$((1 + 1))ong", "q || echo wr$((1 + 1))ong",
+	                               "for i in 1 2; do q; echo wr$((1 + 1))ong; done", "eval 'q; echo wr$((1 + 1))ong'"}) {
+		ASSERT_TRUE(run(line)) << line << seen();
+		EXPECT_TRUE(shell->wait_for("]133;D;131;", ++turn)) << line << seen();
+	}
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+	ASSERT_TRUE(run("trap 'echo trap-$((1 + 1))' QUIT; q; echo on-$((1 + 1)); trap - QUIT")) << seen();
+	EXPECT_TRUE(shell->wait_for("trap-2") && shell->wait_for("on-2")) << seen();
+	ASSERT_TRUE(run("emulate bash; q; echo bash-$((1 + 1))")) << seen();
+	EXPECT_TRUE(shell->wait_for("bash-2")) << seen();
+}
+
 TEST_P(UiPtyJobs, AStoppedMiddleStageReturnsThePrompt) {
 	// ADR-0011's hang: the stage that stopped stood behind one that never would.
 	shell->type("/bin/sleep 1000 | /bin/sh -c 'echo up-$((1 + 1)) >&2; kill -STOP $$; echo woke-$((1 + 1))' | cat\r");
@@ -4908,8 +4925,10 @@ TEST_P(UiPtyKeyBetween, BeforeTheFirstJobIsTheJobs) {
 	ASSERT_TRUE(key_while_held("", "; /bin/sleep 1001 | cat", '\x1a')) << seen();
 	ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1001") && prompt()) << seen();
 	ASSERT_TRUE(run("kill -9 %1; wait %1")) << seen();
-	ASSERT_TRUE(key_while_held("", "; /bin/sleep 1000; echo st-$?", '\x1c')) << seen();
-	EXPECT_TRUE(shell->wait_for("st-131") && prompt()) << seen();
+	// A program that it killed ends the line, as in zsh (#543).
+	ASSERT_TRUE(key_while_held("", "; /bin/sleep 1000; echo wr$((1 + 1))ong", '\x1c')) << seen();
+	EXPECT_TRUE(shell->wait_for("lesh: quit       /bin/sleep 1000") && shell->wait_for("]133;D;131;") && prompt()) << seen();
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
 	// The line's own: it is dropped, and no job of the next one hears of it.
 	ASSERT_TRUE(key_while_held("", "; /bin/sh -c 'echo no-$((1 + 1))'", '\x03')) << seen();
 	ASSERT_TRUE(run("/bin/sh -c \"echo yes-$((1 + 1))-$?\"")) << seen();
@@ -4930,8 +4949,8 @@ TEST_P(UiPtyKeyBetween, ASigintAChildSendsAtOnceIsNoKey) {
 TEST_P(UiPtyKeyBetween, BetweenTwoJobsIsTheSecondOnes) {
 	ASSERT_TRUE(key_while_held("/bin/sleep 0; ", "; /bin/sleep 1000", '\x1a')) << seen();
 	ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000") && prompt()) << seen();
-	ASSERT_TRUE(key_while_held("/bin/sleep 0; ", "; /bin/sleep 1000; echo st-$?", '\x1c')) << seen();
-	EXPECT_TRUE(shell->wait_for("st-131") && prompt()) << seen();
+	ASSERT_TRUE(key_while_held("/bin/sleep 0; ", "; /bin/sleep 1000", '\x1c')) << seen();
+	EXPECT_TRUE(shell->wait_for("lesh: quit       /bin/sleep 1000") && shell->wait_for("]133;D;131;") && prompt()) << seen();
 }
 
 TEST_P(UiPtyKeyBetween, WithNoJobLeftIsForgotten) {

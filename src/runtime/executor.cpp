@@ -9638,8 +9638,11 @@ void tree_walking_executor::note_interrupt_after_handoff(int wait_status) {
 	// exits normally has handled its own interrupt, and the line it was part of
 	// carries on - the cooperative-exit discipline every shell keeps. WIFSIGNALED
 	// is what tells the two apart, and it is the whole of the distinction.
-	if (!WIFSIGNALED(wait_status) || WTERMSIG(wait_status) != SIGINT)
+	if (!WIFSIGNALED(wait_status) || WTERMSIG(wait_status) != SIGINT) {
+		if (WIFSIGNALED(wait_status) && WTERMSIG(wait_status) == SIGQUIT) [[unlikely]]
+			quit_after_handoff();
 		return;
+	}
 	if (_stage_job != nullptr) [[unlikely]]
 		interrupt_noted();
 	// AND THEN NOTHING ELSE IS ASKED. The disposition is `run_pending_traps`'s
@@ -9710,6 +9713,19 @@ void tree_walking_executor::note_interrupt_after_handoff(int wait_status) {
 	dfl.sa_flags = 0;
 	(void)sigaction(SIGINT, &dfl, nullptr);
 	(void)raise(SIGINT);
+}
+
+// zsh gives the line up for a program that SIGQUIT killed as well, or runs the QUIT
+// trap and goes on (#543). bash and dash go on. The last stage of a pipeline has an
+// answer of its own (look_at_stages).
+void tree_walking_executor::quit_after_handoff() {
+	signal_state& sigs = _state.signals();
+	if (!_state.like_zsh() || _stage_job != nullptr)
+		return;
+	if (sigs.disposition_of(SIGQUIT) == disposition::handler)
+		sigs.note_pending(SIGQUIT);
+	else if (sigs.interactive_defaults())
+		abandon_line(128 + SIGQUIT);
 }
 
 // SIGPIPE TO THE DEFAULT FOR A COMMAND ABOUT TO EXEC, unless the shell's own
