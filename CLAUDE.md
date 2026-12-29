@@ -78,7 +78,7 @@ script, the first prompt without a configuration and with
 faults more than 2 or system calls more than 1 over `tools/vitals.baseline` for
 this kind of machine. Times are printed and never fail. `noise` is a copy of the
 same binary; a failure with noise over half the limit says to run it again. Page
-faults also move with the machine's load and the build folder (#538): compare
+faults also move with the machine's load (#538): compare
 with the binary of the previous merge, in turns, before calling them a
 regression. When a growth is wanted, run it with `--update` and commit the
 baseline with the reason. A new kind of machine or macOS version needs its own
