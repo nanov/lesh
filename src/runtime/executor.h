@@ -1823,7 +1823,7 @@ private:
 			if (got > 0 || (got == 0 && !leaving)) [[likely]] {
 				_children_seen += got > 0 ? 1 : 0;
 				if (got > 0 && _state.traps_sigchld()) [[unlikely]]
-					note_child_for_trap(*status);
+					note_child_for_trap(*status, flags);
 				return got;
 			}
 			if (hung_up()) {
@@ -1850,9 +1850,11 @@ private:
 	// not the one in the foreground. bash: one child that ended. The signal only says
 	// that there may be news. In sh it is the signal, as in dash, and the count is of
 	// processes and ends `wait`. Counted since the trap was set.
-	[[gnu::cold]] void note_child_for_trap(int status) noexcept;
+	[[gnu::cold]] void note_child_for_trap(int status, int flags) noexcept;
 	[[gnu::cold]] void note_job_for_trap(const job& one, job_phase was) noexcept;
 	std::uint32_t _trap_news = 0;
+	bool _trap_waited = false;  // for a program, in the CHLD trap that runs
+	bool drop_news_in_trap() noexcept;
 	std::uint32_t _wait_began = 0;  // _trap_news then
 	bool _held_sigchld = false;     // taken by a `wait` that it does not end
 	[[nodiscard]] bool hears_children() const noexcept {

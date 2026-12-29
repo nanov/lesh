@@ -328,6 +328,14 @@ trap 'echo chld' CHLD
 /bin/sleep .1 & /bin/sleep .3; trap 'echo chld' CHLD; /usr/bin/true; echo 1
 trap 'echo chld; [[ -n $n ]] || { n=1; /bin/sleep .5 }' CHLD; /bin/sleep .1 & /bin/sleep .3 & /bin/sleep .2; echo 2; wait; echo 3
 
+--- a job that ends while the trap waits for a program is dropped, one that ends before or after that is not
+zmodload zsh/zselect; r() { /bin/sleep .1 & /bin/sleep .25 & wait; echo end; }
+trap 'echo chld; zselect -t 40' CHLD; r
+trap 'echo chld; /bin/sleep .4' CHLD; r
+trap 'echo chld; zselect -t 40; /usr/bin/true' CHLD; r
+trap 'echo chld; /usr/bin/true; zselect -t 40' CHLD; r
+f() { zselect -t 40; }; trap 'echo chld; f' CHLD; r
+
 --- TRAPCHLD the same, with the signal in $1
 TRAPCHLD() { echo "fn $(kill -l $1)"; }; /usr/bin/true; echo 1; /bin/sleep .1 & wait; echo 2
 "$TESTEE" -fc 'TRAPCHLD() { echo c; return 1; }; /bin/sleep .1 & /bin/sleep .3 & wait; echo no'; echo end

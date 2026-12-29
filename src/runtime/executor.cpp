@@ -5183,6 +5183,8 @@ void tree_walking_executor::run_pending_traps() {
 		// in sequence instead (bash: `n=5` from a trap that re-raises until n is 5),
 		// which is what a blocked signal does in C. Left pending for the caller.
 		if (_trap_running[static_cast<size_t>(signo)]) {
+			if (signo == SIGCHLD && _state.like_zsh() && drop_news_in_trap())
+				continue;
 			deferred.set(static_cast<size_t>(signo));
 			continue;
 		}
@@ -5219,24 +5221,29 @@ void tree_walking_executor::run_pending_traps() {
 		if (bash)
 			_state.running_command(last);
 		const command_pin_guard pinned{_state, bash ? &last : nullptr};
-		int in_trap = run_trap_action(signo, function, command);
-		while (--runs != 0 && !_exit_requested && _flow == control_flow::normal &&
-		       (!function || _trap_interrupts == 0)) {
+		int in_trap = 0;
+		for (;;) {
+			if (signo == SIGCHLD)
+				_trap_waited = false;
+			in_trap = run_trap_action(signo, function, command);
+			if (signo == SIGCHLD && _state.like_zsh() && drop_news_in_trap())
+				break;
+			if (--runs == 0 || _exit_requested || _flow != control_flow::normal ||
+			    (function && _trap_interrupts != 0))
+				break;
 			if (!bash) {
 				if (_state.signals().disposition_of(signo) != disposition::handler)
 					break;
 				_state.set_last_status(saved);
 			}
-			in_trap = run_trap_action(signo, function, command);
 		}
 		_trap_running.reset(static_cast<size_t>(signo));
 		// The programs a CHLD trap ran are no reason to run it again: it would
-		// never end. Nor, in zsh, is a job that ended meanwhile.
+		// never end. What ended while it ran none is.
 		if (signo == SIGCHLD) {
-			if (_state.like_zsh())
-				poll_jobs(own_jobs());
-			_trap_news = 0;
-			if (!bash)
+			if (bash)
+				_trap_news = 0;
+			else if (_trap_waited)
 				_state.signals().discard_pending(SIGCHLD);
 		}
 		_state.set_trap_entry_status(outer);
@@ -12414,7 +12421,22 @@ bool tree_walking_executor::run_chld_trap_in_wait() {
 	return false;
 }
 
-void tree_walking_executor::note_child_for_trap(int status) noexcept {
+// zsh looks for ended children where a CHLD trap waits for a program: the jobs that
+// ended by then run it no more, and those that end after that do. (It looks behind a
+// compound command in the trap as well, which is not followed here.)
+bool tree_walking_executor::drop_news_in_trap() noexcept {
+	if (!std::exchange(_trap_waited, false))
+		return false;
+	poll_jobs(own_jobs());
+	_trap_news = 0;
+	return true;
+}
+
+void tree_walking_executor::note_child_for_trap(int status, int flags) noexcept {
+	if (_trap_running[static_cast<size_t>(SIGCHLD)] && (flags & WNOHANG) == 0) {
+		_trap_waited = true;
+		_state.signals().note_pending(SIGCHLD);
+	}
 	if (_state.current_emulation().shell != emulation::bash || _state.layer_depth() != 0 ||
 	    (!WIFEXITED(status) && !WIFSIGNALED(status)))
 		return;
