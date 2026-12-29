@@ -644,7 +644,7 @@ void shell_state::clear_aliases() noexcept {
 		_aliases.for_each([&](std::string_view name, alias_entry&) { save_alias(name); });
 	if (_suffix_aliases) [[unlikely]] {
 		if (_packs_on != 0)
-			set_packs(0);
+			set_packs(_packs_on & alias_packs::kWithoutAliases);
 		for (const alias_row& row : aliases())
 			(void)erase_alias(row.name);
 		return;
@@ -653,7 +653,7 @@ void shell_state::clear_aliases() noexcept {
 	_aliases.clear();
 	_global_aliases = 0;
 	if (_packs_on != 0) [[unlikely]]
-		set_packs(0);
+		set_packs(_packs_on & alias_packs::kWithoutAliases);
 }
 
 namespace {
@@ -858,12 +858,14 @@ bool shell_state::erase_alias(std::string_view name) {
 // --- the alias packs (#519) ----------------------------------------------------
 
 void shell_state::set_packs(uint16_t on) noexcept {
-	_packs_on = on;
+	const uint16_t was = std::exchange(_packs_on, on);
 	_pack_letters = alias_packs::letters_of(on);
 	bool wanted = false;
 	for (size_t p = 0; p < alias_packs::kPacks; ++p)
 		wanted = wanted || (pack_is_on(p) && alias_packs::pack(p).wants_functions);
 	show_pack_builtins(wanted);
+	if (((was ^ on) & alias_packs::kWithoutAliases) != 0 && _pack_host != nullptr)
+		_pack_host->changed(_pack_host->self, was);
 }
 
 bool shell_state::pack_row_hidden(size_t row) const noexcept {

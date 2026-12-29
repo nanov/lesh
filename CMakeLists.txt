@@ -914,6 +914,7 @@ add_library(lesh_ui STATIC
 	src/ui/usage.cpp
 	src/ui/usage.h
 	src/ui/word_actions.cpp
+	src/ui/directory_trail.h
 	src/ui/word_actions.h
 	src/ui/history_picker.cpp
 	src/ui/history_picker.h

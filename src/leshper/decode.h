@@ -289,6 +289,14 @@ public:
 		return value == 1 || value == 2;
 	}
 
+	// OPTION-LEFT AS `ESC b`, AND OPTION-RIGHT AS `ESC f` (#539): Terminal.app, iTerm2
+	// and Ghostty can send these, the bytes of Alt-b and Alt-f. With one set, the two
+	// bytes are the arrow. Alt-b as the kitty protocol spells it stays Alt-b.
+	void read_as_arrows(bool escape_b, bool escape_f) noexcept {
+		_escape_b_is_left = escape_b;
+		_escape_f_is_right = escape_f;
+	}
+
 	// Drops everything held. For the loop's use when the terminal is handed to a
 	// child and taken back (#98), where the bytes in flight belonged to the child.
 	void reset() noexcept;
@@ -330,6 +338,8 @@ private:
 	bool _awaiting_position = false;
 	unsigned _position_row = 0;   // 1-based; 0 is none
 	bool _awaiting_replies = false;
+	bool _escape_b_is_left = false;
+	bool _escape_f_is_right = false;
 	std::optional<input_instant> _replies_until;
 	terminal_colors _colors{};
 	terminal_replies _replies{};

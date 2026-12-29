@@ -4,6 +4,7 @@
 
 #include "substrate/numeric.h"
 
+#include "runtime/alias_packs.h"
 #include "runtime/bash_tables.h"
 #include "runtime/diagnostic.h"
 #include "runtime/history_expand.h"
@@ -9758,6 +9759,21 @@ tree_walking_executor::plan_exec(const char* name,
 		plan.argv0 = take_argv0(prefix, kept);
 		if (plan.argv0 != nullptr) [[unlikely]]
 			prefix = {kept.data(), kept.size()};
+	}
+	// `man` in colours (#539). In front, so that `LESS_TERMCAP_md=x man ls` wins.
+	tl::vector<tl::string> colors;
+	tl::vector<std::string_view> colored;
+	if (_state.pack_is_on(alias_packs::kColoredManPages)) [[unlikely]] {
+		const std::string_view command{name};
+		if (const auto* const host = _state.host_of_packs();
+		    host != nullptr && (command == "man" || command == "dman" || command == "debman")) {
+			host->man_colors(host->self, colors);
+			for (const tl::string& one : colors)
+				colored.push_back(one.view());
+			for (const std::string_view one : prefix)
+				colored.push_back(one);
+			prefix = {colored.data(), colored.size()};
+		}
 	}
 	// `x=1 cmd` exports x to cmd only, laid over the block rather than written to
 	// the table, so the shell's own state is untouched by construction - and the

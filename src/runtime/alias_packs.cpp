@@ -449,14 +449,22 @@ struct pack_source {
 	std::string_view lines;
 	bool wants_functions = false;
 };
+constexpr std::string_view kNoAliases = "\n";
 constexpr pack_source kSources[] = {
 	{"brew", "Homebrew: bi installs, bubu brings everything up to date", kBrew},
+	{"colored-man-pages", "man in colours: bold, underlined and marked text", kNoAliases},
+	{"copybuffer", "Ctrl-O copies the line being typed", kNoAliases},
+	{"dirhistory", "Alt-Left and Alt-Right in the directories, Alt-Up, Alt-Down", kNoAliases},
 	{"docker", "containers, images, networks and volumes: dps, drit, dxcit", kDocker},
 	{"docker-compose", "docker compose: dcupd, dclf, dcdn", kDockerCompose},
 	{"git", "gst, gco, gcmsg, gp and the others", kGit, true},
 	{"kubectl", "k, and get, describe, edit and delete by kind: kgp, kdp", kKubectl},
 	{"npm", "npm: npmR runs a script, npmD adds a development package", kNpm},
+	{"sudo", "Esc Esc puts sudo in front of the line, or takes it away", kNoAliases},
 };
+static_assert(kSources[kColoredManPages].name == "colored-man-pages" &&
+              kSources[kCopyBuffer].name == "copybuffer" && kSources[kDirHistory].name == "dirhistory" &&
+              kSources[kSudo].name == "sudo");
 static_assert(std::size(kSources) == kPacks && kPacks <= sizeof(pack_set) * 8);
 
 // A NAME AS TWO NUMBERS, its bytes from the top and zeroes behind them, so that
@@ -549,7 +557,7 @@ struct table {
 	std::uint8_t packs[kRows]{};
 	std::uint8_t name_sizes[kRows]{};
 	std::uint16_t starts[kRows + 1]{};  // of the name, with its text right behind it
-	char pack_names[kPacks][16]{};
+	char pack_names[kPacks][20]{};
 	char abouts[kPacks][64]{};
 	char text[kTextBytes]{};
 };

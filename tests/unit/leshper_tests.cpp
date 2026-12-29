@@ -4341,3 +4341,26 @@ TEST(LeshperShellFunction, TheCursorClampsAndNeverSplitsACluster) {
 	(void)step(s, set_buffer{now, "e\xCC\x81z", 99});
 	EXPECT_EQ(cursor_of(s), 4u);
 }
+
+// #539: Option-Left of Terminal.app, iTerm2 and Ghostty. The kitty protocol's Alt-b and
+// a word with an Esc a while before it stay what they are.
+TEST(LeshperDecode, EscBIsAnArrowWhereItIsAskedFor) {
+	const auto key_of = [](const event& one) { return std::get<key_event>(one); };
+	const key_event alt_b = key_event::of(U'b', {.alt = true});
+	const key_event alt_f = key_event::of(U'f', {.alt = true});
+	const key_event alt_left = key_event::of(named_key::left, {.alt = true});
+	driver d;
+	d.feed("\x1b" "b");
+	d.decoder.read_as_arrows(true, false);
+	d.feed("\x1b" "b\x1b" "f\x1b[98;3u");
+	d.feed("\x1b");
+	d.wait(std::chrono::milliseconds{200});
+	d.feed("b");
+	ASSERT_EQ(d.events.size(), 6u);
+	EXPECT_EQ(key_of(d.events[0]), alt_b);
+	EXPECT_EQ(key_of(d.events[1]), alt_left);
+	EXPECT_EQ(key_of(d.events[2]), alt_f);
+	EXPECT_EQ(key_of(d.events[3]), alt_b);
+	EXPECT_EQ(key_of(d.events[4]), key_event::of(U'\x1b'));
+	EXPECT_EQ(key_of(d.events[5]), key_event::of(U'b'));
+}

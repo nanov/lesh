@@ -1067,6 +1067,10 @@ public:
 	// query: what lets a test over a pipe, where no query is written, feed
 	// the answer through the decoder the real one takes.
 	void expect_terminal_colors() noexcept { _decoder.expect_replies(); }
+	// Option-Left and Option-Right as `ESC b` and `ESC f` (#539).
+	void read_as_arrows(bool escape_b, bool escape_f) noexcept {
+		_decoder.read_as_arrows(escape_b, escape_f);
+	}
 	// WHAT THE TERMINAL IS AND TAKES (#410): the environment's answer from the
 	// start, the probe's as its replies arrive. Nothing waits on it.
 	[[nodiscard]] const ui::terminal_caps& terminal_caps() const noexcept { return _caps; }

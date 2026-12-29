@@ -1473,6 +1473,30 @@ those aliases out. Calling `lesh.plugins` again adds to what is on.
 | [`kubectl`](#the-kubectl-pack) | 109 | `kgp` runs `kubectl get pods` |
 | [`npm`](#the-npm-pack) | 18 | `npmst` runs `npm start` |
 
+**The names without aliases** (#539). Each is off until it is named, and works as
+oh-my-zsh's plugin of that name does:
+
+| Name | What it does |
+|---|---|
+| `sudo` | Esc Esc puts `sudo` before the line or takes it away ([`toggle_sudo`](#leshkeymap)). A single Esc still acts at once, in vi mode too |
+| `copybuffer` | Ctrl-O copies the line being typed, or what is selected, to the clipboard (`copy_to_clipboard`) |
+| `dirhistory` | Alt-Left goes back to the directory before, Alt-Right forward again, Alt-Up to the parent, Alt-Down into the first subdirectory. What is typed is dropped, and Ctrl-Y brings it back; with nowhere to go the line stays. The actions are `directory_back`, `directory_forward`, `directory_parent` and `directory_child` |
+| `colored-man-pages` | `man`, `dman` and `debman` show bold, underlined and marked text in colours |
+
+The keys are bound in emacs, vi insert and vi command mode. A key you bind or take
+away yourself is yours, before `lesh.plugins` or behind it. One exception: a
+key that has no binding of lesh's, such as Ctrl-O, is taken away only behind it.
+
+In Terminal.app, iTerm2 and Ghostty, `dirhistory` also reads `ESC b` and `ESC f` as
+Alt-Left and Alt-Right, because Option with an arrow can send those there. Alt-b and
+Alt-f are the same bytes, so they no longer move by a word in these terminals, unless
+you bind them yourself or the terminal reports them by the kitty keyboard protocol.
+
+The colours of `man` are the variables a theme sets:
+`lesh.theme.set{ ["man.bold"] = "cyan.bold", ["man.underline"] = "green", ["man.standout"] = "+8" }`.
+`LESS_TERMCAP_*` values of your own win over both, and `PAGER` and `MANPAGER` stay as
+they are. Only the command `man` itself gets them, not a function or alias of yours.
+
 **Cost.** The packs are read-only data in the binary. `lesh.plugins` marks one as
 on and makes no alias, so one pack costs as much as five. A command word is looked
 for in the packs only when it is no alias of yours, and most words end at a test of
@@ -2068,8 +2092,8 @@ and `bind` in bash mode the first of them as `yank-last-arg`.
 
 `toggle_sudo` puts `sudo` before the line, or takes it away. On an empty line it
 takes the command before. With `$SUDO_EDITOR`, `$VISUAL` or `$EDITOR` set,
-`vim file` becomes `sudo -e file` and back. It has no key: with one that begins
-with Esc, a single Esc waits 400 ms for the next key.
+`vim file` becomes `sudo -e file` and back. It has no key until
+`lesh.plugins{ "sudo" }` or a binding of yours gives it one.
 
 ```lua
 lesh.keymap.set("emacs", "escape escape", "toggle_sudo")

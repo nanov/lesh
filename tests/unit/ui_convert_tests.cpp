@@ -705,12 +705,12 @@ TEST_F(UiConvert, TheLineThatLoadsOhMyZshIsToldItsAliasPacks) {
 	converted(head + "plugins=(git docker z sudo foo)\nplugins+=(npm git 'extract')\n"
 	                 "source $ZSH/oh-my-zsh.sh\nunalias gst\nalias gco=mine\n");
 	EXPECT_NE(file("init.lua").find(R"(
--- Line 5 loads oh-my-zsh. Without it, lesh has these aliases itself:
--- lesh.plugins{ "git", "docker", "npm" }
+-- Line 5 loads oh-my-zsh. Without it, lesh does the work of these itself:
+-- lesh.plugins{ "git", "docker", "sudo", "npm" }
 )"), std::string::npos) << files();
 	EXPECT_NE(report.view().find(R"(
-Alias packs: none is turned on, because line 5 still loads oh-my-zsh. In its place, write lesh.plugins{ "git", "docker", "npm" }.
-Other plugins: built into lesh: z, sudo (the action toggle_sudo, on no key), extract; nothing in lesh for: foo.
+lesh.plugins: none is turned on, because line 5 still loads oh-my-zsh. In its place, write lesh.plugins{ "git", "docker", "sudo", "npm" }.
+Other plugins: built into lesh: z, extract; nothing in lesh for: foo.
 )"), std::string_view::npos) << report;
 
 	// Quotes, `.`, a test before it, and a function in the way of the inline form.
@@ -726,15 +726,15 @@ Other plugins: built into lesh: z, sudo (the action toggle_sudo, on no key), ext
 	EXPECT_EQ(report.view().find("Other plugins"), std::string_view::npos) << report;
 
 	// Nothing to say in init.lua, or nothing loads it.
-	converted(head + "plugins=(z colored-man-pages)\nsource $ZSH/oh-my-zsh.sh\nB=1\n");
+	converted(head + "plugins=(z colorize)\nsource $ZSH/oh-my-zsh.sh\nB=1\n");
 	EXPECT_EQ(file("init.lua").find("lesh.plugins"), std::string::npos) << files();
-	EXPECT_NE(report.view().find("\nOther plugins: built into lesh: z; nothing in lesh for: colored-man-pages.\n"),
+	EXPECT_NE(report.view().find("\nOther plugins: built into lesh: z; nothing in lesh for: colorize.\n"),
 	          std::string_view::npos) << report;
 	converted(head + "source $ZSH/oh-my-zsh.sh\nB=1\n");
 	EXPECT_EQ(report.view().find("lugins: "), std::string_view::npos) << report;
 	converted("plugins=(git)\nf() { source $ZSH/oh-my-zsh.sh; }\nB=1\n");
 	EXPECT_EQ(file("init.lua").find("lesh.plugins"), std::string::npos) << files();
-	EXPECT_NE(report.view().find("because no line here loads oh-my-zsh. For its aliases, write lesh.plugins{ \"git\" }.\n"),
+	EXPECT_NE(report.view().find("because no line here loads oh-my-zsh. For its plugins, write lesh.plugins{ \"git\" }.\n"),
 	          std::string_view::npos) << report;
 }
 

@@ -406,6 +406,74 @@ bool is_esc_and_a_key(editing_context& context, const state& current, const key_
 	return pair_is_free();
 }
 
+[[nodiscard]] bool is_escape(const key_event& key) noexcept {
+	return !key.named && key.codepoint == U'\x1b' && key.modifiers == key_modifiers{};
+}
+
+// ESC, WHERE ONLY `<Esc><Esc>` IS BOUND BEHIND IT (#539). It would wait 400 ms, and
+// leaving vi's insert mode may not. What Esc does by default can be done before it is
+// known whether a second one comes. An Esc the user bound to something else waits, and
+// so does every Esc once he binds a third thing behind it, `<Esc>x`.
+//
+// `closes`: it ends something that lies over the line, an open popup, visual mode, a
+// box. That is all it does, and the next Esc is the first of two.
+enum class lone_escape : std::uint8_t { waits, runs, closes };
+lone_escape lone_escape_of(editing_context& context, const state& current, std::string_view held) {
+	tl::small_string twice{held};
+	twice.append(held);
+	const auto another = [&](const keymap::entry& one) {
+		const std::string_view keys = one.keys;
+		return keys.size() > held.size() && keys.starts_with(held) && keys != twice.view();
+	};
+	const keymap::entry* row = nullptr;
+	bool of_the_mode = false;
+	for (std::size_t depth = current.keymaps.layers.size(); depth-- > 0;) {
+		const keymap* const map = context.keymaps().find(current.keymaps.layers[depth]);
+		if (map == nullptr)
+			continue;
+		if (std::ranges::any_of(map->entries(), another))
+			return lone_escape::waits;
+		if (row == nullptr) {
+			row = map->row_of(held);
+			of_the_mode = depth == 0;
+		}
+		if (map->opaque)
+			break;
+	}
+	if (row == nullptr)
+		return lone_escape::waits;
+	if (!of_the_mode)
+		return row->origin == 0 ? lone_escape::closes : lone_escape::waits;
+	if (row->action != "dismiss_overlay" && row->action != "vi_command_mode"
+	    && row->action != "vi_normal_reset")
+		return lone_escape::waits;
+	return visible_overlay(current) != nullptr ? lone_escape::closes : lone_escape::runs;
+}
+
+// The key after such an Esc. True when it was the second.
+bool second_escape(state& current, const key_event& key, effects& out) {
+	const tl::small_string held = current.keymaps.pending;
+	const bool inserting = current.keymaps.escape_left_insert;
+	const std::size_t at = current.keymaps.escape_cursor;
+	current.keymaps.clear_hold();
+	if (!is_escape(key))
+		return false;
+	if (inserting) {
+		current.keymaps.set_mode(keymap_registry::vi_insert);
+		current.cursor = position::from_byte_offset(std::min(at, current.buffer.text().size()));
+	}
+	tl::small_string twice{held};
+	twice.append(held);
+	editing_context& context = context_of(current);
+	const resolution what = resolve_keys(context.keymaps(), current.keymaps, twice, false);
+	if (what.what != resolution::kind::dispatch)
+		return false;
+	context.actions().running_keys = twice;
+	run_binding(current, what.action, twice, out);
+	stay_on_a_character(current);
+	return true;
+}
+
 void handle_key(state& current, const key_event& key,
                 std::optional<std::chrono::steady_clock::time_point> now, effects& out) {
 	editing_context& context = context_of(current);
@@ -418,6 +486,8 @@ void handle_key(state& current, const key_event& key,
 		out.push_back(type_again{std::move(again)});
 		handle_key(current, key_event::of(U'\x1b'), now, out);
 		// Esc is not the start of anything any more.
+		if (current.keymaps.escape_ran)
+			current.keymaps.clear_hold();
 		if (current.keymaps.holding()) {
 			const tl::small_string held = std::exchange(current.keymaps.pending, {});
 			current.keymaps.clear_hold();
@@ -425,6 +495,9 @@ void handle_key(state& current, const key_event& key,
 		}
 		return;
 	}
+
+	if (current.keymaps.escape_ran && second_escape(current, key, out)) [[unlikely]]
+		return;
 
 	// The candidate is what is held plus what was just pressed. Short by
 	// construction - six bytes a key - so the copy stays inside the string's
@@ -447,6 +520,23 @@ void handle_key(state& current, const key_event& key,
 		}
 	}
 	if (what.what == resolution::kind::hold) {
+		const lone_escape lone = is_escape(key) && candidate.size() == encoded_key_size
+		                             ? lone_escape_of(context, current, candidate)
+		                             : lone_escape::waits;
+		if (lone != lone_escape::waits) [[unlikely]] {
+			const bool inserting = current.keymaps.mode() == keymap_registry::vi_insert;
+			const std::size_t at = current.cursor.byte_offset();
+			run_longest_start(current, candidate, candidate.size(), out);
+			if (lone == lone_escape::closes)
+				return;
+			current.keymaps.pending = std::move(candidate);
+			current.keymaps.hold_deadline =
+				now.has_value() ? std::optional{*now + context.key_timeout} : std::nullopt;
+			current.keymaps.escape_ran = true;
+			current.keymaps.escape_left_insert = inserting;
+			current.keymaps.escape_cursor = at;
+			return;
+		}
 		current.keymaps.pending = std::move(candidate);
 		// The deadline is the LOOP's instant plus the configured timeout, never a
 		// clock read here (F-5). A caller with no instant to give leaves the hold
@@ -644,6 +734,10 @@ effects keymap_expire(state& current, std::chrono::steady_clock::time_point now)
 	if (current.keymaps.hold_deadline.has_value() && now < *current.keymaps.hold_deadline)
 		return out;
 
+	if (current.keymaps.escape_ran) {
+		current.keymaps.clear_hold();
+		return out;
+	}
 	tl::small_string held;
 	held.swap(current.keymaps.pending);
 	current.keymaps.hold_deadline.reset();

@@ -19,11 +19,21 @@
 
 namespace lesh::runtime::alias_packs {
 
-inline constexpr std::size_t kPacks = 6;
+inline constexpr std::size_t kPacks = 10;
 // The bit of a pack in `shell_state`'s set of those that are on.
 using pack_set = std::uint16_t;
 
 inline constexpr std::size_t kNone = ~std::size_t{0};
+
+// THE NAMES WITHOUT ALIASES (#539): what turns them on is the same call and the same
+// bit. Three are keys, which the session binds; the last is an environment for `man`,
+// which the executor asks for. Nothing of them exists before.
+inline constexpr std::size_t kColoredManPages = 1;
+inline constexpr std::size_t kCopyBuffer = 2;
+inline constexpr std::size_t kDirHistory = 3;
+inline constexpr std::size_t kSudo = 9;
+inline constexpr pack_set kWithoutAliases =
+	1u << kColoredManPages | 1u << kCopyBuffer | 1u << kDirHistory | 1u << kSudo;
 
 struct pack_info {
 	std::string_view name;

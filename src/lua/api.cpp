@@ -768,13 +768,14 @@ int api_keymap_bind(lua_State* L) {
 	}
 	// Arguments 2 and 3, the statement's file and line, travel with every entry
 	// (#277): the shell interns the file, as it does for a variable's origin.
-	std::uint64_t origin = 0;
+	std::uint64_t origin = LESH_ORIGIN_BY_HAND;
 	if (lua_type(L, 2) == LUA_TSTRING) {
 		size_t file_len = 0;
 		const char* const file = lua_tolstring(L, 2, &file_len);
 		const auto where = bindings_of(L).shell().make_origin(
 			std::string_view{file, file_len}, static_cast<uint32_t>(lua_tointeger(L, 3)));
-		origin = (std::uint64_t{where.file} << 32) | where.line;
+		if (where.file != 0)
+			origin = (std::uint64_t{where.file} << 32) | where.line;
 	}
 	if (journal* const j = journal_of(L); j != nullptr)
 		for (size_t i = 0, from = 0; i < entries; from += b.counts[i], ++i)

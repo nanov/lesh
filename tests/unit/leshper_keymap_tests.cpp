@@ -809,6 +809,100 @@ TEST(LeshperKeymapDispatch, OnlyAPrefixWithABindingOfItsOwnGetsATime) {
 	EXPECT_EQ(cursor_of(s), 0u);
 }
 
+// #539: with `<Esc><Esc>` bound and nothing else behind Esc, Esc acts at once and the
+// second one still counts. Any other binding behind it, or another action on it, waits.
+TEST(LeshperKeymapDispatch, AnEscActsAtOnceWhereOnlyASecondOneIsBoundBehindIt) {
+	constexpr char32_t escape = U'\x1b';
+	state s;
+	editing_context& context = context_of(s);
+	for (const std::string_view map : {keymap_registry::vi_insert, keymap_registry::vi_command})
+		context.keymaps().find(map)->bind(keys("<Esc><Esc>"), "unix_line_discard");
+	s.keymaps.set_mode(keymap_registry::vi_insert);
+	type(s, "echo hi");
+	const auto now = std::chrono::steady_clock::now();
+
+	(void)step(s, key_event::of(escape), now);
+	EXPECT_EQ(s.keymaps.mode(), keymap_registry::vi_command);
+	EXPECT_EQ(cursor_of(s), 6u);
+	EXPECT_TRUE(s.keymaps.holding());
+	// The key behind it is a command, and Esc is not run again.
+	(void)step(s, key_event::of(U'x'), now);
+	EXPECT_EQ(text_of(s), "echo h");
+	EXPECT_FALSE(s.keymaps.holding());
+
+	// Nothing more when the time is over.
+	s.keymaps.set_mode(keymap_registry::vi_insert);
+	(void)step(s, key_event::of(escape), now);
+	const std::size_t at = cursor_of(s);
+	EXPECT_TRUE(keymap_expire(s, now + context.key_timeout).empty());
+	EXPECT_FALSE(s.keymaps.holding());
+	EXPECT_EQ(s.keymaps.mode(), keymap_registry::vi_command);
+	EXPECT_EQ(cursor_of(s), at);
+
+	// The second runs in insert mode, from where the cursor was: all of the line goes.
+	s.keymaps.set_mode(keymap_registry::vi_insert);
+	press(s, named_key::end);
+	(void)step(s, key_event::of(escape), now);
+	(void)step(s, key_event::of(escape), now);
+	EXPECT_EQ(text_of(s), "");
+	EXPECT_EQ(s.keymaps.mode(), keymap_registry::vi_insert);
+	EXPECT_FALSE(s.keymaps.holding());
+
+	context.keymaps().find(keymap_registry::vi_insert)->bind(keys("<Esc><Left>"), "end_of_line");
+	(void)step(s, key_event::of(escape), now);
+	EXPECT_EQ(s.keymaps.mode(), keymap_registry::vi_insert) << "it waits, as before";
+	(void)keymap_expire(s, now + context.key_timeout);
+	EXPECT_EQ(s.keymaps.mode(), keymap_registry::vi_command);
+}
+
+// #539: an Esc that closes something is not the first of two. `pager_auto` and vi's
+// visual map are not opaque, so the pair below them made their Esc wait.
+TEST(LeshperKeymapDispatch, AnEscThatClosesSomethingIsNotTheFirstOfTwo) {
+	constexpr char32_t escape = U'\x1b';
+	const auto now = std::chrono::steady_clock::now();
+	const auto pair_in = [](state& s, std::string_view map) {
+		context_of(s).keymaps().find(map)->bind(keys("<Esc><Esc>"), "unix_line_discard");
+		s.keymaps.set_mode(map);
+		type(s, "echo hi");
+	};
+	{
+		state s;
+		pair_in(s, keymap_registry::emacs);
+		s.keymaps.push(keymap_registry::pager_auto);
+		(void)step(s, key_event::of(escape), now);
+		EXPECT_FALSE(s.keymaps.holding()) << "a popup's Esc waited";
+		(void)step(s, key_event::of(escape), now);
+		EXPECT_EQ(text_of(s), "echo hi");
+	}
+	{
+		state s;
+		pair_in(s, keymap_registry::emacs);
+		s.keymaps.set_mode(keymap_registry::vi_command);
+		context_of(s).keymaps().find(keymap_registry::vi_command)->bind(keys("<Esc><Esc>"), "unix_line_discard");
+		(void)step(s, key_event::of(U'v'), now);
+		ASSERT_EQ(s.keymaps.layers.size(), 2u);
+		(void)step(s, key_event::of(escape), now);
+		EXPECT_EQ(s.keymaps.layers.size(), 1u) << "visual mode is over at once";
+		EXPECT_FALSE(s.keymaps.holding());
+		EXPECT_EQ(text_of(s), "echo hi");
+	}
+	{
+		state s;
+		pair_in(s, keymap_registry::emacs);
+		lesh::tl::vector<decoration_span> spans;
+		lesh::tl::vector<virtual_text> texts;
+		overlay_decoration box{0, "logo", 0, s.gen.value(), s.cursor.byte_offset()};
+		s.marks.apply("logo", spans, texts, box, 1);
+		ASSERT_NE(visible_overlay(s), nullptr);
+		(void)step(s, key_event::of(escape), now);
+		EXPECT_EQ(visible_overlay(s), nullptr);
+		(void)step(s, key_event::of(escape), now);
+		EXPECT_EQ(text_of(s), "echo hi");
+		(void)step(s, key_event::of(escape), now);
+		EXPECT_EQ(text_of(s), "") << "the two behind it are a pair";
+	}
+}
+
 TEST(LeshperKeymapDispatch, AHoldThatMatchesNothingIsDroppedRatherThanTyped) {
 	// The recovery from a mistake. Typing the `q` out of an abandoned `<C-x>q`
 	// would put a character in the line the user never asked for, so an unmatched
@@ -926,7 +1020,7 @@ std::string_view action_on(const keymap* map, std::string_view notation) {
 }
 
 int g_host_calls = 0;
-void host_keys_for_test(std::string_view name, keymap& into) {
+void host_keys_for_test(void*, std::string_view name, keymap& into) {
 	++g_host_calls;
 	if (name == keymap_registry::vi_insert)
 		into.bind(keys("<C-m>"), "accept_line");
@@ -940,7 +1034,7 @@ TEST(LeshperKeymapDefaults, TheHostsKeysJoinADefaultMapAtItsFirstUseAndNoOther) 
 	keymap_registry maps;
 	maps.install_defaults();
 	ASSERT_NE(maps.find(keymap_registry::vi_insert), nullptr);   // filled before the host came
-	maps.set_host_keys(&host_keys_for_test);
+	maps.set_host_keys(&host_keys_for_test, nullptr);
 	EXPECT_EQ(g_host_calls, 1);
 	EXPECT_EQ(action_on(maps.find(keymap_registry::vi_insert), "<C-m>"), "accept_line");
 

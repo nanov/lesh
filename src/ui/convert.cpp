@@ -567,14 +567,12 @@ constexpr std::string_view kGuards[] = {
 // alias pack, a line each: the name, and after a colon what to know. docs/research/
 // omz-native.md has the comparison.
 constexpr std::string_view kBuiltIn = R"(
-copybuffer:the action copy_to_clipboard, on no key
 copyfile
 copypath
 extract
 fast-syntax-highlighting
 fzf:Ctrl-R only
 history-substring-search
-sudo:the action toggle_sudo, on no key
 vi-mode:lesh.opt.vi = true
 z
 zsh-autosuggestions
@@ -915,7 +913,7 @@ private:
 		if (call.empty())
 			return;
 		lua().append("-- Line ").append(tl::decimal{_units[_omz_unit].first_line})
-			.append(" loads oh-my-zsh. Without it, lesh has these aliases itself:\n-- ")
+			.append(" loads oh-my-zsh. Without it, lesh does the work of these itself:\n-- ")
 			.append(call).append("\n");
 	}
 
@@ -924,12 +922,12 @@ private:
 			return;
 		text& out = _into.report;
 		if (const text call = pack_call(); !call.empty()) {
-			out += "Alias packs: none is turned on, because ";
+			out += "lesh.plugins: none is turned on, because ";
 			if (_loads_omz)
 				out.append("line ").append(tl::decimal{_units[_omz_unit].first_line})
 					.append(" still loads oh-my-zsh. In its place");
 			else
-				out += "no line here loads oh-my-zsh. For its aliases";
+				out += "no line here loads oh-my-zsh. For its plugins";
 			out.append(", write ").append(call).append(".\n");
 		}
 		text have;

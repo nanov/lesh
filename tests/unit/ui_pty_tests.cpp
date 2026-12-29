@@ -15154,6 +15154,220 @@ TEST(UiPtyExecution, TheSudoKeyTakesTheLineOrTheCommandBefore) {
 	}
 }
 
+// #539: the names of `lesh.plugins` that are keys.
+constexpr const char* kPluginBin =
+	"mkdir -p \"$HOME/bin\"; path=($HOME/bin $path)\n"
+	"print '#!/bin/sh\\necho \"root:$*:\"' >$HOME/bin/sudo; chmod +x $HOME/bin/sudo\n";
+
+TEST(UiPtyExecution, ThePluginSudoHasItsKeyInEveryMode) {
+	for (const char* execution : kExecutionModes) {
+		const std::string where = mode_name(execution);
+		const scratch_home home{std::string{kRc} + kPluginBin};
+		home.write_config("init.lua", "lesh.plugins{ 'sudo' }\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+		shell.type("echo hi\x1b\x1b there\r");
+		ASSERT_TRUE(shell.wait_for("root:echo hi there:")) << where << shell.seen();
+		// vi: from insert mode it ends in insert mode, the cursor where it was.
+		shell.type("set -o vi; echo vi-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("vi-2")) << where << shell.seen();
+		shell.type("echo one\x1b\x1b two\r");
+		ASSERT_TRUE(shell.wait_for("root:echo one two:")) << where << shell.seen();
+		// One Esc leaves insert mode, and what comes behind it is a command at once.
+		shell.type("echo threee\x1bx\r");
+		ASSERT_TRUE(shell.wait_for("lthree\r")) << where << shell.seen();
+		// And in command mode.
+		shell.type("echo four");
+		shell.type("\x1b");
+		shell.drain_for(std::chrono::milliseconds{600});
+		shell.type("\x1b\x1b\r");
+		ASSERT_TRUE(shell.wait_for("root:echo four:")) << where << shell.seen();
+	}
+}
+
+// The second Esc over a list closes nothing and toggles nothing: the first closed it.
+TEST(UiPty, AnEscThatClosesAListIsNotHalfOfThePluginSudosKey) {
+	const scratch_home home{std::string{kRc} + kPluginBin};
+	home.write_config("init.lua", "lesh.plugins{ 'sudo' }\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	// At the prompt: while a command runs, Ctrl-R is the terminal's own key.
+	const auto runs = [&](const std::string& line, const std::string& says) {
+		shell.type(line);
+		if (!shell.wait_for(says))
+			return false;
+		const std::size_t from = shell.seen().rfind(says);
+		for (int i = 0; i < 250 && shell.seen().find(kPrompt, from) == std::string::npos; ++i)
+			shell.drain_for(std::chrono::milliseconds{20});
+		return shell.seen().find(kPrompt, from) != std::string::npos;
+	};
+	ASSERT_TRUE(runs("echo old-$((7 + 0))\r", "old-7")) << shell.seen();
+	int n = 0;
+	for (const char* opens : {"ls /usr/\t\t", "\x12old"}) {
+		shell.type(opens);
+		shell.drain_for(std::chrono::milliseconds{400});
+		shell.type("\x1b");
+		shell.drain_for(std::chrono::milliseconds{100});
+		shell.type("\x1b");
+		shell.drain_for(std::chrono::milliseconds{600});
+		++n;
+		ASSERT_TRUE(runs("\x05\x15" "echo on-$((" + std::to_string(n) + " + 0))\r", "on-" + std::to_string(n)))
+			<< shell.seen();
+	}
+	EXPECT_EQ(shell.seen().find("sudo"), std::string::npos) << shell.seen();
+	EXPECT_EQ(shell.seen().find("root:"), std::string::npos) << shell.seen();
+}
+
+// #539, #544: a Ctrl-C ends the wait for the second Esc. A toggle on the new, empty line
+// would be the command before with sudo in front.
+TEST(UiPtyExecution, ACtrlCBetweenTwoEscsLeavesThePluginSudoNothing) {
+	for (const char* execution : kExecutionModes) {
+		for (const bool vi : {false, true}) {
+			const std::string where = std::string{mode_name(execution)} + (vi ? " vi" : " emacs");
+			const scratch_home home{std::string{kRc} + kPluginBin + (vi ? "set -o vi\n" : "")};
+			home.write_config("init.lua", "lesh.plugins{ 'sudo' }\n");
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+			shell.type("echo before-$((1 + 1))\r");
+			ASSERT_TRUE(shell.wait_for("before-2")) << where << shell.seen();
+			for (const int pause : {0, 100}) {
+				const auto esc_then_interrupt = [&] {
+					shell.type("echo lost\x1b");
+					shell.drain_for(std::chrono::milliseconds{pause});
+					shell.type("\x03");
+				};
+				const std::string round = std::to_string(pause + 1);
+				const std::size_t before = shell.seen().size();
+				esc_then_interrupt();
+				// Behind the new prompt: an Esc in the queue with the Ctrl-C may be lost.
+				for (int i = 0; i < 250 && shell.seen().find(kPrompt, before) == std::string::npos; ++i)
+					shell.drain_for(std::chrono::milliseconds{20});
+				shell.type("\x1b");
+				// Longer than an Esc waits for what may be behind it.
+				shell.drain_for(std::chrono::milliseconds{600});
+				shell.type(std::string{vi ? "i" : ""} + "echo kept-$((0 + " + round + "))\r");
+				ASSERT_TRUE(shell.wait_for("kept-" + round)) << where << shell.seen();
+				esc_then_interrupt();
+				shell.type("echo then-$((0 + " + round + "))\r");
+				ASSERT_TRUE(shell.wait_for("then-" + round)) << where << shell.seen();
+			}
+			EXPECT_EQ(shell.seen().find("root:"), std::string::npos) << where << shell.seen();
+		}
+	}
+}
+
+TEST(UiPtyExecution, ThePluginDirhistoryGoesBackForwardUpAndDown) {
+	for (const char* execution : kExecutionModes) {
+		const std::string where = mode_name(execution);
+		const scratch_home home{std::string{kRc} + "mkdir -p \"$HOME/a/b's\" $HOME/c; cd $HOME\n"};
+		home.write_config("init.lua", "lesh.plugins{ 'dirhistory' }\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+		int asked = 0;
+		const auto at = [&](const std::string& keys, const std::string& there) {
+			shell.type(keys);
+			shell.type("echo \"at$((" + std::to_string(++asked) + " + 0)):${PWD#$HOME}:\"\r");
+			return shell.wait_for("at" + std::to_string(asked) + ":" + there + ":");
+		};
+		ASSERT_TRUE(at("cd a\rcd b*\r", "/a/b's")) << where << shell.seen();
+		ASSERT_TRUE(at("\x1b[1;3D", "/a")) << where << shell.seen();
+		ASSERT_TRUE(at("dropped\x1b[1;3D", "")) << where << shell.seen();
+		ASSERT_TRUE(at("\x1b[1;3C\x1b[1;3C", "/a/b's")) << where << shell.seen();
+		ASSERT_TRUE(at("\x1b[1;3A", "/a")) << where << shell.seen();
+		ASSERT_TRUE(at("\x1b[1;3B", "/a/b's")) << where << shell.seen();
+		// A new move forgets what was ahead, and Alt-b is a word back here.
+		ASSERT_TRUE(at("\x1b[1;3Dcd ../c\r\x1b[1;3C", "/c")) << where << shell.seen();
+		shell.type("echo onetwo-$((1 + 1))\x1b" "b\x1b" "b\x1b" "bX\r");
+		EXPECT_TRUE(shell.wait_for("2")) << where << shell.seen();
+		EXPECT_TRUE(at("", "/c")) << where << shell.seen();
+	}
+}
+
+// A name with `!`, a quote or a newline in it is taken as it is, in every preset.
+TEST(UiPtyExecution, ThePluginDirhistoryTakesAnyName) {
+	for (const char* preset : {"zsh", "bash", "sh"}) {
+		for (const char* execution : kExecutionModes) {
+			const std::string where = std::string{mode_name(execution)} + " " + preset;
+			const scratch_home home{std::string{kRc} + "emulate " + preset + "\n"};
+			for (const char* name : {"/a'!!b", "/new\nline", "/c"})
+				std::filesystem::create_directory(home.path() + name);
+			home.write_config("init.lua", "lesh.plugins{ 'dirhistory' }\n");
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+			int asked = 0;
+			const auto at = [&](const std::string& keys, const std::string& there) {
+				const std::string n = std::to_string(++asked);
+				shell.type(keys);
+				shell.type("case $PWD in */" + there + ") echo at-$((" + n + " + 0)):;; esac\r");
+				return shell.wait_for("at-" + n + ":");
+			};
+			ASSERT_TRUE(at("cd ~/a*b\r", "a*b")) << where << shell.seen();
+			ASSERT_TRUE(at("cd ~/new*\r", "new*line")) << where << shell.seen();
+			ASSERT_TRUE(at("cd ~/c\r", "c")) << where << shell.seen();
+			ASSERT_TRUE(at("\x1b[1;3D", "new*line")) << where << shell.seen();
+			ASSERT_TRUE(at("\x1b[1;3D", "a*b")) << where << shell.seen();
+			ASSERT_TRUE(at("\x1b[1;3C", "new*line")) << where << shell.seen();
+		}
+	}
+}
+
+// And a `cd` of the user's may ask, and may fail: the line is empty behind it, and a
+// step that did not move is no move.
+TEST(UiPtyExecution, ThePluginDirhistoryRunsTheUsersCd) {
+	for (const char* execution : kExecutionModes) {
+		const std::string where = mode_name(execution);
+		const scratch_home home{std::string{kRc} + "mkdir -p $HOME/a $HOME/b $HOME/c; cd $HOME\n"
+		                        "asking() { cd() { echo ask-$((n += 1)):; read x; [ $x = go ] && builtin cd \"$@\"; }; }\n"};
+		home.write_config("init.lua", "lesh.plugins{ 'dirhistory' }\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+		shell.type("cd ~/a\rcd ~/b\rcd ~/c\rasking\r");
+		int asked = 0;
+		const auto step = [&](const std::string& keys, const char* answer, const std::string& there) {
+			const std::string n = std::to_string(++asked);
+			shell.type(keys);
+			if (!shell.wait_for("ask-" + n + ":"))
+				return false;
+			shell.type(std::string{answer} + "\r");
+			shell.type("echo \"at-$((" + n + " + 0)):${PWD#$HOME}:\"\r");
+			return shell.wait_for("at-" + n + ":" + there + ":");
+		};
+		ASSERT_TRUE(step("dropped\x1b[1;3D", "no", "/c")) << where << shell.seen();
+		ASSERT_TRUE(step("\x1b[1;3D", "go", "/a")) << where << shell.seen();
+		ASSERT_TRUE(step("\x1b[1;3C", "go", "/c")) << where << shell.seen();
+	}
+}
+
+// Terminal.app sends Option-Left as `ESC b`. A key the user bound stays his, before the
+// call or behind it, and one he took away stays away.
+TEST(UiPty, ThePluginKeysLeaveTheUsersAlone) {
+	const std::string rc = std::string{kRc} + "mkdir -p $HOME/a; cd $HOME; TERM_PROGRAM=Apple_Terminal\n";
+	{
+		const scratch_home home{rc};
+		home.write_config("init.lua", "lesh.plugins{ 'dirhistory' }\n");
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		shell.type("cd a\r");
+		shell.type("\x1b" "becho \"at:${PWD#$HOME}:\"\r");
+		EXPECT_TRUE(shell.wait_for("at::")) << shell.seen();
+		shell.type("\x1b" "fecho \"at:${PWD#$HOME}:\"\r");
+		EXPECT_TRUE(shell.wait_for("at:/a:")) << shell.seen();
+	}
+	for (const std::string& config :
+	     {std::string{"lesh.keymap.set('emacs', 'alt+b', 'beginning_of_line')\n"
+	                  "lesh.keymap.set('emacs', 'alt+Left', false)\nlesh.plugins{ 'dirhistory' }\n"},
+	      std::string{"lesh.plugins{ 'dirhistory' }\nlesh.keymap.set('emacs', 'alt+b', 'beginning_of_line')\n"
+	                  "lesh.keymap.set('emacs', 'alt+Left', false)\n"}}) {
+		const scratch_home home{rc + "bindkey '^[[1;3A' end-of-line\n"};
+		home.write_config("init.lua", config);
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		shell.type("cd a\r");
+		shell.type(" \"at:${PWD#$HOME}:\"\x1b" "becho\x1b[1;3A\x1b[1;3D\r");
+		EXPECT_TRUE(shell.wait_for("at:/a:")) << config << shell.seen();
+	}
+}
+
 // The plugin itself, or any widget of that name, is the one the key runs.
 TEST(UiPty, AConfigsOwnSudoWidgetWins) {
 	const scratch_home home{std::string{kRc}

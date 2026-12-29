@@ -396,7 +396,8 @@ TEST(UiCompleteProviders, LeshperOffersFilesOnlyWhereItTakesOne) {
 TEST(UiCompleteProviders, LeshperPluginsOffersThePacks) {
 	fixture f;
 	EXPECT_EQ(fixture::texts(f.run("leshper plugins ")),
-	          (std::vector<std::string>{"brew", "docker", "docker-compose", "git", "kubectl", "npm"}));
+	          (std::vector<std::string>{"brew", "colored-man-pages", "copybuffer", "dirhistory", "docker",
+	                                    "docker-compose", "git", "kubectl", "npm", "sudo"}));
 	EXPECT_EQ(fixture::texts(f.run("leshper plugins docker-")), (std::vector<std::string>{"docker-compose"}));
 	EXPECT_NE(fixture::description_of(f.run("leshper plugins g"), "git").find("gst"), std::string::npos);
 	EXPECT_TRUE(fixture::texts(f.run("leshper plugins git ")).empty());

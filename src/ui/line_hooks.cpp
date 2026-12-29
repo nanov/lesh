@@ -42,7 +42,8 @@ using leshper::keymap_registry;
 // runs when the function is over, in the order asked.
 constexpr std::string_view kAfterTheFunction[] = {
 	"accept_line", "cancel_line", "clear_screen", "complete_word", "copy_kill_to_clipboard",
-	"copy_to_clipboard", "directory_picker", "edit_command_line", "end_of_file",
+	"copy_to_clipboard", "directory_back", "directory_child", "directory_forward",
+	"directory_parent", "directory_picker", "edit_command_line", "end_of_file",
 	"execute_autosuggestion", "history_search", "reverse_menu_complete",
 };
 

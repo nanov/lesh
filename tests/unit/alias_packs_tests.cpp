@@ -255,7 +255,8 @@ TEST_F(AliasPacksShell, ErrorsNameTheLineAndWhatThereIs) {
 	EXPECT_EQ(error_of("\nlesh.plugins{ 'gti' }"),
 	          "t:2: lesh.plugins: no pack 'gti' (did you mean 'git'?)");
 	EXPECT_EQ(error_of("lesh.plugins{ nothere = {} }"),
-	          "t:1: lesh.plugins: no pack 'nothere'; there are: brew, docker, docker-compose, git, kubectl, npm");
+	          "t:1: lesh.plugins: no pack 'nothere'; there are: brew, colored-man-pages, copybuffer, "
+	          "dirhistory, docker, docker-compose, git, kubectl, npm, sudo");
 	EXPECT_EQ(error_of("lesh.plugins{ npm = { except = { 'npmgg' } } }"),
 	          "t:1: lesh.plugins: npm: except: no alias 'npmgg' (did you mean 'npmg'?)");
 	// Another pack's alias is none of this one's. No message is longer than a line or two.
@@ -289,7 +290,7 @@ TEST_F(AliasPacksShell, ACheckCountsThem) {
 	lesh::lua::check_counts counts;
 	lua.set_check(&counts);
 	ASSERT_TRUE(run("lesh.plugins{ 'git', 'npm', git = {} }")) << lua.last_error();
-	EXPECT_EQ(std::string{counts.summary()}, "2 alias packs");
+	EXPECT_EQ(std::string{counts.summary()}, "2 plugins");
 }
 
 // --- whatever shows or changes aliases ---------------------------------------------
@@ -392,6 +393,52 @@ TEST_F(AliasPacksShell, AReloadThatFailsChangesNothing) {
 	EXPECT_FALSE(shell.has_aliases()) << "the pack's text did not become the user's alias";
 }
 
+// #539: the names without aliases tell their host once, and `unalias -a` is not theirs.
+TEST_F(AliasPacksShell, TheHostHearsOfTheNamesWithoutAliases) {
+	struct heard {
+		int times = 0;
+		std::uint16_t was = 0;
+	} host;
+	shell_state::pack_host calls{&host,
+	                             [](void* self, std::uint16_t was) {
+		                             ++static_cast<heard*>(self)->times;
+		                             static_cast<heard*>(self)->was = was;
+	                             },
+	                             [](void*, lesh::tl::vector<lesh::tl::string>& into) {
+		                             into.emplace_back(std::string_view{"LESS_TERMCAP_md=ours"});
+		                             into.emplace_back(std::string_view{"LESS_TERMCAP_us=ours"});
+	                             }};
+	shell.set_pack_host(&calls);
+	ASSERT_TRUE(run("lesh.plugins{ 'git' }")) << lua.last_error();
+	EXPECT_EQ(host.times, 0);
+	ASSERT_TRUE(run("lesh.plugins{ 'sudo', 'colored-man-pages' }")) << lua.last_error();
+	ASSERT_TRUE(run("lesh.plugins{ 'sudo' }")) << lua.last_error();
+	EXPECT_EQ(host.times, 1);
+	EXPECT_EQ(host.was, 1u << packs::pack_named("git"));
+	(void)sh("unalias -a");
+	EXPECT_EQ(alias("gst"), "<none>");
+	EXPECT_TRUE(shell.pack_is_on(packs::kSudo));
+	EXPECT_EQ(host.times, 1);
+
+	// `man`'s environment, in both lanes, and nobody else's.
+	for (const char* const name : {"man", "other"}) {
+		const std::string path = dir.file("bin/" + std::string{name});
+		std::ofstream{path} << "#!/bin/sh\necho \"${LESS_TERMCAP_md-none} ${LESS_TERMCAP_us-none}\"\n";
+		std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+	}
+	for (const bool spawns : {true, false}) {
+		shell.set_spawns_without_fork(spawns);
+		EXPECT_EQ(sh("man; other; man | cat; echo $(man); (man)"),
+		          "ours ours\nnone none\nours ours\nours ours\nours ours\n");
+		EXPECT_EQ(sh("LESS_TERMCAP_md=mine man; echo ${LESS_TERMCAP_md-unset}"), "mine ours\nunset\n");
+		EXPECT_EQ(sh("man() { echo fn; }; man; unfunction man"), "fn\n");
+	}
+	(void)shell.forget_packs();
+	EXPECT_EQ(host.times, 2);
+	EXPECT_EQ(sh("man"), "none none\n");
+	shell.set_pack_host(nullptr);
+}
+
 // --- leshper plugins ---------------------------------------------------------------------
 
 TEST_F(AliasPacksShell, LeshperListsThem) {
@@ -399,14 +446,16 @@ TEST_F(AliasPacksShell, LeshperListsThem) {
 	ASSERT_TRUE(run("lesh.plugins{ npm = { except = { 'npmt' } } } lesh.alias.npmi = 'mine'"));
 	const std::string list = sh("leshper plugins");
 	EXPECT_EQ(std::count(list.begin(), list.end(), '\n'), static_cast<long>(packs::kPacks));
-	EXPECT_NE(list.find("\n  kubectl         109 aliases  k, and"), std::string::npos) << list;
-	EXPECT_NE(list.find("\n* npm             18 aliases   npm: npmR"), std::string::npos) << list;
+	EXPECT_NE(list.find("\n  kubectl            109 aliases  k, and"), std::string::npos) << list;
+	EXPECT_NE(list.find("\n* npm                18 aliases   npm: npmR"), std::string::npos) << list;
 	const std::string npm = sh("leshper plugins npm");
 	EXPECT_EQ(std::count(npm.begin(), npm.end(), '\n'), 18);
 	EXPECT_NE(npm.find("\nnpmt   npm test  (left out)\n"), std::string::npos) << npm;
 	EXPECT_NE(npm.find("\nnpmi   npm info  (yours of this name wins)\n"), std::string::npos) << npm;
 	EXPECT_NE(npm.find("\nnpmg   npm install --global\n"), std::string::npos) << npm;
 	EXPECT_NE(sh("leshper plugins git").find("gst        git status\n"), std::string::npos);
+	EXPECT_NE(list.find("\n  sudo                            Esc Esc puts"), std::string::npos) << list;
+	EXPECT_TRUE(sh("leshper plugins sudo").starts_with("Esc Esc puts sudo")) << sh("leshper plugins sudo");
 	EXPECT_EQ(sh("leshper plugins nosuch"),
 	          "lesh:1:1: leshper: plugins: no pack 'nosuch'; `leshper plugins` lists them\n=1");
 	EXPECT_EQ(sh("leshper plugins git npm"), "lesh:1:1: leshper: plugins: too many operands\n=2");

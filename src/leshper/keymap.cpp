@@ -528,7 +528,8 @@ void keymap::bind(std::string_view keys, std::string_view action, std::uint64_t 
 			_entries.erase(at);
 		} else {
 			at->action.assign(action);
-			if (origin != 0)
+			const bool of_a_file = at->origin != 0 && at->origin != by_hand && at->origin != by_plugin;
+			if (origin != 0 && !(origin == by_hand && of_a_file))
 				at->origin = origin;
 		}
 		return;
@@ -548,11 +549,14 @@ bool keymap::unbind(std::string_view keys) {
 	return true;
 }
 
-const tl::small_string* keymap::action_for(std::string_view keys) const noexcept {
+const keymap::entry* keymap::row_of(std::string_view keys) const noexcept {
 	const auto at = std::lower_bound(_entries.begin(), _entries.end(), keys, by_keys{});
-	if (at == _entries.end() || std::string_view{at->keys} != keys)
-		return nullptr;
-	return &at->action;
+	return at == _entries.end() || std::string_view{at->keys} != keys ? nullptr : &*at;
+}
+
+const tl::small_string* keymap::action_for(std::string_view keys) const noexcept {
+	const entry* const row = row_of(keys);
+	return row == nullptr ? nullptr : &row->action;
 }
 
 bool keymap::has_longer(std::string_view keys) const noexcept {
@@ -590,7 +594,7 @@ const keymap* keymap_registry::find(std::string_view name) const noexcept {
 	if (found->fill != nullptr) [[unlikely]] {
 		std::exchange(found->fill, nullptr)(found->map);
 		if (_host_keys != nullptr)
-			_host_keys(name, found->map);
+			_host_keys(_host, name, found->map);
 	}
 	return &found->map;
 }
@@ -599,11 +603,17 @@ keymap* keymap_registry::find(std::string_view name) noexcept {
 	return const_cast<keymap*>(std::as_const(*this).find(name));
 }
 
-void keymap_registry::set_host_keys(host_keys keys) {
+keymap* keymap_registry::filled(std::string_view name) noexcept {
+	slot* const found = _maps.find(name);
+	return found == nullptr || found->fill != nullptr ? nullptr : &found->map;
+}
+
+void keymap_registry::set_host_keys(host_keys keys, void* host) {
 	_host_keys = keys;
+	_host = host;
 	for (const auto& [name, one] : _maps)
 		if (one.is_default && one.fill == nullptr)
-			keys(name, one.map);
+			keys(host, name, one.map);
 }
 
 bool keymap_registry::erase(std::string_view name) {

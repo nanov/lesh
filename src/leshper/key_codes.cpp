@@ -394,6 +394,8 @@ int32_t lesh_keymap_delete(lesh_registry* registry, uint32_t keymap) {
 	return LESH_OK;
 }
 
+static_assert(lesh::leshper::keymap::by_hand == LESH_ORIGIN_BY_HAND);
+
 int32_t lesh_keymap_bind_from(lesh_registry* registry, const uint32_t* keymaps,
                               const uint32_t* keys, const size_t* key_counts,
                               const uint32_t* actions, size_t count, uint64_t origin,

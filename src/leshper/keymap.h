@@ -194,19 +194,27 @@ public:
 		friend bool operator==(const entry&, const entry&) noexcept = default;
 	};
 
+	// Two origins that are no file's: a key bound by hand without one (`bind`,
+	// `bindkey`), and one that `lesh.plugins` bound (#539). 0 is a shipped one.
+	static constexpr std::uint64_t by_hand = std::uint64_t{0xFFFFFFFF} << 32 | 1;
+	static constexpr std::uint64_t by_plugin = std::uint64_t{0xFFFFFFFF} << 32 | 2;
+
 	// Binds, replacing any existing binding of the same sequence - so re-sourcing
 	// an rc file is idempotent, the same rule #101 gives action registration.
 	// An empty action name UNBINDS, which is how `bind '<C-w>' ''` removes one.
 	//
 	// `origin` 0 - every `bind`, every default - leaves a replaced entry's origin
 	// as it was, the rule shell_state's tables keep (#276): an origin reads "the
-	// Lua statement that last wrote this".
+	// Lua statement that last wrote this". `by_hand` leaves a file's too.
 	void bind(std::string_view keys, std::string_view action, std::uint64_t origin = 0);
 
 	bool unbind(std::string_view keys);
 
 	// The action bound to exactly this sequence, or null.
 	[[nodiscard]] const tl::small_string* action_for(std::string_view keys) const noexcept;
+
+	// The row of exactly this sequence, or null.
+	[[nodiscard]] const entry* row_of(std::string_view keys) const noexcept;
 
 	// True when some binding STRICTLY extends `keys` - the question that decides
 	// whether dispatch holds. Strictly: an exact match is not its own prefix, or
@@ -339,8 +347,10 @@ public:
 
 	// The host's own keys for the default keymaps: called with each one's name
 	// when it is filled, after its table, and at once for those that already are.
-	using host_keys = void (*)(std::string_view name, keymap& into);
-	void set_host_keys(host_keys keys);
+	using host_keys = void (*)(void* host, std::string_view name, keymap& into);
+	void set_host_keys(host_keys keys, void* host);
+	// `name` when it is filled already, else null: its keys are not there yet.
+	[[nodiscard]] keymap* filled(std::string_view name) noexcept;
 
 private:
 	struct slot {
@@ -351,6 +361,7 @@ private:
 	// Mutable for the fill alone: what `find` answers is the same before and after.
 	mutable tl::ordered_name_table<slot> _maps;
 	host_keys _host_keys = nullptr;
+	void* _host = nullptr;
 };
 
 // ---------------------------------------------------------------------------

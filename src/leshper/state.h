@@ -216,6 +216,13 @@ struct keymap_stack {
 	// resolve the hold by pressing the next key instead).
 	std::optional<std::chrono::steady_clock::time_point> hold_deadline;
 
+	// ESC HAS RUN ALREADY, and is held for a second one (#539): the two together are
+	// bound, and nothing else that begins with it. What vi's insert mode had then: the
+	// second Esc runs there, as if the first had not left it.
+	bool escape_ran = false;
+	bool escape_left_insert = false;
+	std::size_t escape_cursor = 0;
+
 	// zle's `viopp`, written down (#117 decision 6): the verb stores itself here
 	// and pushes the operator-pending keymap; the next motion runs with extend
 	// semantics; dispatch pops, invokes this, and clears. Empty means none.
@@ -281,6 +288,7 @@ struct keymap_stack {
 	void clear_hold() noexcept {
 		pending.clear();
 		hold_deadline.reset();
+		escape_ran = false;
 	}
 
 	void clear_count() noexcept {

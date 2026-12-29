@@ -2003,6 +2003,15 @@ public:
 	// alias: find_alias looks a word up there when the user has no alias, no
 	// function and no builtin of his own by that name, and did not take it away.
 	// What lists aliases adds the rows of the packs at that moment.
+	// What a session does for the names without aliases (#539). `changed` is told when
+	// one goes on or off, with what was on; `man_colors` adds `NAME=value`s.
+	struct pack_host {
+		void* self = nullptr;
+		void (*changed)(void* self, uint16_t was) = nullptr;
+		void (*man_colors)(void* self, lesh::tl::vector<lesh::tl::string>& into) = nullptr;
+	};
+	void set_pack_host(const pack_host* host) noexcept { _pack_host = host; }
+	[[nodiscard]] const pack_host* host_of_packs() const noexcept { return _pack_host; }
 	void turn_packs_on(uint16_t packs) { set_packs(static_cast<uint16_t>(_packs_on | packs)); }
 	void hide_pack_row(size_t row);
 	[[nodiscard]] bool pack_is_on(size_t pack) const noexcept { return (_packs_on >> pack & 1) != 0; }
@@ -3776,6 +3785,7 @@ private:
 	uint32_t _pack_letters = 0;
 	uint16_t _packs_on = 0;
 	uint16_t _packs_hidden_by_rc = 0;
+	const pack_host* _pack_host = nullptr;
 	// Rows taken away by `unalias` or `except`. It only grows, so a layer goes back
 	// to its length.
 	lesh::tl::vector<uint16_t> _packs_hidden;

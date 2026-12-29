@@ -631,6 +631,11 @@ size_t input_decoder::consume_escape(std::string_view rest, event_sink out) {
 		return 1;
 	}
 
+	if ((next == 'b' && _escape_b_is_left) || (next == 'f' && _escape_f_is_right)) [[unlikely]] {
+		out(key_event::of(next == 'b' ? named_key::left : named_key::right, {.alt = true}));
+		return 2;
+	}
+
 	// ESC then anything else, arriving before the timeout: Alt (F-5). The tail
 	// may itself be a multi-byte character split across reads, in which case
 	// emit_text answers zero and the whole prefix waits.

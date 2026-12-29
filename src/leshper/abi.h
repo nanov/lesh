@@ -1795,7 +1795,9 @@ int32_t lesh_keymap_create(lesh_registry* registry, const char* name, size_t nam
  * batch came from, stored on every entry it binds and handed back by
  * `lesh_keymap_entry`. Opaque to the editor; 0 is "none", and a binding made
  * with 0 (every `bind`, every default) leaves a replaced entry's tag as it was.
+ * LESH_ORIGIN_BY_HAND says that a user bound it, and no file is known.
  * Otherwise exactly `lesh_keymap_bind`, which is this with 0. */
+#define LESH_ORIGIN_BY_HAND 0xFFFFFFFF00000001ull
 int32_t lesh_keymap_bind_from(lesh_registry* registry, const uint32_t* keymaps,
                               const uint32_t* keys, const size_t* key_counts,
                               const uint32_t* actions, size_t count, uint64_t origin,

@@ -2,6 +2,7 @@
 // Each answer is what zsh 5.9 has in $BUFFER for the same line, but for the two
 // marked ones.
 
+#include "ui/directory_trail.h"
 #include "ui/word_actions.h"
 
 #include <gtest/gtest.h>
@@ -121,4 +122,45 @@ TEST(UiWordActions, SudoOfAnEditorEditsAsRootAndComesBack) {
 	EXPECT_EQ(sudo("vim^", "vim"), "sudo vim^") << "no file to edit";
 	EXPECT_EQ(sudo("vi f^", "vim"), "sudo vi f^");
 	EXPECT_EQ(sudo("ls f^", "vim", ""), "sudo ls f^");
+}
+
+// #539: a step back is a step forward from there, and a move of one's own forgets it.
+TEST(UiDirectoryTrail, GoesBackAndForward) {
+	using lesh::ui::directory_trail;
+	using step = directory_trail::step;
+	directory_trail trail;
+	EXPECT_FALSE(trail.has(step::back));
+	EXPECT_TRUE(trail.take(step::back).empty());
+	trail.settle();
+	std::string here = "/0";
+	const auto go = [&](const std::string& to) {
+		trail.moved_from(here);
+		here = to;
+	};
+	const auto press = [&](step way) {
+		const std::string to{trail.take(way).view()};
+		if (!to.empty())
+			go(to);
+		trail.settle();
+		return here;
+	};
+	go("/1");
+	go("/2");
+	EXPECT_EQ(press(step::back), "/1");
+	EXPECT_EQ(press(step::back), "/0");
+	EXPECT_EQ(press(step::back), "/0") << "nowhere to go";
+	EXPECT_EQ(press(step::forward), "/1");
+	go("/3");
+	EXPECT_FALSE(trail.has(step::forward));
+	EXPECT_EQ(press(step::back), "/1");
+	// One that is gone: the `cd` fails, and the next press goes past it.
+	(void)trail.take(step::back);
+	trail.settle();
+	EXPECT_FALSE(trail.has(step::back));
+	for (int i = 0; i < 100; ++i)
+		go("/" + std::to_string(i));
+	int back = 0;
+	for (; trail.has(step::back); ++back)
+		(void)press(step::back);
+	EXPECT_EQ(back, 30);
 }

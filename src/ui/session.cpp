@@ -17,6 +17,7 @@
 #include "ui/lua_complete_verbs.h"
 #include "ui/consoles.h"
 #include "ui/directory_cache.h"
+#include "ui/directory_trail.h"
 #include "ui/docker_names.h"
 #include "ui/editor_host.h"
 #include "ui/function_completion.h"
@@ -34,6 +35,7 @@
 #include "ui/usage.h"
 #include "ui/word_actions.h"
 #include "ui/tty.h"
+#include "runtime/alias_packs.h"
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
 #include "runtime/executor.h"
@@ -51,6 +53,7 @@
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
+#include <dirent.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -270,6 +273,10 @@ constexpr std::string_view kEditCommandLine = "\x01lesh edit-command-line";
 constexpr std::string_view kIgnoredEof = "\x01lesh ignored-eof";
 // And with background jobs: whether it leaves is the shell's to say (#460).
 constexpr std::string_view kLeaveWithJobs = "\x01lesh leave-with-jobs";
+// The keys of `dirhistory` (#539).
+constexpr std::string_view kDirectoryMoves[] = {
+	"\x01lesh directory back", "\x01lesh directory forward", "\x01lesh directory parent",
+	"\x01lesh directory child"};
 
 [[nodiscard]] std::uint64_t unix_seconds() noexcept {
 	return static_cast<std::uint64_t>(std::time(nullptr));
@@ -576,7 +583,17 @@ public:
 
 private:
 	void register_line_actions();
-	static void bind_line_keys(std::string_view name, leshper::keymap& into);
+	static void bind_line_keys(void* self, std::string_view name, leshper::keymap& into);
+	// THE NAMES OF `lesh.plugins` WITHOUT ALIASES (#539). Their keys come and go with
+	// them, and leave alone what the user bound or took away, before or after.
+	static void bind_plugin_keys(leshper::keymap& into, std::string_view name, std::uint16_t on,
+	                             std::uint16_t was);
+	void plugins_changed(std::uint16_t was);
+	void read_option_arrows();
+	void color_man(tl::vector<tl::string>& into);
+	template <int Way>
+	static std::int32_t move_directory(lesh_editor* editor, const lesh_invocation* how, void* self);
+	std::int32_t move_to_directory(std::string_view which);
 	void refresh_prompt();
 	// Its two halves: what every way out of a command settles, and the prompts.
 	void command_boundary();
@@ -674,8 +691,8 @@ private:
 	                                     void* self);
 	static std::int32_t copy_previous_shell_word(lesh_editor* editor, const lesh_invocation* how,
 	                                             void* self);
-	// `sudo` before the line or away from it (#418), on no key: Esc Esc would
-	// make every lone Esc wait for a second one.
+	// `sudo` before the line or away from it (#418), on no key until
+	// `lesh.plugins{ "sudo" }` gives it Esc Esc.
 	static std::int32_t toggle_sudo(lesh_editor* editor, const lesh_invocation* how, void* self);
 
 	// The prompt's own wake, dispatched by the loop's timer topic (#129's
@@ -803,6 +820,10 @@ private:
 	bool _visited_seeded = false;
 	// The `chpwd` event's `old`, copied before `_visited_pwd` moves on (#260).
 	tl::small_string _previous_pwd;
+	// `dirhistory` (#539): null until it is turned on.
+	tl::unique<directory_trail> _trail;
+	bool _option_arrows = false;
+	runtime::shell_state::pack_host _pack_host;
 	// When `periodic` last ran (#368), in seconds; zero before the first run.
 	std::int64_t _periodic_at = 0;
 
@@ -1016,7 +1037,13 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	// boundary so the order is the one it was: below everything a binding registers.
 	apply_editor_settings();
 	register_line_actions();
-	context_of(_loop.editor()).keymaps().set_host_keys(&bind_line_keys);
+	context_of(_loop.editor()).keymaps().set_host_keys(&bind_line_keys, this);
+	_pack_host = {this,
+	              [](void* self, std::uint16_t was) { static_cast<session*>(self)->plugins_changed(was); },
+	              [](void* self, tl::vector<tl::string>& into) {
+		              static_cast<session*>(self)->color_man(into);
+	              }};
+	_state.set_pack_host(&_pack_host);
 	// THE HOST, LENT TO THE REGISTRY (#135, #139, re-seated by #168 Phase B).
 	// `knowledge` and `completion` were two borrowed pointers here; they are one
 	// now, on the same terms - null would be "no host attached", the owner
@@ -1216,6 +1243,7 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 
 session::~session() {
 	_state.set_ui_setting_check(nullptr);
+	_state.set_pack_host(nullptr);
 	// Before the console dies, and before the context it points into does. A
 	// `bind` from a shell whose editor has gone is "no line editor", which is the
 	// truth (ADR-0007: the owner takes the view away as it takes the object).
@@ -1275,6 +1303,10 @@ void session::register_line_actions() {
 		{".insert_last_word", &session::insert_last_word},
 		{".copy_previous_shell_word", &session::copy_previous_shell_word},
 		{".toggle_sudo", &session::toggle_sudo},
+		{".directory_back", &session::move_directory<0>},
+		{".directory_forward", &session::move_directory<1>},
+		{".directory_parent", &session::move_directory<2>},
+		{".directory_child", &session::move_directory<3>},
 	};
 	static_assert(std::ranges::equal(bodies, session_action_names, [](const leshper::default_action& one, const char* name) {
 		              return std::string_view{one.name()} == name;
@@ -1286,7 +1318,199 @@ void session::register_line_actions() {
 }
 
 // Called for each default keymap when it is first used (#354).
-void session::bind_line_keys(std::string_view name, leshper::keymap& into) {
+namespace {
+
+// A key of a name in `lesh.plugins`, in each of the three maps, and what lesh itself
+// ships there, which comes back when the name goes.
+struct plugin_key {
+	std::size_t pack;
+	const char* notation;
+	std::string_view action;
+	std::string_view in_emacs{};
+	std::string_view in_vi_insert{};
+};
+constexpr plugin_key kPluginKeys[] = {
+	{runtime::alias_packs::kSudo, "<Esc><Esc>", "toggle_sudo"},
+	{runtime::alias_packs::kCopyBuffer, "<C-o>", "copy_to_clipboard"},
+	{runtime::alias_packs::kDirHistory, "<A-Left>", "directory_back", "backward_word"},
+	{runtime::alias_packs::kDirHistory, "<A-Right>", "directory_forward",
+	 "accept_suggestion_or_forward_word", "accept_suggestion_or_forward_word"},
+	{runtime::alias_packs::kDirHistory, "<A-Up>", "directory_parent"},
+	{runtime::alias_packs::kDirHistory, "<A-Down>", "directory_child"},
+};
+constexpr std::string_view kPluginMaps[] = {leshper::keymap_registry::emacs,
+                                            leshper::keymap_registry::vi_insert,
+                                            leshper::keymap_registry::vi_command};
+
+} // namespace
+
+void session::bind_plugin_keys(leshper::keymap& into, std::string_view name, std::uint16_t on,
+                               std::uint16_t was) {
+	using leshper::keymap;
+	for (const plugin_key& one : kPluginKeys) {
+		if (((on ^ was) >> one.pack & 1) == 0)
+			continue;
+		tl::small_string keys;
+		if (!leshper::parse_key_notation(one.notation, keys))
+			continue;
+		const std::string_view shipped = name == leshper::keymap_registry::emacs       ? one.in_emacs
+		                                 : name == leshper::keymap_registry::vi_insert ? one.in_vi_insert
+		                                                                              : std::string_view{};
+		const keymap::entry* const row = into.row_of(keys);
+		if ((on >> one.pack & 1) != 0) {
+			// One that lesh ships and that is not there was taken away.
+			if (row != nullptr ? row->origin == 0 : shipped.empty())
+				into.bind(keys, one.action, keymap::by_plugin);
+		} else if (row != nullptr && row->origin == keymap::by_plugin) {
+			(void)into.unbind(keys);
+			into.bind(keys, shipped);
+		}
+	}
+}
+
+void session::plugins_changed(std::uint16_t was) {
+	std::uint16_t on = 0;
+	for (std::size_t p = 0; p < runtime::alias_packs::kPacks; ++p)
+		on = static_cast<std::uint16_t>(on | (_state.pack_is_on(p) ? 1u << p : 0u));
+	// A map nobody has used yet gets them when it is filled.
+	leshper::keymap_registry& maps = context_of(_loop.editor()).keymaps();
+	for (const std::string_view name : kPluginMaps)
+		if (leshper::keymap* const map = maps.filled(name); map != nullptr)
+			bind_plugin_keys(*map, name, on, was);
+	if (!_state.pack_is_on(runtime::alias_packs::kDirHistory))
+		_trail.reset();
+	else if (_trail == nullptr)
+		_trail = tl::make_unique<directory_trail>();
+}
+
+// THE TERMINALS WHOSE OPTION-ARROWS ARE `ESC b` AND `ESC f` (#539), by TERM_PROGRAM as
+// the plugin has it. Alt-b and Alt-f are the same bytes there and go the same way,
+// unless the user bound them. Asked at the prompt: he may bind them later.
+void session::read_option_arrows() {
+	bool left = false;
+	bool right = false;
+	std::string_view program;
+	if (_state.pack_is_on(runtime::alias_packs::kDirHistory)
+	    && _state.lookup(std::string_view{"TERM_PROGRAM"}, program)
+	    && (program == "Apple_Terminal" || program == "iTerm.app" || program == "ghostty")) {
+		const leshper::keymap* const map =
+			context_of(_loop.editor())
+				.keymaps()
+				.find(_vi ? leshper::keymap_registry::vi_insert : leshper::keymap_registry::emacs);
+		const auto unbound = [&](const char* notation) {
+			tl::small_string keys;
+			if (map == nullptr || !leshper::parse_key_notation(notation, keys))
+				return false;
+			const leshper::keymap::entry* const row = map->row_of(keys);
+			return row == nullptr || row->origin == 0;
+		};
+		left = unbound("<A-b>");
+		right = unbound("<A-f>");
+	}
+	_option_arrows = left || right;
+	_loop.read_as_arrows(left, right);
+}
+
+// `man` IN COLOURS (#539): what `less` shows bold, marked and underlined text as.
+// `lesh.theme.set("man.bold", ...)` and its like go before the plugin's own colours, and
+// a value that is in the environment already before both.
+void session::color_man(tl::vector<tl::string>& into) {
+	using namespace leshper;
+	const auto put = [&](std::string_view name, std::string_view value) {
+		if (_state.has_entry(name))
+			return;
+		tl::string& one = into.emplace_back(name);
+		one.push_back('=');
+		one.append(value);
+	};
+	const auto pen = [&](std::string_view variable, style otherwise) {
+		if (std::string_view spec; _state.lookup(variable, spec) && !spec.empty())
+			if (const theme_spec_parse own = parse_theme_spec(spec); own.ok)
+				otherwise = own.value;
+		tl::small_string bytes;
+		ui::prompt::emit_sgr(otherwise, bytes);
+		return bytes;
+	};
+	constexpr std::string_view kPlain = "\x1b[0m";
+	const style red{color::of_index(1), color::of_default(), attribute::bold};
+	const tl::small_string bold = pen("LESH_COLOR_MAN_BOLD", red);
+	put("LESS_TERMCAP_mb", bold);
+	put("LESS_TERMCAP_md", bold);
+	put("LESS_TERMCAP_me", kPlain);
+	put("LESS_TERMCAP_so", pen("LESH_COLOR_MAN_STANDOUT",
+	                           style{color::of_index(3), color::of_index(4), attribute::bold}));
+	put("LESS_TERMCAP_se", kPlain);
+	put("LESS_TERMCAP_us", pen("LESH_COLOR_MAN_UNDERLINE",
+	                           style{color::of_index(2), color::of_default(), attribute::bold}));
+	put("LESS_TERMCAP_ue", kPlain);
+	put("GROFF_NO_SGR", "1");
+}
+
+// THE FOUR KEYS OF `dirhistory` (#539). What is typed goes, as with the plugin, into the
+// kill store; where there is nowhere to go, nothing happens and the line stays.
+template <int Way>
+std::int32_t session::move_directory(lesh_editor* editor, const lesh_invocation*, void* self) {
+	session& me = *static_cast<session*>(self);
+	using step = directory_trail::step;
+	if constexpr (Way < 2)
+		if (me._trail == nullptr || !me._trail->has(Way == 0 ? step::back : step::forward))
+			return LESH_OK;
+	std::size_t length = 0;
+	if (lesh_buffer_length(editor, &length) != LESH_OK)
+		return LESH_ERR_INVAL;
+	if (length != 0) {
+		tl::small_string& line = me._accept_scratch;
+		line.resize(length);
+		if (lesh_buffer_get(editor, line.data(), length, &length) != LESH_OK)
+			return LESH_ERR_INVAL;
+		(void)lesh_kill_set(editor, nullptr, line.data(), length, LESH_KILL_CHARWISE);
+		if (const std::int32_t status = lesh_buffer_replace(editor, 0, length, "", 0); status != LESH_OK)
+			return status;
+	}
+	return lesh_run_shell_function(editor, kDirectoryMoves[Way].data());
+}
+
+std::int32_t session::move_to_directory(std::string_view which) {
+	tl::string to;
+	if (which == kDirectoryMoves[2]) {
+		to.assign("..");
+	} else if (which == kDirectoryMoves[3]) {
+		// The first by name, hidden ones too and no links: `find -type d | sort`.
+		DIR* const open = ::opendir(".");
+		if (open == nullptr)
+			return 1;
+		while (const dirent* const entry = ::readdir(open)) {
+			const std::string_view name{entry->d_name};
+			if (name == "." || name == ".." || (!to.empty() && name >= to.view()))
+				continue;
+			struct stat st{};
+			if (entry->d_type == DT_DIR
+			    || (entry->d_type == DT_UNKNOWN && ::lstat(entry->d_name, &st) == 0 && S_ISDIR(st.st_mode)))
+				to.assign(name);
+		}
+		(void)::closedir(open);
+		if (!to.empty())  // `./-x`
+			to = std::move(tl::string{"./"}.append(to.view()));
+	} else if (_trail != nullptr) {
+		using step = directory_trail::step;
+		to = _trail->take(which == kDirectoryMoves[0] ? step::back : step::forward);
+	}
+	if (to.empty())
+		return 0;
+	// `\cd`: a function of that name, as the plugin calls it, and no alias.
+	tl::small_string call{"\\cd '"};
+	for (const char c : to.view()) {
+		if (c == '\'')
+			call += "'\\''";
+		else
+			call += c;
+	}
+	call += '\'';
+	_executor.begin_line();
+	return _executor.run_input(call);
+}
+
+void session::bind_line_keys(void* self, std::string_view name, leshper::keymap& into) {
 	using leshper::keymap_registry;
 	const bool emacs = name == keymap_registry::emacs;
 	const bool insert = name == keymap_registry::vi_insert;
@@ -1321,6 +1545,14 @@ void session::bind_line_keys(std::string_view name, leshper::keymap& into) {
 	// what an rc file binds.
 	bind("<C-m>", "accept_line");
 	bind("<C-j>", "accept_line");
+	if (const runtime::shell_state& state = static_cast<session*>(self)->_state;
+	    std::ranges::any_of(kPluginKeys, [&](const plugin_key& one) { return state.pack_is_on(one.pack); }))
+		[[unlikely]] {
+		std::uint16_t on = 0;
+		for (const plugin_key& one : kPluginKeys)
+			on = static_cast<std::uint16_t>(on | (state.pack_is_on(one.pack) ? 1u << one.pack : 0u));
+		bind_plugin_keys(into, name, on, 0);
+	}
 	if (!emacs && !insert)
 		return;
 	// Ctrl-D is zsh's `delete-char-or-list` (owner, 2026-12-20): the character
@@ -1711,6 +1943,8 @@ void session::apply_editor_settings() {
 		_loop.options().line_mode = _vi ? leshper::keymap_registry::vi_insert
 		                                : std::string_view{};
 	}
+	if (_trail != nullptr || _option_arrows) [[unlikely]]
+		read_option_arrows();
 }
 
 void session::attach_history_watch() {
@@ -1875,6 +2109,8 @@ void session::note_working_directory() {
 	// them itself, in a script as at the prompt, as zsh does (#368).
 	const bool first = !_visited_seeded;
 	const bool hooked = _state.hooked(LESH_HOOK_CHPWD);
+	if (_trail != nullptr && !first) [[unlikely]]
+		_trail->moved_from(_visited_pwd);
 	if (hooked && !first)
 		_previous_pwd.swap(_visited_pwd);
 	_visited_pwd.assign(pwd);
@@ -2336,6 +2572,8 @@ std::int32_t session::run_function(std::string_view name) {
 	} else if (name == kIgnoredEof) {
 		runtime::report("use 'exit' to exit.");
 		status = 0;
+	} else if (std::ranges::find(kDirectoryMoves, name) != std::end(kDirectoryMoves)) {
+		status = move_to_directory(name);
 	} else if (name == kLeaveWithJobs) {
 		if (!stays_for_jobs())
 			_loop.request_stop();
@@ -2392,6 +2630,8 @@ std::int32_t session::run_function(std::string_view name) {
 	// what it had set at that moment (`PROMPT=x; zle reset-prompt; PROMPT=$old`).
 	if (!hook)
 		command_boundary();
+	if (_trail != nullptr) [[unlikely]]
+		_trail->settle();
 	// It may have run a `git add`.
 	_git_anew = _git_anew || children_before != _executor.children_seen();
 	if (!hook && !_loop.prompt_was_reset())

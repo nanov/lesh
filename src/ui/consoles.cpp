@@ -175,7 +175,7 @@ runtime::binding_console::outcome leshper_binding_console::bind_key(
 	// up as a dead key months later.
 	if (!action.empty() && !action_exists(context(), action))
 		return outcome::no_such_action;
-	map->bind(encoded, action);
+	map->bind(encoded, action, leshper::keymap::by_hand);
 	return outcome::ok;
 }
 
@@ -216,7 +216,7 @@ runtime::binding_console::outcome leshper_binding_console::bind_function(
 	const bound_function* record = record_for_function(function);
 	if (record == nullptr)
 		return outcome::no_such_action;
-	map->bind(encoded, record->action);
+	map->bind(encoded, record->action, leshper::keymap::by_hand);
 	return outcome::ok;
 }
 
@@ -296,7 +296,7 @@ runtime::binding_console::outcome leshper_binding_console::bind_bytes(
 		return outcome::bad_notation;
 	if (!action.empty() && !action_exists(context(), action))
 		return outcome::no_such_action;
-	map->bind(encoded, action);
+	map->bind(encoded, action, leshper::keymap::by_hand);
 	return outcome::ok;
 }
 

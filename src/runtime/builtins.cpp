@@ -6824,8 +6824,9 @@ builtin_result leshper_plugins(shell_state& state, char** operands) {
 			const alias_packs::pack_info one = alias_packs::pack(p);
 			out.put(state.pack_is_on(p) ? "* " : "  ");
 			column(one.name, width);
-			tl::small_string count{std::string_view{tl::decimal{one.aliases}}};
-			count += " aliases";
+			tl::small_string count;
+			if (one.aliases != 0)
+				count.append(tl::decimal{one.aliases}).append(" aliases");
 			column(count, 11);
 			out.put(one.about);
 			out.put('\n');
@@ -6838,6 +6839,10 @@ builtin_result leshper_plugins(shell_state& state, char** operands) {
 		return operational_failure();
 	}
 	const bool on = state.pack_is_on(pack);
+	if (alias_packs::pack(pack).aliases == 0) {
+		out.put(alias_packs::pack(pack).about);
+		out.put('\n');
+	}
 	for (size_t row = 0; row < alias_packs::rows(); ++row)
 		if (const alias_packs::row_info one = alias_packs::row(row); one.pack == pack)
 			width = std::max(width, one.name.size());
