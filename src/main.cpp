@@ -803,8 +803,9 @@ int start_shell(int argc, char** argv, const char* own_path) {
 			lesh::runtime::note_value(source);
 		else
 			input.drop_nul_bytes(source);
-		return run_shell(source, pool, state, true, &input, false, startup, prompts_on_pipe,
-		                 interactive && state.like_zsh());
+		const int status = run_shell(source, pool, state, true, &input, false, startup,
+		                             prompts_on_pipe, interactive && state.like_zsh());
+		return input.too_large && input_too_large(true) ? 2 : status;
 	}
 	// A login shell's files first, as a script's: the terminal is the
 	// session's to take.

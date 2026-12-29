@@ -120,3 +120,14 @@ foo echo y
 echo z)
 X
 cat s | $TESTEE -f
+
+--- a script on standard input: exec <file goes on with the file (#530)
+printf 'echo F1; read x\nword\necho "F2 $x $LINENO"\n' >file
+printf 'echo again\nexec <file\necho not\n' >file2
+printf 'echo a\nexec <file; echo same\necho b\n' >s1
+printf 'echo a\nif true; then\nexec <file2; fi\necho b\n' >s2
+printf 'echo a\nexec </dev/null\necho b\n' >s3
+printf 'trap "echo bye" EXIT\nexec <file\n' >s4
+printf 'exec 3<&0 <file3\necho back\n' >s5; printf 'echo F3\nexec <&3\necho not\n' >file3
+printf 'echo a\n(exec <file; echo sub)\nexec <nofile\necho b\n' >s6
+for s in s1 s2 s3 s4 s5 s6; do echo "-- $s"; $TESTEE -f <$s 2>/dev/null; done

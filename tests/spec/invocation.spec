@@ -236,3 +236,12 @@ echo "[${x-unset}]"
 cat | tail -n 1
 foo
 bar
+
+--- a script on standard input: exec <file is read behind what the shell holds (#530)
+d=$(mktemp -d); cd $d; ln -s "$TESTEE" sh
+printf 'echo F1; echo "F2 $x"\n' >file
+printf 'echo a\nexec <file\nx=1; echo b\n' >s1
+printf 'echo a\nexec </dev/null\necho b\n' >s2
+printf 'exec 3<&0 <file\nexec <&3\necho back\n' >s3
+printf 'trap "echo bye" EXIT\nexec <file\n' >s4
+for s in s1 s2 s3 s4; do echo "-- $s"; ./sh <$s; cat $s | ./sh; done; rm -r $d

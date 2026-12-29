@@ -117,3 +117,14 @@ printf 'echo a; exit 3\necho not\n' | ./bash; echo $?
 ln -s "$TESTEE" bash
 printf 'echo a\nif true\necho b\n' | ./bash 2>/dev/null; echo $(( $? != 0 ))
 printf "echo a 'open\necho b\n" | ./bash 2>/dev/null; echo $(( $? != 0 ))
+
+--- a script on standard input: exec <file goes on with the file (#530)
+ln -s "$TESTEE" bash
+printf 'echo F1; read x\nword\necho "F2 $x $LINENO"\n' >file
+printf 'echo again\nexec <file\necho not\n' >file2
+printf 'echo a\nexec <file; echo same\necho b\n' >s1
+printf 'echo a\nif true; then\nexec <file2; fi\necho b\n' >s2
+printf 'echo a\nexec </dev/null\necho b\n' >s3
+printf 'trap "echo bye" EXIT\nexec <file\n' >s4
+printf 'echo a\n(exec <file; echo sub)\nexec <nofile\necho b\n' >s6
+for s in s1 s2 s3 s4 s6; do echo "-- $s"; ./bash <$s 2>/dev/null; done

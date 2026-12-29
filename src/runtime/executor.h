@@ -87,7 +87,13 @@ public:
 	// have to count it still.
 	void drop_nul_bytes(tl::string& script);
 
+	// `exec <other` took the descriptor away (#530): the commands are read from
+	// there now. As of the last resume_at, so an input that stays asks nothing.
+	[[nodiscard]] bool elsewhere() const noexcept;
+	bool too_large = false;  // what was read from there; see script_feed
+
 private:
+	int _from;  // as it was given; `_fd` is the one that is tracked
 	// -1 once the input is known not to be seekable, or once it has stopped being
 	// the file the script came from. One field for both, because the shell's
 	// answer to either is the same: stop tracking and read on from memory.
@@ -124,6 +130,8 @@ public:
 	// `zsh` keeps a NUL and joins a last line ending in `\\` with nothing; bash
 	// drops the one and prints the other.
 	script_feed(int fd, bool zsh) noexcept;
+	// Bound to whatever `fd` is, behind the text that was `read` before (#530).
+	script_feed(int fd, bool zsh, std::string_view read) noexcept;
 	~script_feed();
 	script_feed(const script_feed&) = delete;
 	script_feed& operator=(const script_feed&) = delete;
@@ -136,6 +144,8 @@ public:
 	[[nodiscard]] bool more(std::string_view& source) noexcept override;
 
 private:
+	void reserve() noexcept;
+
 	static constexpr size_t kStep = size_t{1} << 20;
 	int _fd;
 	char* _text = nullptr;

@@ -3791,17 +3791,24 @@ void tree_walking_executor::interrupt_at_prompt() {
 // and a regular file is the only thing lseek can be trusted to put back: a
 // character device may be seekable and un-rewindable at once, and a shell that
 // tried would lose input rather than hand it back.
-script_input::script_input(int fd) noexcept {
+script_input::script_input(int fd) noexcept : _from(fd) {
 	struct stat st;
-	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+	if (fstat(fd, &st) != 0)
+		return;
+	_device = st.st_dev;
+	_inode = st.st_ino;
+	if (!S_ISREG(st.st_mode))
 		return;
 	const off_t here = lseek(fd, 0, SEEK_CUR);
 	if (here < 0)
 		return;
 	_fd = fd;
 	_origin = here;
-	_device = st.st_dev;
-	_inode = st.st_ino;
+}
+
+bool script_input::elsewhere() const noexcept {
+	struct stat st;
+	return _fd < 0 && (fstat(_from, &st) != 0 || st.st_dev != _device || st.st_ino != _inode);
 }
 
 bool script_input::still_the_script() noexcept {
@@ -3811,8 +3818,7 @@ bool script_input::still_the_script() noexcept {
 	if (fstat(_fd, &st) == 0 && st.st_dev == _device && st.st_ino == _inode)
 		return true;
 	// `exec < other` displaced the script, or the descriptor was closed. Either
-	// way the shell has no input file to hand anything back to, so it reads on
-	// from the bytes it already holds - which is what it did before #67.
+	// way there is no input file to hand anything back to; see elsewhere.
 	_fd = -1;
 	return false;
 }
@@ -3868,6 +3874,24 @@ script_feed::script_feed(int fd, bool zsh) noexcept : _fd(fd), _zsh(zsh) {
 	if (fstat(fd, &st) != 0 ||
 	    !(S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || ::isatty(fd) != 0))
 		return;
+	reserve();
+}
+
+script_feed::script_feed(int fd, bool zsh, std::string_view read) noexcept : _fd(fd), _zsh(zsh) {
+	reserve();
+	_counted = (read.size() + kStep - 1) / kStep * kStep;
+	if (_text == nullptr || _counted >= kLargest || !tl::memory_limit::has_room(_counted)) {
+		tl::memory_limit::pass();
+		_counted = 0;
+		_ended = _too_large = true;
+		return;
+	}
+	tl::memory_limit::count_mapping(static_cast<ptrdiff_t>(_counted));
+	std::memcpy(_text, read.data(), read.size());
+	_size = read.size();
+}
+
+void script_feed::reserve() noexcept {
 	void* const room = ::mmap(nullptr, kLargest, PROT_READ | PROT_WRITE,
 	                          MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
 	if (room != MAP_FAILED)
@@ -4116,6 +4140,7 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 	// is for a later `eval`. bash and dash read it a command at a time.
 	const bool whole = _state.is_command_string() && _state.like_zsh() && feed == nullptr &&
 	                   input == nullptr && !_typed_on_pipe;
+	std::optional<script_feed> moved;  // where `exec <file` sent a script on standard input
 	while (at < source.size() || (feed != nullptr && !feed->ended())) {
 		const size_t from = at;
 		// The tree dies with this command. A function it defines COPIES its body
@@ -4136,6 +4161,8 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		if (feed != nullptr) [[unlikely]] {
 			source = feed->text();
 			if (feed->too_large()) {
+				if (moved)
+					input->too_large = true;
 				_state.forget_origin(parsed);
 				break;
 			}
@@ -4174,7 +4201,11 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// once this tree is gone. run_exit_trap's pin takes it over.
 		if ((_exit_requested || at >= source.size()) && !_defer_exit_trap &&
 		    _state.signals().disposition_of(kExitTrap) == disposition::handler) [[unlikely]] {
-			if (_state.like_zsh()) {
+			if (input != nullptr)
+				std::ignore = input->resume_at(at, source.size());
+			if (!_exit_requested && input != nullptr && input->elsewhere()) {
+				// Not the last one: see below.
+			} else if (_state.like_zsh()) {
 				if (_exit_requested || feed == nullptr)
 					_state.pin_lineno();
 			} else if (_state.current_emulation().shell == emulation::bash)
@@ -4229,6 +4260,19 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// fed its own following lines instead of executing them.
 		if (input != nullptr)
 			at = input->resume_at(at, source.size());
+		// `exec <file`: the next command comes from there (#530), in dash once
+		// what it holds has run. A byte at a time, so that those commands find
+		// the rest; behind the text so far, so that the lines are counted on.
+		if (input != nullptr && feed == nullptr &&
+		    (at >= source.size() || _state.current_emulation().shell != emulation::sh) &&
+		    input->elsewhere()) [[unlikely]] {
+			keep_last_argument("$_");
+			_pool.reset(mark);
+			_state.forget_source(source);
+			feed = &moved.emplace(STDIN_FILENO, _state.like_zsh(), source.substr(0, at));
+			source = feed->text();
+			input->too_large = feed->too_large();
+		}
 		if (_prompts_on_pipe) [[unlikely]] {
 			prompt_on_pipe();
 			if (_exit_requested)
