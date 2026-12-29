@@ -114,3 +114,80 @@ trap 'echo T; continue' USR1; for i in 1 2; do kill -USR1 $$ && echo no; echo no
 trap 'echo T' USR1; kill -USR1 $$ && (echo s)
 x=$(trap 'echo U' USR1; /bin/sh -c 'kill -USR1 $PPID' && echo x; :); echo $x
 (trap 'echo U' USR1; /bin/sh -c 'kill -USR1 $PPID' && /bin/echo x; :)
+
+--- a signal runs the EXIT trap, and the shell dies of it
+trap 'echo "T $?"; exit 7' EXIT; kill -TERM $$; echo after
+
+--- a hang-up the same
+trap 'echo "T $?"' EXIT; kill -HUP $$; echo after
+
+--- SIGINT, SIGUSR1, SIGALRM and SIGPIPE too
+exec 2>/dev/null; for s in INT USR1 USR2 ALRM PIPE XCPU XFSZ VTALRM; do (trap "echo T $s" EXIT; kill -$s $BASHPID; echo no); echo $?; done
+
+--- in a function, a loop and an and-or list
+trap 'echo T' EXIT; f() { for i in 1 2; do true && kill -TERM $$ && echo in; done; echo f; }; f; echo after
+
+--- in eval and a dot script
+trap 'echo T' EXIT; eval 'kill -TERM $$; echo in'; echo after
+
+--- while a program runs, which goes on
+trap 'echo T' EXIT; (sleep .3; kill -TERM $$) & sleep 2; echo after
+
+--- while the shell computes, reads and waits
+(trap 'echo T1' EXIT; while :; do :; done) & sleep .3; kill $!; wait $!; echo $?
+(trap 'echo T2' EXIT; sleep 5 | read x; echo no) & sleep .3; kill $!; wait $!; echo $?
+(trap 'echo T3' EXIT; sleep 5 & wait; echo no) & sleep .3; kill $!; wait $!; echo $?
+
+--- the trap may run anything
+trap 'echo T; echo $(echo sub); /bin/echo ext; (echo s); echo p | cat; echo end' EXIT; kill -TERM $$
+
+--- a second signal ends the trap
+trap 'echo T; kill -TERM $$; echo no' EXIT; kill -TERM $$; echo after
+
+--- one in the trap of a shell that ends by itself
+trap 'echo T; kill -TERM $$; echo no' EXIT; echo end
+
+--- no EXIT trap any more
+trap 'echo T' EXIT; trap - EXIT; kill -TERM $$; echo after
+
+--- a trap or an ignore of the signal wins
+trap 'echo T' EXIT; trap 'echo term' TERM; trap '' USR1; kill -TERM $$; kill -USR1 $$; trap - TERM; kill -TERM $$; echo after
+
+--- a subshell's own EXIT trap
+{ trap 'echo I' EXIT; sleep 5; } & sleep .3; kill $!; wait $!; echo $?
+
+--- SIGQUIT is the shell's to ignore and not its commands'
+exec 2>/dev/null; trap 'echo T' EXIT; kill -QUIT $$; sh -c 'kill -QUIT $$; echo no'; echo $?; x=$(sh -c 'kill -QUIT $$; echo no'); echo $? $x; { sh -c 'kill -QUIT $$; echo no'; echo $?; } | cat
+
+--- without an EXIT trap it is not ignored [divergence: bash ignores it from the start; that is a sigaction in every start (#536)]
+(kill -QUIT $BASHPID; echo on) 2>/dev/null; echo $?
+=== expect
+131
+
+--- under set -e a signal's trap fails in a condition as well
+set -e; trap false USR1; if kill -USR1 $$; :; then echo y; fi; echo z
+
+--- and in a loop's condition, a negation and an and-or list
+(set -e; trap false USR1; while kill -USR1 $BASHPID; :; do echo y; break; done; echo z); echo $?
+(set -e; trap false USR1; ! { kill -USR1 $BASHPID; :; }; echo z); echo $?
+(set -e; trap 'false; echo t' USR1; { kill -USR1 $BASHPID; :; } || echo o; echo z); echo $?
+
+--- but not in a condition of its own
+set -e; trap 'if false; then :; fi; echo t' USR1; if kill -USR1 $$; :; then echo y; fi; echo z
+
+--- a Ctrl-C ends the script if the program that ran died of it
+trap 'echo "T $?"' EXIT; sh -c 'kill -INT $PPID; sleep .1; kill -INT $$'; echo after
+
+--- and not if the program took it for itself
+trap 'echo "T $?"' EXIT; sh -c 'trap "exit 4" INT; kill -INT $PPID; sleep .1; kill -INT $$'; echo $?; echo after
+
+--- in a wait it ends the script at once
+trap 'echo "T $?"' EXIT; (sleep .1; kill -INT $$; sleep .2) & wait; echo after
+
+--- and in a wait -n
+trap 'echo "T $?"' EXIT; (sleep .1; kill -INT $$; sleep .2) & wait -n; echo after
+
+--- a signal that a crash sends does not run it [divergence: bash catches ILL, TRAP, ABRT, EMT, FPE, BUS, SEGV and SYS too; a lesh that crashed runs no shell code (#536)]
+(trap 'echo T' EXIT; kill -ABRT $BASHPID; echo on) 2>/dev/null; echo $?
+=== expect
+134

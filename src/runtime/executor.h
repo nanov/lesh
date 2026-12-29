@@ -1453,6 +1453,24 @@ private:
 	// over the `exit 1` that reached the trap, and a body that merely ran commands
 	// does not change the status at all.
 	bool run_exit_trap(int& status);
+	bool run_exit_action(int& status);
+	void end_by_signal(int signo);
+	void note_status_at_end() noexcept;
+	bool leave_by_signal(int& status);
+	std::optional<int> _status_at_end;
+	// What became of the programs the shell waited for while a SIGINT was pending
+	// that would end it (#536): bash goes on after one that took the key for itself.
+	enum class interrupt_seen : uint8_t { no, survived, died };
+	interrupt_seen _interrupt_seen = interrupt_seen::no;
+	[[gnu::cold, gnu::noinline]] void note_interrupt_in_wait(int status) noexcept {
+		if (!_state.signals().interrupt_ends_shell())
+			return;
+		note_status_at_end();
+		if (WIFSIGNALED(status) && WTERMSIG(status) == SIGINT)
+			_interrupt_seen = interrupt_seen::died;
+		else if (_interrupt_seen == interrupt_seen::no)
+			_interrupt_seen = interrupt_seen::survived;
+	}
 	// Finds and runs a dot script, `.`'s whole job. False when the script could not
 	// be found or read, having reported it: the caller decides what that costs, the
 	// answer being different for an interactive shell and for `command .`.
@@ -1904,9 +1922,12 @@ private:
 				_children_seen += got > 0 ? 1 : 0;
 				if (got > 0 && _state.traps_sigchld()) [[unlikely]]
 					note_child_for_trap(*status, flags);
+				if (got > 0 && g_pending[SIGINT] != 0 && (flags & WNOHANG) == 0) [[unlikely]]
+					note_interrupt_in_wait(*status);
 				return got;
 			}
 			if (hung_up()) {
+				note_status_at_end();
 				errno = got == 0 ? EINTR : errno;
 				return abandon_child(-1, pid, status);
 			}

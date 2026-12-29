@@ -181,6 +181,9 @@ void interruptible_wait::disarm() noexcept {
 // may use it is installed.
 static void fill_the_handlers_calls() noexcept {
 #if defined(__APPLE__)
+	static bool filled = false;
+	if (std::exchange(filled, true))
+		return;
 	const int saved = errno;
 	(void)::fcntl(-1, F_GETFD);
 	(void)::dup2(-1, -1);
@@ -316,8 +319,8 @@ void forget_pending_signals() noexcept {
 	g_catches_cpu_tick = false;
 }
 
-void die_of_sigpipe() noexcept {
-	// Inside the handler SIGPIPE is blocked, so the raise stays pending and is
+void die_of(int signo) noexcept {
+	// Inside the handler the signal is blocked, so the raise stays pending and is
 	// delivered - now with SIG_DFL - the moment the handler returns; from
 	// ordinary code the unblock makes it immediate. Both calls are on POSIX's
 	// async-signal-safe list. The `_exit` is unreachable unless the kernel
@@ -325,14 +328,16 @@ void die_of_sigpipe() noexcept {
 	struct sigaction dfl {};
 	dfl.sa_handler = SIG_DFL;
 	sigemptyset(&dfl.sa_mask);
-	(void)::sigaction(SIGPIPE, &dfl, nullptr);
-	sigset_t pipe_only;
-	sigemptyset(&pipe_only);
-	sigaddset(&pipe_only, SIGPIPE);
-	(void)::raise(SIGPIPE);
-	(void)::pthread_sigmask(SIG_UNBLOCK, &pipe_only, nullptr);
-	::_exit(128 + SIGPIPE);
+	(void)::sigaction(signo, &dfl, nullptr);
+	sigset_t only;
+	sigemptyset(&only);
+	sigaddset(&only, signo);
+	(void)::raise(signo);
+	(void)::pthread_sigmask(SIG_UNBLOCK, &only, nullptr);
+	::_exit(128 + signo);
 }
+
+void die_of_sigpipe() noexcept { die_of(SIGPIPE); }
 
 namespace {
 
@@ -367,8 +372,26 @@ extern "C" void record_signal(int signo) {
 }
 
 extern "C" void record_hangup(int signo) {
-	g_hung_up = 1;
+	g_hung_up = signo;
 	record_signal(signo);
+}
+
+bool default_in_fork(int signo) noexcept;
+
+// signal_state::exit_signals. The first is the one. Lua that runs is stopped as by a
+// Ctrl-C: nothing else would end its loop.
+extern "C" void record_end(int signo) {
+	if (default_in_fork(signo))
+		return;
+	if (signo == SIGPIPE && g_pipe_owned != 0) {
+		g_pipe_caught = 1;
+		return;
+	}
+	if (g_hung_up == 0)
+		g_hung_up = signo;
+	record_signal(signo);
+	if (g_on_interrupt != nullptr)
+		g_on_interrupt();
 }
 
 extern "C" void already_leaving(int) {}
@@ -999,7 +1022,10 @@ void signal_state::install(int signo) {
 		stop_cpu_tick();
 		g_catches_cpu_tick = false;  // the next arm_cpu_tick looks again
 	}
-	const bool hangup = signo == SIGHUP && effective == disposition::handler &&
+	const bool ends = effective == disposition::default_action && (_armed & caught_bit(signo)) != 0;
+	if (ends)
+		effective = signo == SIGQUIT ? disposition::ignore : disposition::handler;
+	const bool hangup = signo == SIGHUP && !ends && effective == disposition::handler &&
 	                    _entries[signo].how == disposition::default_action;
 
 	struct sigaction sa{};
@@ -1017,7 +1043,7 @@ void signal_state::install(int signo) {
 #endif
 				sa.sa_sigaction = record_interrupt;
 			} else
-				sa.sa_handler = hangup ? record_hangup : record_signal;
+				sa.sa_handler = hangup ? record_hangup : ends ? record_end : record_signal;
 			break;
 	}
 	sigemptyset(&sa.sa_mask);
@@ -1025,7 +1051,10 @@ void signal_state::install(int signo) {
 	// into EINTR that callers would have to retry by hand - except while `wait`
 	// blocks, which a trapped signal must interrupt (set_restart).
 	// A hang-up ends every wait (reap, drain_capture).
-	sa.sa_flags = (_restart_off && effective == disposition::handler) || hangup ? 0 : SA_RESTART;
+	sa.sa_flags = (_restart_off && effective == disposition::handler) || hangup ||
+	                      (ends && signo != SIGINT)
+	                  ? 0
+	                  : SA_RESTART;
 	if (signo == SIGINT && effective == disposition::handler)
 		sa.sa_flags |= SA_SIGINFO;  // whose it is: see keyboard_relay
 	g_caught = effective == disposition::handler ? g_caught | caught_bit(signo)
@@ -1077,6 +1106,67 @@ void signal_state::set_catches_hangup() {
 }
 
 bool hung_up() noexcept { return g_hung_up != 0; }
+int hung_up_by() noexcept { return g_hung_up; }
+bool signal_state::hung_up_now() noexcept { return g_hung_up != 0; }
+
+// --- the signals that end a script (#536) ---------------------------------------
+
+namespace {
+constexpr uint64_t bits_of(std::initializer_list<int> signals) noexcept {
+	uint64_t bits = 0;
+	for (const int signo : signals)
+		bits |= caught_bit(signo);
+	return bits;
+}
+constexpr uint64_t kZshEnds = bits_of({SIGHUP, SIGQUIT});
+constexpr uint64_t kBashEnds = bits_of({SIGHUP, SIGINT, SIGQUIT, SIGPIPE, SIGALRM, SIGTERM, SIGXCPU,
+                                        SIGXFSZ, SIGVTALRM, SIGUSR1, SIGUSR2});
+}  // namespace
+
+[[gnu::cold, gnu::noinline]] void signal_state::arm_exit_signals(bool armed) noexcept {
+	// A layer's EXIT trap arms the process, which stays the parent; what goes back
+	// goes back when the layer is left.
+	if (_table_only && !armed)
+		return;
+	const uint64_t now = !armed ? 0 : _exit_signals == exit_signals::all ? kBashEnds : kZshEnds;
+	const uint64_t was = _armed;
+	_armed = _table_only ? was | now : now;
+	const uint64_t changed = was ^ _armed;
+	for (int signo = 1; signo < kMaxSignal && signo <= 64; ++signo) {
+		const entry& e = _entries[signo];
+		if ((changed & caught_bit(signo)) == 0 || e.how != disposition::default_action ||
+		    e.inherited_ignore_stands)
+			continue;
+		// The parent's trap, which the layer's table does not show.
+		if (_table_only && (g_caught & caught_bit(signo)) != 0)
+			continue;
+		install(signo);
+	}
+}
+
+int signal_state::ended_by() const noexcept { return _armed != 0 ? g_hung_up : 0; }
+
+bool signal_state::interrupt_ends_shell() const noexcept {
+	return (_armed & caught_bit(SIGINT)) != 0 &&
+	       _entries[SIGINT].how == disposition::default_action;
+}
+
+void signal_state::end_by_interrupt() noexcept {
+	if (g_hung_up == 0)
+		g_hung_up = SIGINT;
+}
+
+void signal_state::take_end() noexcept {
+	arm_exit_signals(false);
+	g_hung_up = 0;
+}
+
+int signal_state::hold_end() noexcept { return std::exchange(g_hung_up, 0); }
+
+void signal_state::resume_end(int signo) noexcept {
+	g_hung_up = signo;
+	note_pending(signo);
+}
 
 void hangup_taken() noexcept {
 	struct sigaction current {};
@@ -1106,16 +1196,21 @@ void signal_state::set_interactive(bool v) {
 void signal_state::drop_interactive_defaults() {
 	stop_cpu_tick();
 	set_interactive_defaults(false);
+	if (_armed != 0) [[unlikely]]
+		arm_exit_signals(false);
 }
 
-void signal_state::restore_interactive_defaults() { set_interactive_defaults(_interactive); }
+void signal_state::restore_interactive_defaults() {
+	set_interactive_defaults(_interactive);
+	sync_exit_signals();
+}
 
 bool signal_state::interrupts_command(int signo) const {
 	// A trap WINS: the disposition has to still be the default action for the
 	// interactive default to be what answers the signal. The suite's `command ->
 	// command` cases assert exactly that, and they passed before this rule existed.
 	return signo == SIGINT && _entries[signo].how == disposition::default_action &&
-	       interactive_default(signo);
+	       (interactive_default(signo) || interrupt_ends_shell());
 }
 
 bool signal_state::catches(int signo) const {
@@ -1147,6 +1242,8 @@ void signal_state::command_defaults(sigset_t& out) const {
 				sigaddset(&out, signo);
 	if (!ignore_reaches_command(SIGPIPE))
 		sigaddset(&out, SIGPIPE);
+	if (_armed != 0 && !ignore_reaches_command(SIGQUIT)) [[unlikely]]
+		sigaddset(&out, SIGQUIT);
 }
 
 bool signal_state::cannot_be_trapped(int signo) const {
@@ -1180,6 +1277,8 @@ void signal_state::set_trap(int signo, std::string_view command) {
 		install(signo);
 	if (signo == SIGCHLD && reap_host_child != nullptr) [[unlikely]]
 		silence_host_children();
+	if (signo == kExitTrap)
+		sync_exit_signals();
 	sync_debug();
 	if (signo == kDebugTrap)
 		note_debug_set();
@@ -1209,6 +1308,8 @@ void signal_state::set_function_trap(int signo) {
 		install(signo);
 	if (signo == SIGCHLD && reap_host_child != nullptr) [[unlikely]]
 		silence_host_children();
+	if (signo == kExitTrap)
+		sync_exit_signals();
 	sync_debug();
 	if (signo == kDebugTrap)
 		note_debug_set();
@@ -1265,6 +1366,8 @@ void signal_state::set_ignore(int signo) {
 	_entries[signo].level = 0;
 	if (!_table_only)
 		install(signo);
+	if (signo == kExitTrap)
+		sync_exit_signals();
 	sync_debug();
 }
 
@@ -1286,6 +1389,8 @@ void signal_state::reset(int signo) {
 	_entries[signo].level = 0;
 	if (!_table_only)
 		install(signo);
+	if (signo == kExitTrap)
+		sync_exit_signals();
 	sync_debug();
 }
 
@@ -1385,6 +1490,13 @@ bool signal_state::take_pending(int& signo) {
 	return true;
 }
 
+// In a child: the signal came to its parent before the fork. A session's hang-up
+// stays, as it did.
+void signal_state::forget_end() noexcept {
+	if (_exit_signals != exit_signals::none && !_interactive)
+		g_hung_up = 0;
+}
+
 void signal_state::reset_for_subshell(bool pipeline_stage) {
 	// POSIX: a subshell resets traps to default, EXCEPT those set to ignore, which
 	// remain ignored. The asymmetry exists so `trap '' INT` genuinely protects a
@@ -1424,6 +1536,7 @@ void signal_state::reset_for_subshell(bool pipeline_stage) {
 	}
 	relay_ends_in_child();
 	reset_debug_for_subshell();
+	forget_end();
 	// SIGPIPE'S DEFAULT IS PUT BACK EXPLICITLY (#233), handler or not: a child of
 	// the interactive host forks holding the host's own SIG_IGN, which the trap
 	// table never saw, and a builtin running there must still die of a dead pipe
@@ -1459,6 +1572,8 @@ void signal_state::adopt_table_in_child(const saved_table* before) {
 	if (_entries[SIGPIPE].how == disposition::default_action &&
 	    !_entries[SIGPIPE].inherited_ignore_stands)
 		install(SIGPIPE);
+	forget_end();
+	sync_exit_signals();
 	g_any_pending = 0;
 	for (int i = 0; i < kMaxSignal; ++i)
 		g_pending[i] = 0;

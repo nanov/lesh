@@ -266,6 +266,44 @@ public:
 	// which is the order the conformance suite checks.
 	void ignore_interrupts_for_async();
 
+	// THE SIGNALS THAT END A SCRIPT IN ORDER (#536), while its EXIT trap has an
+	// action. bash runs the trap and dies of the signal; zsh does so for SIGHUP
+	// alone, and exits with 1; dash dies. The handler only leaves a note, as a
+	// hang-up of a session's does: every wait ends (hung_up), the commands unwind,
+	// and run_exit_trap finds it. SIGQUIT is ignored meanwhile, as both shells
+	// always do; from the start on it would cost every shell a sigaction.
+	//
+	// Not caught, though bash does: SIGPROF, SIGABRT and what a fault raises (ILL,
+	// TRAP, EMT, FPE, BUS, SEGV, SYS). A crash of the shell is to be one.
+	//
+	// Nothing where the interactive defaults are in force. A subshell with an EXIT
+	// trap of its own has it as the shell has.
+	enum class exit_signals : uint8_t { none, hangup, all };
+	void set_exit_signals(exit_signals which) noexcept {
+		_exit_signals = which;
+		sync_exit_signals();
+	}
+	// After a change of the EXIT trap, or of whose table this is.
+	void sync_exit_signals() noexcept {
+		const bool armed = _entries[kExitTrap].how == disposition::handler &&
+		                   _exit_signals != exit_signals::none && !_interactive_defaults;
+		// Once one has come, the shell is on its way out.
+		if (armed || (_armed != 0 && !hung_up_now())) [[unlikely]]
+			arm_exit_signals(armed);
+	}
+	// The one that came and is ending the shell, or 0.
+	[[nodiscard]] int ended_by() const noexcept;
+	// SIGINT is the shell's end only where a program it waited for did not take
+	// the key for itself, so it is recorded like a trapped one.
+	[[nodiscard]] bool interrupt_ends_shell() const noexcept;
+	void end_by_interrupt() noexcept;
+	// Waits are waits again, for the EXIT trap: taken for good, with every
+	// disposition back, so a second signal ends the trap too; or held for a
+	// layer's or a function's, after which the shell goes on ending.
+	void take_end() noexcept;
+	[[nodiscard]] static int hold_end() noexcept;
+	void resume_end(int signo) noexcept;
+
 	// SIGHUP ends the shell in order (#460): the session asks for it, and the
 	// signal is recorded instead of killing - see hung_up. A trap or an ignore
 	// of the user's wins, as over the other interactive defaults.
@@ -316,7 +354,8 @@ public:
 	// Whether they are in force in this process.
 	[[nodiscard]] bool interactive_defaults() const noexcept { return _interactive_defaults; }
 
-	// True when `signo` has arrived and the interactive default is all there is to
+	// True when `signo` has arrived and the interactive default - or, under bash's
+	// EXIT trap, interrupt_ends_shell - is all there is to
 	// answer it, so the executor must abandon the command it is running rather than
 	// run a trap or die. Only SIGINT ever gets here: SIGQUIT and SIGTERM are
 	// SIG_IGN under the same rule, so they never arrive at all.
@@ -443,6 +482,13 @@ public:
 	void adopt_table_in_child(const saved_table* before);
 
 private:
+	void arm_exit_signals(bool armed) noexcept;
+	[[nodiscard]] static bool hung_up_now() noexcept;
+	void forget_end() noexcept;
+	// The caught ones and SIGQUIT, as bits of g_caught's kind, while armed.
+	uint64_t _armed = 0;
+	exit_signals _exit_signals = exit_signals::none;
+
 	// True when the interactive defaults are installed: see
 	// drop_interactive_defaults for why this is not _interactive.
 	void set_interactive_defaults(bool on);
@@ -1085,6 +1131,8 @@ void end_line_for_keys() noexcept;
 // (tree_walking_executor::reap), as in zsh. The jobs that are left get theirs
 // on the way out (session::leave_jobs).
 [[nodiscard]] bool hung_up() noexcept;
+// The signal: SIGHUP, or the one that ends a script (signal_state::exit_signals).
+[[nodiscard]] int hung_up_by() noexcept;
 // Whether a spawn_signal_window is open: a SIGHUP the command sent this shell
 // ends a blocking wait with EINTR, and is not the shell's.
 [[nodiscard]] bool signal_window_open() noexcept;
@@ -1103,5 +1151,6 @@ void forget_pending_signals() noexcept;
 // unblocked, raised. No flush and no EXIT trap - a signal death runs neither.
 // Async-signal-safe, because the handler calls it too.
 [[noreturn]] void die_of_sigpipe() noexcept;
+[[noreturn]] void die_of(int signo) noexcept;
 
 } // namespace lesh::runtime

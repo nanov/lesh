@@ -515,3 +515,9 @@ set -e; trap 'echo T; false' USR1; kill -USR1 $$ && echo no; echo no
 
 --- return in it leaves the function
 f() { kill -USR1 $$ && echo no; echo no; }; trap 'echo T; return 4' USR1; f; echo $?
+
+--- under set -e a signal's trap fails in a condition as well
+set -e; trap false USR1; if kill -USR1 $$; :; then echo y; fi; echo z
+
+--- dash dies without its EXIT trap
+trap 'echo T' EXIT; kill -TERM $$; echo after

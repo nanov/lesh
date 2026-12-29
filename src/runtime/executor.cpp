@@ -1456,7 +1456,7 @@ int tree_walking_executor::open_ends_for() {
 	for (int s = 1; s < kMaxSignal; ++s) {
 		if (s == SIGCHLD || !signals.fresh(s))
 			continue;
-		if (s == SIGHUP && hung_up())
+		if (s == hung_up_by())
 			return s;
 		if (_opens_for != opener::shell ? ends_a_utility(s)
 		    : layered ? s == SIGINT
@@ -2857,7 +2857,7 @@ int tree_walking_executor::drop_unwritable_output(const char* name, const tree& 
 		}
 		if (!closed_here)
 			report_zsh_reason({}, "write error", error);
-	} else {
+	} else if (hung_up_by() != SIGPIPE) {  // which bash dies of instead (#536)
 		report("%s: I/O error", name);
 	}
 	std::clearerr(stdout);
@@ -5032,13 +5032,21 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	// `exit` runs it on the way out of each call; errexit runs only the one of
 	// the call it fired in, as zsh's does. A lazy fork's abandoned body runs
 	// none: its child does (#331 phase 4).
-	if (_layer_forked || (_exit_requested && !_exit_called && _errexit_depth != _function_depth + 1)) {
+	const int ended = _state.signals().ended_by();
+	if (_layer_forked || (ended == 0 && _exit_requested && !_exit_called &&
+	                      _errexit_depth != _function_depth + 1)) {
 		if (taken.function && taken.definition.last_reference())
 			_state.forget_source(taken.definition.tree->source());
 		return;
 	}
 	const bool exiting = std::exchange(_exit_requested, false);
 	const std::optional<int> outer = _state.trap_entry_status();
+	// zsh leaves from where the hang-up finds it: this trap is the shell's.
+	if (ended != 0) [[unlikely]] {
+		(void)signal_state::hold_end();
+		_exit_trap_ran = true;
+		status = 1;
+	}
 	_state.set_last_status(status);
 	_state.set_trap_entry_status(status);
 	int in_trap = 0;
@@ -5073,6 +5081,8 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	else
 		_state.set_last_status(returned && in_trap != 0 ? status = in_trap : status);
 	_exit_requested = _exit_requested || exiting;
+	if (ended != 0) [[unlikely]]
+		_state.signals().resume_end(ended);
 	// And, as any TRAPxxx's, it is an interrupt.
 	if (returned && in_trap != 0 && !_exit_requested && _flow == control_flow::normal) {
 		if (_state.interactive())
@@ -5131,11 +5141,11 @@ void tree_walking_executor::run_pending_traps() {
 	std::bitset<kMaxSignal> deferred;
 	while (_state.signals().take_pending(signo)) {
 		// A hang-up (#460): a layered body ends, and so does the shell after it.
-		if (signo == SIGHUP && hung_up()) [[unlikely]] {
+		// So does a signal under an EXIT trap (#536).
+		if (signo == hung_up_by()) [[unlikely]] {
+			end_by_signal(signo);
 			if (_state.layer_depth() != 0)
 				deferred.set(static_cast<size_t>(signo));
-			_exit_requested = true;
-			_state.set_last_status(128 + SIGHUP);
 			continue;
 		}
 		// ISSUE #52. SIGINT with no trap, in an interactive shell. Recorded and acted
@@ -5167,6 +5177,17 @@ void tree_walking_executor::run_pending_traps() {
 		}
 		if (signo == SIGINT)
 			_sigint_sent_to_shell = false;
+		if (signo == SIGINT && _state.signals().interrupt_ends_shell()) [[unlikely]] {
+			// Not one that every program the shell waited for has survived.
+			const interrupt_seen seen = std::exchange(_interrupt_seen, interrupt_seen::no);
+			if (seen == interrupt_seen::survived) {
+				_status_at_end.reset();
+				continue;
+			}
+			_state.signals().end_by_interrupt();
+			end_by_signal(signo);
+			continue;
+		}
 		if (_state.signals().interrupts_command(signo)) {
 			interrupted_by = signo;
 			continue;
@@ -5234,7 +5255,14 @@ void tree_walking_executor::run_pending_traps() {
 		for (;;) {
 			if (signo == SIGCHLD)
 				_trap_waited = false;
-			in_trap = run_trap_action(signo, function, command);
+			{
+				// A condition the signal came in is none of the action's, so errexit
+				// holds in it (#536). In zsh the action is a part of the condition.
+				const uint32_t tested = std::exchange(
+					_errexit_suppressed, _state.like_zsh() ? _errexit_suppressed : 0);
+				in_trap = run_trap_action(signo, function, command);
+				_errexit_suppressed = tested;
+			}
 			if (signo == SIGCHLD && _state.like_zsh() && drop_news_in_trap())
 				break;
 			if (--runs == 0 || _exit_requested || _flow != control_flow::normal ||
@@ -5357,6 +5385,49 @@ void tree_walking_executor::end_wait() {
 // Runs the EXIT trap, once, on the way out. True when the BODY itself exited, in
 // which case `status` is the status the shell must exit with.
 bool tree_walking_executor::run_exit_trap(int& status) {
+	if (_state.signals().ended_by() == 0 || !in_layer()) [[likely]] {
+		const bool exited = _state.signals().ended_by() == 0 && run_exit_action(status);
+		// Or one that came in the action.
+		return _state.signals().ended_by() == 0 || in_layer() ? exited : leave_by_signal(status);
+	}
+	const int signo = signal_state::hold_end();
+	const bool exited = run_exit_action(status);
+	_state.signals().resume_end(signo);
+	return exited;
+}
+
+// A signal under an EXIT trap ends the shell, or a body it runs in a layer.
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::end_by_signal(int signo) {
+	note_status_at_end();
+	_exit_requested = true;
+	const bool script = _state.signals().ended_by() != 0;
+	_state.set_last_status(!script || _state.layer_depth() != 0 ? 128 + signo
+	                       : _state.like_zsh()                  ? 1
+	                                                            : *_status_at_end);
+}
+
+// `$?` in bash's EXIT trap is the last status before the command that was cut off.
+void tree_walking_executor::note_status_at_end() noexcept {
+	if (!_status_at_end)
+		_status_at_end = _state.last_status();
+}
+
+// The EXIT trap runs with every signal at its default again, and then bash dies of the
+// one that came, whatever `exit` says there; zsh exits with 1, or as the trap says.
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::leave_by_signal(int& status) {
+	const int signo = _state.signals().ended_by();
+	const bool zsh = _state.like_zsh();
+	_state.signals().take_end();
+	_state.set_last_status(zsh ? 1 : _status_at_end.value_or(_state.last_status()));
+	if (!run_exit_action(status))
+		status = 1;
+	if (zsh)
+		return true;
+	std::fflush(nullptr);
+	die_of(signo);
+}
+
+bool tree_walking_executor::run_exit_action(int& status) {
 	if (_exit_trap_ran)
 		return false;
 	_exit_trap_ran = true;
@@ -6103,7 +6174,7 @@ byte_read read_select_line(shell_state& state, tl::string& line) {
 	const int status = run_node(t, t.child_of(self, 0));
 	// The always list of a body a lazy fork abandoned is its child's (#331), and
 	// a shell that ends there and then, its EXIT trap not run, runs none.
-	if (_layer_forked || _skips_exit_trap) [[unlikely]]
+	if (_layer_forked || _skips_exit_trap || _state.signals().ended_by() != 0) [[unlikely]]
 		return status;
 	const bool exiting = _exit_requested;
 	const bool aborting = _aborting;
@@ -12357,6 +12428,8 @@ int exit_descriptor(std::span<const pid_t> pids) noexcept {
 		~held_signal() {
 			if (std::exchange(shell._held_sigchld, false)) [[unlikely]]
 				shell._state.signals().note_pending(SIGCHLD);
+			if (hung_up()) [[unlikely]]
+				shell.note_status_at_end();
 		}
 	} const held{*this};
 	if (pid <= 0 || (!sigs.any_signal_handler() && !sigs.interrupts_command(SIGINT)))
@@ -12528,6 +12601,10 @@ int tree_walking_executor::wait_for_any(std::span<const uint32_t> of, pid_t& end
 		return 127;
 	signal_state& sigs = _state.signals();
 	for (;;) {
+		if (hung_up()) [[unlikely]] {
+			note_status_at_end();
+			return 128 + hung_up_by();
+		}
 		// A pipeline is over when every stage is; the first one still running
 		// stands for it.
 		tl::vector<pid_t> running;
@@ -12553,8 +12630,6 @@ int tree_walking_executor::wait_for_any(std::span<const uint32_t> of, pid_t& end
 				if (s != SIGCHLD && sigs.pending(s) &&
 				    (sigs.disposition_of(s) == disposition::handler || sigs.interrupts_command(s)))
 					return 128 + s;
-		if (hung_up()) [[unlikely]]
-			return 128 + SIGHUP;
 		if (sigs.pending(SIGCHLD) && hears_children() && !bash_posix()) [[unlikely]] {
 			if (!run_chld_trap_in_wait())
 				return 128 + SIGCHLD;

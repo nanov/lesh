@@ -7268,6 +7268,7 @@ shell_state::layer_exit shell_state::leave_layer() noexcept {
 	_layers.pop_back();
 	_vars.set_layers(static_cast<uint32_t>(_layers.size()));
 	_signals.set_table_only(!_layers.empty());
+	_signals.sync_exit_signals();
 	return result;
 }
 
@@ -7724,6 +7725,12 @@ void shell_state::set_patterns_off(uint16_t off) noexcept {
 // writes `banghist` and `bashrematch` though neither is OPT_EMULATE (#346):
 // the preset is lesh's, not zsh's bash = sh. `banghist` at a prompt only, as
 // bash's histexpand (#469).
+static signal_state::exit_signals exit_signals_of(emulation shell) noexcept {
+	return shell == emulation::bash ? signal_state::exit_signals::all
+	       : shell == emulation::sh ? signal_state::exit_signals::none
+	                                : signal_state::exit_signals::hangup;
+}
+
 void shell_state::install_emulation(emulation_mode mode) {
 	_signals.set_entry_ignores_stay(mode.shell == emulation::sh || mode.shell == emulation::bash);
 	note_option_write();
@@ -7749,6 +7756,7 @@ void shell_state::install_emulation(emulation_mode mode) {
 	_status_style = statuses_style_of(mode.shell);
 	_records_mask = records_mask_of(_status_style);
 	_signals.set_debug_style(mode.shell == emulation::bash);
+	_signals.set_exit_signals(exit_signals_of(mode.shell));
 	note_trace_options();
 	if (mode.shell == emulation::bash) {
 		std::string_view ignore;
@@ -7902,6 +7910,7 @@ void shell_state::put_option_state(const option_state& saved) noexcept {
 		_status_style = statuses_style_of(saved.mode.shell);
 		_records_mask = records_mask_of(_status_style);
 		_signals.set_debug_style(saved.mode.shell == emulation::bash);
+		_signals.set_exit_signals(exit_signals_of(saved.mode.shell));
 	}
 	_emulation = saved.mode;
 	note_trace_options();

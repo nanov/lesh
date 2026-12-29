@@ -367,3 +367,30 @@ x=$(trap 'echo U' USR1; /bin/sh -c 'kill -USR1 $PPID' && echo x; :); echo $x
 trap 'echo Z' ZERR; trap 'false; echo T' USR1; kill -USR1 $$ && echo x
 TRAPUSR1() { echo T; return 0; }; kill -USR1 $$ && echo x
 "$TESTEE" -fc 'TRAPUSR1() { echo T; return 1; }; kill -USR1 $$ && echo no; echo no' || :; echo end
+
+--- a hang-up ends the script with 1, after its EXIT trap
+trap 'echo "T $?"' EXIT; (exit 3); kill -HUP $$; echo after
+
+--- or as the trap says
+trap 'echo T; exit 7' EXIT; kill -HUP $$; echo after
+
+--- TRAPEXIT and zshexit as well
+zshexit() { echo Z }; TRAPEXIT() { echo "T $1" }; kill -HUP $$; echo after
+
+--- in a function the function's EXIT trap is the one
+trap 'echo T' EXIT; f() { trap 'echo "F $?"' EXIT; kill -HUP $$; echo in }; f; echo after
+
+--- with none outside it
+f() { trap 'echo "F $?"' EXIT; kill -HUP $$; echo in }; f; echo after
+
+--- and no always list
+trap 'echo T' EXIT; { kill -HUP $$; echo in } always { echo al }; echo after
+
+--- a subshell's
+{ trap 'echo I' EXIT; sleep 5 } & sleep .3; kill -HUP $!; wait $!; echo $?
+
+--- no other signal runs it
+trap 'echo T' EXIT; kill -TERM $$; echo after
+
+--- under set -e a signal's trap is a part of the condition
+set -e; trap false USR1; if kill -USR1 $$; :; then echo y; fi; echo z

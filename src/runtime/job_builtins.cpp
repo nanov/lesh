@@ -1324,10 +1324,11 @@ pid_t tree_walking_executor::abandon_child(pid_t got, pid_t pid, int* status) no
 	siginfo_t info{};
 	if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0)
 		return got;  // no child
-	if (::kill(-pid, SIGHUP) != 0)
+	// What a script waited for lives on (#536).
+	if (_state.signals().ended_by() == 0 && ::kill(-pid, SIGHUP) != 0)
 		(void)::kill(pid, SIGHUP);
 	if (status != nullptr)
-		*status = SIGHUP;
+		*status = hung_up_by();
 	return pid;
 }
 
