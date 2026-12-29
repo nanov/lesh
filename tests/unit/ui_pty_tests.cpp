@@ -521,10 +521,11 @@ public:
 		return seen().substr(from, end + after.size() - from);
 	}
 
-	// The editor has the terminal: what is typed now is typed at a prompt.
+	// The editor has the terminal: what is typed now is typed at a prompt. No echo:
+	// a command may run without ICANON as well (#500).
 	[[nodiscard]] bool wait_until_editing() {
 		struct termios now {};
-		return read_until([&] { return modes(now) && (now.c_lflag & ICANON) == 0; },
+		return read_until([&] { return modes(now) && (now.c_lflag & (ICANON | ECHO)) == 0; },
 		                  std::chrono::seconds{10});
 	}
 
@@ -5270,8 +5271,11 @@ TEST_P(UiPtyJobs, ALastStageInAHookAndInAWidget) {
 	ASSERT_TRUE(run("echo hook:$h:")) << seen();
 	EXPECT_TRUE(shell->wait_for("hook:h:")) << seen();
 	ASSERT_TRUE(run("unfunction precmd; w() { /bin/echo w | read w; zle -M widget:$w: }; zle -N w; "
-	                "bindkey '^T' w")) << seen();
-	shell->type("\x14");
+	                "bindkey '^G' w")) << seen();
+	// At the prompt, and no key of the terminal's own: macOS answers Ctrl-T itself
+	// while a command runs.
+	ASSERT_TRUE(shell->wait_until_editing()) << seen();
+	shell->type("\x07");
 	EXPECT_TRUE(shell->wait_for("widget:w:")) << seen();
 	EXPECT_TRUE(prompt()) << seen();
 }
@@ -8513,7 +8517,7 @@ TEST(UiPty, EditCommandLineLeavesNoFileBehind) {
 		std::ofstream rc{home.path() + "/.leshrc", std::ios::app};
 		rc << "unset VISUAL\nEDITOR='" << editor << "'\nTMPDIR='" << files
 		   << "'\nautoload -Uz edit-command-line; zle -N edit-command-line; "
-		      "bindkey '^X^Y' edit-command-line\n";
+		      "bindkey '^X^E' edit-command-line\n";
 	}
 	const auto left = [&] {
 		std::size_t count = 0;
@@ -8529,7 +8533,8 @@ TEST(UiPty, EditCommandLineLeavesNoFileBehind) {
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
-	const std::string key = "\x18\x19";
+	// Not Ctrl-Y: macOS makes a Ctrl-Z of it while a command runs.
+	const std::string key = "\x18\x05";
 
 	shell.type("line" + key);
 	ASSERT_TRUE(shell.wait_for_uncoloured("echo mode--rw-------")) << shell.seen();
@@ -8546,13 +8551,15 @@ TEST(UiPty, EditCommandLineLeavesNoFileBehind) {
 	// The fifth prompt: the shell has the terminal again, so the Ctrl-U is its key.
 	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
 	shell.type("\x15" "echo after-$((4 + 4))\r");
-	ASSERT_TRUE(shell.wait_for("after-8")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for("after-8") && shell.wait_for(kPrompt, 6) && shell.wait_until_editing())
+		<< shell.seen();
 	EXPECT_EQ(left(), 0u);
 	shell.type("slow" + key);
 	ASSERT_TRUE(shell.wait_for("editing-42")) << shell.seen();
 	EXPECT_EQ(left(), 1u);
 	shell.type("\x03");
 	ASSERT_TRUE(emptied());
+	ASSERT_TRUE(shell.wait_for(kPrompt, 7) && shell.wait_until_editing()) << shell.seen();
 	shell.type("\x15" "slow" + key);
 	ASSERT_TRUE(shell.wait_for("editing-42", 2)) << shell.seen();
 	ASSERT_EQ(::kill(shell.child(), SIGHUP), 0);
@@ -10880,7 +10887,7 @@ TEST(UiPtyExecution, AWidgetCallsAWidgetOnTheSameLineInBothModes) {
 	                       "rec() { zle rec; }; zle -N rec; bindkey '^R' rec\n"
 	                       "type-it() { BUFFER=; zle -U 'cho typed-$((3 + 4))'; zle -U e; }; zle -N type-it; bindkey '^G' type-it\n"
 	                       "two() { local k r; read -k 1 k; r=$k; read -k 1 k; lg \"read $r$k $PENDING\"; }; zle -N two; bindkey '^F' two\n"
-	                       "say() { zle -M \"message-$((40 + 2))\"; }; zle -N say; bindkey '^O' say\n"
+	                       "say() { zle -M \"message-$((40 + 2))\"; }; zle -N say; bindkey '^N' say\n"
 	                       "sel() { MARK=1; REGION_ACTIVE=1; CURSOR=3; }; zle -N sel; bindkey '^B' sel\n"
 	                       "ask() { lg \"region $MARK $CURSOR $REGION_ACTIVE\"; }; zle -N ask; bindkey '^P' ask\n";
 	for (const char* execution : kExecutionModes) {
@@ -10897,7 +10904,8 @@ TEST(UiPtyExecution, AWidgetCallsAWidgetOnTheSameLineInBothModes) {
 		EXPECT_TRUE(in_order(log_until(shell, home, "region"), {"region 1 3 1\n"})) << mode_name(execution);
 		shell.type("\x06qz");
 		EXPECT_TRUE(in_order(log_until(shell, home, "read"), {"read qz 0\n"})) << mode_name(execution);
-		shell.type("\x0f");
+		EXPECT_TRUE(shell.wait_until_editing()) << mode_name(execution);
+		shell.type("\x0e");
 		EXPECT_TRUE(shell.wait_for_uncoloured("message-42")) << mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("\x12");
 		EXPECT_TRUE(shell.wait_for("maximum nested function level reached")) << mode_name(execution) << ": saw: " << shell.seen();
@@ -11312,9 +11320,10 @@ TEST(UiPtyExecution, UpRunsTheFunctionOfUpLineOrHistoryUnlessItIsBoundInBothMode
 			ASSERT_TRUE(shell.alive()) << mode_name(execution);
 			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
 			shell.type("true one\r");
-			::usleep(200'000);
+			ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution) << ": saw: " << shell.seen();
 			shell.type("true two\r");
-			::usleep(200'000);
+			ASSERT_TRUE(shell.wait_for(kPrompt, 3) && shell.wait_until_editing())
+				<< mode_name(execution) << ": saw: " << shell.seen();
 			shell.type("\x1b[A\x1b[A\x1b[B\x14");
 			// `line` alone is in `up-line-or-history` too.
 			EXPECT_EQ(log_until(shell, home, "line <"), one.log) << mode_name(execution) << one.rc;
@@ -11351,6 +11360,7 @@ TEST(UiPtyExecution, AHookSeesTheKeysCountsAndNoTerminalAsInZshInBothModes) {
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
 		(void)log_until(shell, home, "notty");
+		EXPECT_TRUE(shell.wait_until_editing()) << mode_name(execution);
 		shell.type("true abc\x0f\x05\x14\x1b\x33\x14\r");
 		EXPECT_TRUE(in_order(log_until(shell, home, "finish"),
 		                     {"init 1 <>\nnotty\n", "at 6\n", "n=none l=end-of-line\n", "n=3 l=digit-argument\n",
