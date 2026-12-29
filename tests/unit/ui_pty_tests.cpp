@@ -554,6 +554,24 @@ public:
 			std::chrono::seconds{10});
 	}
 
+	// SIGINT to every process of the session but the shell, those that run `program` first
+	// or last, with time between the two.
+	[[nodiscard]] bool interrupt_one_by_one(std::string_view program, bool program_first) {
+		std::vector<pid_t> all = session_members(_session);
+		std::erase(all, _child);
+		const auto later = std::ranges::stable_partition(
+			all, [&](pid_t pid) { return (program_of(pid) == program) == program_first; });
+		if (later.begin() == all.begin() || later.empty())
+			return false;
+		for (auto one = all.begin(); one != all.end(); ++one) {
+			if (one == later.begin())
+				std::this_thread::sleep_for(std::chrono::milliseconds{100});
+			if (::getsid(*one) == _session)
+				(void)::kill(*one, SIGINT);
+		}
+		return true;
+	}
+
 	// Something is stopped, and it is the shell's own code.
 	[[nodiscard]] bool a_builtin_is_stopped() const {
 		std::vector<pid_t> all = session_members(_session);
@@ -4737,6 +4755,31 @@ TEST_P(UiPtyJobs, WhatFollowsAStopInsideAFunctionWaitsForFg) {
 	ASSERT_TRUE(run("kill -9 %1; wait %1; jobs | grep -c . | sed s/^/left/")) << seen();
 	EXPECT_TRUE(shell->wait_for("left0")) << seen();
 	EXPECT_EQ(shell->count_of("after-2"), 1u) << seen();
+}
+
+TEST_P(UiPtyJobs, ControlCAfterFgEndsTheRestTooHoweverLateItComesThere) {
+	// The key held between two processes of the group (#542): it comes to the command and
+	// not yet to the rest that waits for it, or to the rest first. A trap of the shell's
+	// hears of it once.
+	ASSERT_TRUE(run("n=0; trap '((n++))' INT; f() { echo up-$((1 + 1)); /bin/sleep 1000; echo after-$((1 + 1)); }"))
+		<< seen();
+	std::size_t turn = 0;
+	for (const std::string line : {"f", "echo a | { read x; read x; f }", "/bin/sleep 1000 | f"}) {
+		for (const bool command_first : {true, false}) {
+			++turn;
+			shell->type(line + "\r");
+			ASSERT_TRUE(shell->wait_until_up(turn) &&
+			            shell->wait_until_running("sleep", line.starts_with("/bin/sleep") ? 2 : 1)) << line << seen();
+			shell->type("\x1a");
+			ASSERT_TRUE(shell->wait_for("lesh: suspended", turn) && prompt()) << line << seen();
+			shell->type("fg\r");
+			ASSERT_TRUE(shell->wait_for("continued  ", turn) && shell->wait_until_none_stopped()) << line << seen();
+			ASSERT_TRUE(shell->interrupt_one_by_one("sleep", command_first)) << line << seen();
+			ASSERT_TRUE(run("echo \"st:$?:$n:\"")) << line << seen();
+			EXPECT_TRUE(shell->wait_for("st:130:" + std::to_string(turn) + ":")) << line << seen();
+		}
+	}
+	EXPECT_EQ(shell->count_of("after-2"), 0u) << seen();
 }
 
 TEST_P(UiPtyJobs, ASubshellIsOneJob) {

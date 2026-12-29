@@ -176,13 +176,28 @@ void tree_walking_executor::poll_jobs(job_table* table) noexcept {
 void tree_walking_executor::look_at_jobs() noexcept { poll_jobs(own_jobs()); }
 
 // The command that stopped has ended: the rest of its construct runs.
+//
+// NOT AFTER A CTRL-C OR A CTRL-\ (#542). The terminal signals the job's processes one
+// after the other: the command may be dead of the key and reaped before the rest, which
+// waits in the same group, has its own. So it is sent that here, and dies of it before it
+// reads the "go". A `kill` of the command alone looks the same, and does the same in zsh.
+// The rest has no trap yet (enter_subshell), so it cannot hear one key twice; where it
+// ignores the signal, it goes on.
 void tree_walking_executor::go_on_with_rest(job& one) noexcept {
 	if (one.go < 0)
 		return;
-	for (const job_process& p : one.processes)
-		if (p.pid != one.rest && !p.beside && p.now != job_phase::ended)
+	int ended = 0;  // of the stage that decides, as for a pipeline that never stopped
+	for (const job_process& p : one.processes) {
+		if (p.pid == one.rest || p.beside)
+			continue;
+		if (p.now != job_phase::ended)
 			return;
+		if (!one.pipefail || p.status != 0)
+			ended = p.status;
+	}
 	if (one.process(one.rest)->now == job_phase::running) {
+		if (WIFSIGNALED(ended) && (WTERMSIG(ended) == SIGINT || WTERMSIG(ended) == SIGQUIT))
+			(void)::kill(one.rest, WTERMSIG(ended));
 		const char go = 'g';
 		(void)::write(one.go, &go, 1);
 		one.changed = false;
