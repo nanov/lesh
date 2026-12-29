@@ -2004,6 +2004,14 @@ private:
 	[[nodiscard]] bool interrupted_at_the_keyboard() const {
 		return _state.signals().pending(SIGINT) && _state.signals().interrupts_command(SIGINT);
 	}
+	// It ends a script too, whatever the program in the substitution did with it.
+	[[gnu::cold, gnu::noinline]] substitution_result interrupted_substitution() noexcept {
+		if (_state.signals().interrupt_ends_shell()) {
+			note_status_at_end();
+			_interrupt_seen = interrupt_seen::died;
+		}
+		return substitution_result::interrupted;
+	}
 
 	// EVERY `setpgid` a fork site makes, child side and parent side alike (#237).
 	// A no-op without job control - every script - and inside a command

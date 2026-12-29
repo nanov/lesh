@@ -5385,6 +5385,12 @@ void tree_walking_executor::end_wait() {
 // Runs the EXIT trap, once, on the way out. True when the BODY itself exited, in
 // which case `status` is the status the shell must exit with.
 bool tree_walking_executor::run_exit_trap(int& status) {
+	// One that cut off an expansion, whose failure is what ends the shell here.
+	if (signal_state& sigs = _state.signals(); sigs.interrupt_ends_shell() && !in_layer() &&
+	    sigs.pending(SIGINT) && _interrupt_seen == interrupt_seen::died) [[unlikely]] {
+		note_status_at_end();
+		sigs.end_by_interrupt();
+	}
 	if (_state.signals().ended_by() == 0 || !in_layer()) [[likely]] {
 		const bool exited = _state.signals().ended_by() == 0 && run_exit_action(status);
 		// Or one that came in the action.
@@ -16318,7 +16324,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// nothing in zsh or bash - the second body never runs. See the matching test
 	// after the reap below for why the shell has the SIGINT at all.
 	if (interrupted_at_the_keyboard())
-		return substitution_result::interrupted;
+		return interrupted_substitution();
 
 	const call_frame_guard frame{_state, shell_state::call_frame::kind::command_subst};
 	// One simple command needs no subshell around it (#291), and a body of
@@ -16337,8 +16343,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		--_lazy_off;
 	}
 	if (done || (!own_process && capture_in_layer(inner, code, out)))
-		return interrupted_at_the_keyboard() ? substitution_result::interrupted
-		                                     : substitution_result::ok;
+		return interrupted_at_the_keyboard() ? interrupted_substitution() : substitution_result::ok;
 	// Inside a layered `$( )` this one forks on its own (#331 phase 4): its
 	// output is its own pipe, read here, so the layer around it stays.
 
@@ -16479,7 +16484,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// `echo "after st=$?"` prints `after st=130`. `interrupted_at_the_keyboard`
 	// is false then, and the boundary after the command runs the trap.
 	if (interrupted_at_the_keyboard())
-		return substitution_result::interrupted;
+		return interrupted_substitution();
 	return substitution_result::ok;
 }
 
@@ -16528,11 +16533,11 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 		}
 	}
 	if (interrupted_at_the_keyboard())
-		return substitution_result::interrupted;
+		return interrupted_substitution();
 	// Its child is a process, `>(...)`'s writing fd 1 (#331 phase 4). The
 	// parent of the lazy fork expands no further.
 	if (lazy_layer() && fork_out_of_layer(shell_state::unscoped::process)) [[unlikely]]
-		return substitution_result::interrupted;
+		return interrupted_substitution();
 
 	// `=(...)`'s file, named after $TMPPREFIX as zsh's is, or `lesh` in
 	// $TMPDIR. Unlinked once the command is over, so it has to keep its name.
@@ -16614,7 +16619,7 @@ substitution_result tree_walking_executor::start_process_sub(std::string_view wh
 		(void)reap(pid, 0, &wait_status);
 		if (interrupted_at_the_keyboard()) {
 			(void)::unlink(file.c_str());
-			return substitution_result::interrupted;
+			return interrupted_substitution();
 		}
 		path = file;
 		_process_subs.push_back(process_sub{.file = std::move(file)});

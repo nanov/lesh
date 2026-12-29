@@ -394,3 +394,8 @@ trap 'echo T' EXIT; kill -TERM $$; echo after
 
 --- under set -e a signal's trap is a part of the condition
 set -e; trap false USR1; if kill -USR1 $$; :; then echo y; fi; echo z
+
+--- the shell's EXIT trap runs for a hang-up in a function as well [divergence: zsh puts the outer EXIT trap aside in a function, so a script's cleanup is skipped if the signal comes there (#536)]
+trap 'echo T' EXIT; f() { kill -HUP $$; echo in }; f; echo after
+=== expect [status: 1]
+T

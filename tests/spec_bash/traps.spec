@@ -191,3 +191,9 @@ trap 'echo "T $?"' EXIT; (sleep .1; kill -INT $$; sleep .2) & wait -n; echo afte
 (trap 'echo T' EXIT; kill -ABRT $BASHPID; echo on) 2>/dev/null; echo $?
 === expect
 134
+
+--- a SIGINT in a command substitution ends the script
+trap 'echo "T $?"' EXIT; (exit 3); x=$(kill -INT $$; echo in); echo "a$x"
+
+--- also where the program in it lives on
+trap 'echo "T $?"' EXIT; echo "$(sh -c "sleep .1; kill -INT $$; sleep .1")"; echo after
