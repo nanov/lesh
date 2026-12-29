@@ -23,10 +23,15 @@
 #include <sys/stat.h>
 #include <utility>
 #if defined(__APPLE__)
+#include <AvailabilityMacros.h>
 #include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 140400
+#include <os/clock.h>
+#include <os/os_sync_wait_on_address.h>
+#endif
 #endif
 
 // Each platform publishes its own signal names somewhere different, and neither
@@ -1876,7 +1881,9 @@ namespace {
 // WHAT THE CHILD SENDS MUST FIND THE PARENT LISTENING. A signal held gets no
 // sender, so a `kill -INT $$` that came before the parent had the processor
 // again read as a key, was passed on, and killed the child that sent it. The
-// child waits, on a count in shared memory: the parent is nearly always first.
+// child waits, on a count in shared memory. In one fork of eight it is first, by
+// some 50 us, so it waits in the kernel for the parent to wake it, and not for a
+// length of time (#532). The parent calls the kernel only for a child that waits.
 class let_go {
 public:
 	void prepare() noexcept {
@@ -1885,12 +1892,15 @@ public:
 		if (_owner != g_handlers_of) {
 			// The page inherited is the parent's.
 			void* const page =
-				::mmap(nullptr, sizeof(count), PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
+				::mmap(nullptr, sizeof(shared), PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
 			if (page == MAP_FAILED)
 				return;
-			if (_count != nullptr)
-				(void)::munmap(_count, sizeof(count));
-			_count = static_cast<count*>(page);
+			if (_shared != nullptr)
+				(void)::munmap(_shared, sizeof(shared));
+			_shared = static_cast<shared*>(page);
+			// Returns at once, as none is told yet. The child must find the function
+			// bound (lazy_libsystem.c).
+			wait_while(1);
 			_owner = g_handlers_of;
 			_forks = 0;
 		}
@@ -1898,26 +1908,56 @@ public:
 		_on = true;
 	}
 	void tell() noexcept {
-		if (std::exchange(_on, false))
-			_count->store(_forks, std::memory_order_release);
+		if (!std::exchange(_on, false))
+			return;
+		// Each side writes its own word before it reads the other's.
+		_shared->told.store(_forks);
+		if (_shared->waits.load() != 0) {
+			_shared->waits.store(0);
+			wake();
+		}
 	}
 	void await(pid_t parent) noexcept {
 		if (!std::exchange(_on, false))
 			return;
+		uint32_t told = 0;
 		// At least this fork's number: the parent may have forked again since.
-		for (int spins = 0;
-		     static_cast<int32_t>(_count->load(std::memory_order_acquire) - _forks) < 0; ++spins) {
-			if (spins < 1000)
-				continue;
-			if (::getppid() != parent)
+		const auto is_told = [&] {
+			told = _shared->told.load();
+			return static_cast<int32_t>(told - _forks) >= 0;
+		};
+		for (int looks = 0; looks < 1000; ++looks)
+			if (is_told())
 				return;
-			(void)::poll(nullptr, 0, 1);
-		}
+		_shared->waits.store(1);
+		// A parent that is dead wakes nobody: it is looked for every millisecond.
+		while (!is_told() && ::getppid() == parent)
+			wait_while(told);
 	}
 
 private:
-	using count = std::atomic<uint32_t>;
-	count* _count = nullptr;
+	struct shared {
+		std::atomic<uint32_t> told;   // the last fork the parent is back from
+		std::atomic<uint32_t> waits;  // a child does
+	};
+	// Not for longer than a millisecond.
+	void wait_while(uint32_t told) noexcept {
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 140400
+		(void)::os_sync_wait_on_address_with_timeout(
+			&_shared->told, told, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+			OS_CLOCK_MACH_ABSOLUTE_TIME, 1'000'000);
+#else
+		(void)told;
+		(void)::poll(nullptr, 0, 1);
+#endif
+	}
+	void wake() noexcept {
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 140400
+		(void)::os_sync_wake_by_address_all(&_shared->told, sizeof(uint32_t),
+		                                    OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+#endif
+	}
+	shared* _shared = nullptr;
 	uint32_t _forks = 0;
 	sig_atomic_t _owner = 0;
 	bool _on = false;

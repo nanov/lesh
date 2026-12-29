@@ -4808,6 +4808,16 @@ TEST_P(UiPtyKeyBetween, BeforeTheFirstJobIsTheJobs) {
 	EXPECT_EQ(shell->count_of("no-2"), 0u) << seen();
 }
 
+TEST_P(UiPtyKeyBetween, ASigintAChildSendsAtOnceIsNoKey) {
+	// Darwin names no sender for one that came while the shell held SIGINT over the
+	// fork: at a prompt that is a key, which goes to the child and not to the trap. So
+	// a child waits until the shell listens again.
+	ASSERT_TRUE(run("trap 'n=$((n + 1))' INT; n=0 bad=0")) << seen();
+	ASSERT_TRUE(run("for i in {1..10}; do (kill -INT $$; exit 3); [[ $? == 3 ]] || ((++bad)); "
+	                "/bin/sh -c 'kill -INT $PPID; exit 3'; [[ $? == 3 ]] || ((++bad)); done; echo it:$n:$bad:")) << seen();
+	EXPECT_TRUE(shell->wait_for("it:20:0:")) << seen();
+}
+
 TEST_P(UiPtyKeyBetween, BetweenTwoJobsIsTheSecondOnes) {
 	ASSERT_TRUE(key_while_held("/bin/sleep 0; ", "; /bin/sleep 1000", '\x1a')) << seen();
 	ASSERT_TRUE(shell->wait_for("lesh: suspended  /bin/sleep 1000") && prompt()) << seen();

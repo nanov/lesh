@@ -48,7 +48,7 @@
 	X(kill) X(kqueue) X(ldexp) X(listxattr) X(localtime_r) X(log) X(log10) X(log2) X(lseek) \
 	X(lstat) X(malloc) X(mbstowcs_l) X(memchr) X(memcmp) X(memcpy) X(memmove) X(memset) \
 	X(memset_pattern16) X(mkdir) X(mkstemp) X(mktime) X(mmap) X(modf) X(mprotect) X(munmap) X(newlocale) X(nl_langinfo_l) \
-	X(open) X(opendir) X(pipe) X(poll) X(posix_spawn) X(posix_spawn_file_actions_addchdir_np) \
+	X(open) X(opendir) X(os_sync_wait_on_address_with_timeout) X(os_sync_wake_by_address_all) X(pipe) X(poll) X(posix_spawn) X(posix_spawn_file_actions_addchdir_np) \
 	X(posix_spawn_file_actions_adddup2) X(posix_spawn_file_actions_destroy) \
 	X(posix_spawn_file_actions_init) X(posix_spawnattr_destroy) X(posix_spawnattr_init) X(posix_spawnattr_set_qos_class_np) \
 	X(posix_spawnattr_setflags) X(posix_spawnattr_setpgroup) X(posix_spawnattr_setsigdefault) \
