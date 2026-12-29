@@ -266,17 +266,26 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 	// time a child does the handoff its stdin may be a pipe, and `tcsetpgrp` on a
 	// pipe is ENOTTY.
 	//
-	// `F_DUPFD_CLOEXEC` from 10, and both halves are deliberate. CLOEXEC, because
-	// the fd is wanted only BETWEEN fork and exec - the command that replaces the
-	// child has no business holding a spare descriptor onto its own terminal, and
-	// #98's rule is about who may touch the tty. From 10, because `exec 3>file`
-	// names small descriptors and the shell's own must be out of their way; it is
-	// the fd floor bash keeps its internals above for the same reason.
+	// THE EDITOR READS AND WRITES THROUGH DESCRIPTORS OF ITS OWN TOO (#525, #526),
+	// as zsh's does. 0 and 1 are the user's: `exec <file` or `exec >log` typed at
+	// the prompt changes them for commands, and `{ cd /usr; } >out` for as long as
+	// it runs, while the lines still come from the terminal and the prompt and the
+	// OSC sequences still go there.
 	//
-	// A failure costs the handoff and nothing else: -1 is the state's own default
-	// and reads back as "this shell manages no terminal", so the session runs
-	// exactly as it did before #159 rather than refusing to start.
-	const int tty_fd = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
+	// CLOEXEC, because the command that replaces a child has no business holding a
+	// spare descriptor onto its own terminal, and #98's rule is about who may touch
+	// the tty. From 60, because `exec 10>file` may name any small descriptor and
+	// would take the editor's terminal away; from 10 when the limit is lower.
+	//
+	// A failure costs what the descriptor is for and nothing else. For the state,
+	// -1 is the default and reads back as "this shell manages no terminal"; the
+	// editor falls back to 0 and 1.
+	const auto own = [](int fd) {
+		const int copy = ::fcntl(fd, F_DUPFD_CLOEXEC, 60);
+		return copy != -1 ? copy : ::fcntl(fd, F_DUPFD_CLOEXEC, 10);
+	};
+	const int tty_fd = own(STDIN_FILENO);
+	const int out_fd = own(STDOUT_FILENO);
 	if (tty_fd != -1)
 		state.set_tty_fd(tty_fd);
 
@@ -290,15 +299,17 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 	// it after the rc when both exist.
 	const lesh::lua::locations lua = lesh::lua::locations::from_environment();
 	const int status = lesh::ui::run_interactive_shell(state, pool, providers,
-	                                                   STDIN_FILENO, STDOUT_FILENO, rc,
+	                                                   tty_fd != -1 ? tty_fd : STDIN_FILENO,
+	                                                   out_fd != -1 ? out_fd : STDOUT_FILENO, rc,
 	                                                   &lesh::leshnici::install_prompt_modules,
 	                                                   inv.no_rc && state.like_zsh() ? nullptr : &lua);
 	// The state outlives this function (main built it), so the borrowed fd is
 	// taken back before it is closed - ADR-0007's ownership, and it also means a
 	// late `tcsetpgrp` cannot reach a descriptor that has been reused.
 	state.set_tty_fd(-1);
-	if (tty_fd != -1)
-		::close(tty_fd);
+	for (const int fd : {tty_fd, out_fd})
+		if (fd != -1)
+			::close(fd);
 	// ADR-0007: the logger owns two descriptors, and this is where they go back.
 	// The sound engine first: it may log as it closes the device (#416).
 	lesh::sound::shutdown();

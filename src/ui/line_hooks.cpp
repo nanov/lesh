@@ -402,18 +402,12 @@ bool event_loop::run_line_hook(line_hook which, std::string_view argument, bool 
 }
 
 void event_loop::set_stdin_aside() noexcept {
-	if (_saved_stdin >= 0)
+	// Not when the editor itself reads descriptor 0 (main found no other), and
+	// not for a test's pipes.
+	if (_saved_stdin >= 0 || _fds.input == STDIN_FILENO || !_options.manage_terminal)
 		return;
-	if (_own_input < 0) {
-		if (_fds.input != STDIN_FILENO)
-			return;
-		_own_input = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
+	if (_null_input < 0)
 		_null_input = move_high(::open("/dev/null", O_RDONLY | O_CLOEXEC));
-		if (_own_input < 0)
-			return;
-		_fds.input = _own_input;
-		_terminal.go_through(_own_input);
-	}
 	if (_null_input < 0)
 		return;
 	_saved_stdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
@@ -601,13 +595,10 @@ void event_loop::set_output_aside() noexcept {
 	(void)::ftruncate(_said, 0);
 	_saved_stdout = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 10);
 	_saved_stderr = ::fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 10);
-	if (_saved_stdout >= 0)
+	if (_saved_stdout >= 0 && _fds.output != STDOUT_FILENO)
 		(void)::dup2(_said, STDOUT_FILENO);
 	if (_saved_stderr >= 0)
 		(void)::dup2(_said, STDERR_FILENO);
-	_output_was_stdout = _fds.output == STDOUT_FILENO && _saved_stdout >= 0;
-	if (_output_was_stdout)
-		_fds.output = _saved_stdout;
 }
 
 namespace {
@@ -645,8 +636,6 @@ void event_loop::take_output_back() {
 		return;
 	std::fflush(stdout);
 	std::fflush(stderr);
-	if (_output_was_stdout)
-		_fds.output = STDOUT_FILENO;
 	for (const auto& [saved, fd] : {std::pair{&_saved_stdout, STDOUT_FILENO}, {&_saved_stderr, STDERR_FILENO}})
 		if (*saved >= 0) {
 			(void)::dup2(*saved, fd);

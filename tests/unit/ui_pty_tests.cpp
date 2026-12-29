@@ -4503,6 +4503,63 @@ TEST_P(UiPtyJobs, ABuiltinWithATerminalAmongItsInputsStops) {
 	}
 }
 
+// #525: `exec` changes descriptor 0 for the commands. The editor goes on reading
+// the terminal it began with, as zsh's does, whatever the new input is.
+TEST_P(UiPtyJobs, AnExecOfTheInputLeavesTheEditorItsTerminal) {
+	ASSERT_TRUE(run("cd ~; print -l one two >lines")) << seen();
+	for (const char* line : {"exec </dev/tty", "exec 0</dev/tty", "exec </dev/null", "exec <&-"}) {
+		ASSERT_TRUE(run(line)) << line << seen();
+		ASSERT_TRUE(run("true")) << line << seen();
+	}
+	// A command reads the file, the file ends, and the shell does not.
+	ASSERT_TRUE(run("exec <lines")) << seen();
+	ASSERT_TRUE(run("read a; echo first-$a-")) << seen();
+	EXPECT_TRUE(shell->wait_for("first-one-")) << seen();
+	ASSERT_TRUE(run("/bin/cat | sed s/^/rest-/")) << seen();
+	EXPECT_TRUE(shell->wait_for("rest-two")) << seen();
+	ASSERT_TRUE(run("read b || echo ended-$((1 + 1))")) << seen();
+	EXPECT_TRUE(shell->wait_for("ended-2")) << seen();
+	// Back on the terminal, a command reads what is typed, and stops.
+	ASSERT_TRUE(run("exec </dev/tty")) << seen();
+	ASSERT_TRUE(stop(std::string{kReader})) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("continued")) << seen();
+	shell->type("typed\r");
+	ASSERT_TRUE(shell->wait_for("got-typed-")) << seen();
+	shell->type("more\r");
+	ASSERT_TRUE(shell->wait_for("end-more-")) << seen();
+	ASSERT_TRUE(prompt()) << seen();
+}
+
+// #526: neither a report to the terminal nor the prompt goes where a command's
+// output does.
+TEST_P(UiPtyJobs, WhatIsWrittenForTheTerminalStaysOutOfRedirectedOutput) {
+	ASSERT_TRUE(run("cd ~")) << seen();
+	int number = 0;
+	for (const char* line :
+	     {"{ cd /usr; pwd; } >~/out", "f() { cd /usr; pwd; }; f >~/out", "cd /usr >~/out; pwd >>~/out",
+	      "x=$(cd /usr; pwd); print -r -- $x >~/out", "{ cd /usr; pwd; } | /bin/cat >~/out",
+	      "( cd /usr; pwd ) >~/out"}) {
+		const std::string mark = "same-" + std::to_string(++number);
+		ASSERT_TRUE(run(line)) << line << seen();
+		ASSERT_TRUE(run("[[ \"$(<~/out)\" == /usr ]] && echo same-$((" + std::to_string(number) + "))")) << seen();
+		EXPECT_TRUE(shell->wait_for(mark + "\r\n")) << line << seen();
+		ASSERT_TRUE(run("cd ~")) << seen();
+	}
+	const std::size_t told = shell->count_of("\x1b]7;file://");
+	// The marks of `prompt` go to the file as well, so the lines are waited for
+	// by a command that writes on the terminal.
+	shell->type("exec >~/log\r");
+	shell->type("cd /usr; pwd\r");
+	shell->type("echo back-$((1 + 1)) >/dev/tty\r");
+	ASSERT_TRUE(shell->wait_for("back-2")) << seen();
+	EXPECT_GT(shell->count_of("\x1b]7;file://"), told) << seen();
+	shell->type("exec >/dev/tty\r");
+	ASSERT_TRUE(prompt()) << seen();
+	ASSERT_TRUE(run("[[ \"$(<~/log)\" == /usr ]] && echo log-$((1 + 1))")) << seen();
+	EXPECT_TRUE(shell->wait_for("log-2")) << seen();
+}
+
 TEST_P(UiPtyJobs, ARawModeProgramGetsItsModesBack) {
 	// What vim does: raw modes, stopped with them in force, and `fg`.
 	shell->type("/bin/sh -c 'stty raw -echo; kill -STOP $$; stty -a | tr \" ;\" \"\\n\\n\" | "

@@ -1966,7 +1966,6 @@ private:
 	void take_output_back();
 	int _said = -1;  // the file, without a name
 	int _saved_stdout = -1, _saved_stderr = -1;
-	bool _output_was_stdout = false;
 	void run_completion_function(const leshper::completion_wait& wait);
 	void run_hooks_after(const leshper::event& incoming, std::string_view keymap_before,
 	                     std::size_t entry_before);
@@ -2008,7 +2007,6 @@ private:
 	};
 	function_in_read _in_read;
 	std::int32_t run_in_read(std::string_view function);
-	int _own_input = -1;   // the terminal, once `set_stdin_aside` was asked
 	int _null_input = -1;
 	int _saved_stdin = -1; // descriptor 0, while /dev/null is there
 	[[nodiscard]] bool may_read_nested() const noexcept;

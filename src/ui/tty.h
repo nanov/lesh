@@ -270,8 +270,6 @@ public:
 	terminal& operator=(const terminal&) = delete;
 
 	[[nodiscard]] int fd() const noexcept { return _fd; }
-	// The same terminal through another descriptor.
-	void go_through(int fd) noexcept;
 	[[nodiscard]] bool raw() const noexcept { return _raw; }
 
 	// True when the descriptor is a terminal at all. An editor driven over a

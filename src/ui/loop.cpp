@@ -738,11 +738,6 @@ event_loop::~event_loop() {
 		(void)::close(_null_input);
 	if (_said >= 0)
 		(void)::close(_said);
-	if (_own_input >= 0) {
-		// The terminal's own destructor still has modes to put back.
-		_terminal.go_through(STDIN_FILENO);
-		(void)::close(_own_input);
-	}
 	// ONE THING TO DO, AND IT IS NOT OPTIONAL. v1 has no cancellation by
 	// destruction: `~scheduler` unmaps a parked fiber's stack WITHOUT unwinding
 	// it, so anything that stack owned is lost - and the one thing a reactor's
