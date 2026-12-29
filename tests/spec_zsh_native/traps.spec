@@ -399,3 +399,11 @@ set -e; trap false USR1; if kill -USR1 $$; :; then echo y; fi; echo z
 trap 'echo T' EXIT; f() { kill -HUP $$; echo in }; f; echo after
 === expect [status: 1]
 T
+
+--- a TRAPxxx that interrupts a builtin leaves with the builtin's status, one that interrupts a program with its own (#535)
+for c in 'kill -USR1 $$' 'f() { kill -USR1 $$; echo in; }; f' 'false; kill -USR1 $$ 99999999 2>/dev/null' '/bin/sh -c "kill -USR1 \$PPID; exit 9"' 'kill -INT $$' '/bin/sleep .3 & p=$!; { /bin/sleep .1; kill -USR1 $$; } & wait $p' '{ /bin/sleep .1; kill -USR1 $$; } & /bin/sleep .3 | read x' '{ /bin/sleep .1; kill -INT $$; } & /bin/sleep .3 | read x'; do "$TESTEE" -fc "TRAPUSR1() { return 4; }; TRAPINT() { return 5; }; $c; echo no"; echo "$? $c"; done
+
+--- the shell's EXIT trap runs after a TRAPxxx that interrupts [divergence: zsh runs none then, so a script's cleanup is skipped (#535)]
+trap 'echo cleaned' EXIT; TRAPUSR1() { return 4; }; kill -USR1 $$; echo no
+=== expect
+cleaned

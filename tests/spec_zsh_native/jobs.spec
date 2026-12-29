@@ -89,3 +89,6 @@ f() { sleep 9 & jobs; kill %1; wait $!; echo $?; }; f; { sleep 8 & jobs; }; kill
 [1]  + running    sleep 9
 143
 [1]  + running    sleep 8
+
+--- wait sends a stopped job on, by its number and by its pid (#535)
+/bin/sh -c 'sleep .3; exit 3' & p=$!; kill -STOP $p; sleep .1; wait %1; echo $?; sleep .2 & p=$!; kill -STOP $p; sleep .1; wait $p; kill -0 $p 2>/dev/null; echo $?

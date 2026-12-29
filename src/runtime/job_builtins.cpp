@@ -1068,6 +1068,21 @@ int tree_walking_executor::wait_for_job(job_table& table, job& one, int& signo,
 	return status;
 }
 
+// zsh's `wait` for a job that has stopped sends it on, or it would wait for ever, with
+// job control and without (#535).
+void tree_walking_executor::let_go_on(job& one) noexcept {
+	poll_job(one);
+	if (one.phase() != job_phase::stopped)
+		return;
+	if (one.group != 0)
+		(void)::kill(-one.group, SIGCONT);
+	else
+		for (const job_process& p : one.processes)
+			if (p.now == job_phase::stopped)
+				(void)::kill(p.pid, SIGCONT);
+	one.goes_on();
+}
+
 // --- disown -------------------------------------------------------------------
 
 void tree_walking_executor::disown_job(job_table& table, const job& one) {

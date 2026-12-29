@@ -5136,6 +5136,9 @@ void tree_walking_executor::run_pending_traps() {
 	if (_state.signals().take_debug_set()) [[unlikely]]
 		debug_after_set();
 
+	int own_status = std::exchange(_status_of_read, -1);
+	if (_state.signals().take_in_builtin()) [[unlikely]]
+		own_status = _state.last_status();
 	int signo = 0;
 	int interrupted_by = 0;
 	// Signals whose OWN trap body is running further up this stack. See below.
@@ -5292,6 +5295,9 @@ void tree_walking_executor::run_pending_traps() {
 				_interrupter = -signo;
 			} else {
 				_exit_requested = true;
+				// Run inside a builtin, whose status comes after it (#535).
+				if (own_status >= 0 && signo != SIGINT)
+					in_trap = own_status;
 			}
 		}
 		// An `exit` in the trap BODY decides the shell's status, and lesh threw that
@@ -5351,6 +5357,11 @@ void tree_walking_executor::run_pending_traps() {
 //   break, continue        zsh: the same as `return`. bash: the wait goes on,
 //                          and the loop hears of it afterwards (end_wait).
 shell_state::trap_in_wait tree_walking_executor::run_traps_in_wait() {
+	_status_of_read = 1;
+	return run_traps_and_wait_on();
+}
+
+shell_state::trap_in_wait tree_walking_executor::run_traps_and_wait_on() {
 	using trap_in_wait = shell_state::trap_in_wait;
 	if (tl::memory_limit::passed()) [[unlikely]] {
 		memory_limit_passed("input: ");
@@ -12343,15 +12354,13 @@ int tree_walking_executor::wait_for_operand(const char* operand, int& signo) {
 		job* const one = job_named(table, "wait", operand);
 		if (one == nullptr)
 			return _state.like_zsh() || bash ? 127 : 2;
-		if (one->phase() == job_phase::stopped && _state.forms_process_groups()) {
-			// zsh lets it go on; bash and dash answer at once.
-			if (!_state.like_zsh()) {
-				if (bash)
-					report("warning: wait_for_job: job %u is stopped", one->number);
-				return one->status();
-			}
-			(void)::kill(-one->group, SIGCONT);
-			one->goes_on();
+		if (_state.like_zsh()) {
+			let_go_on(*one);
+		} else if (one->phase() == job_phase::stopped && _state.forms_process_groups()) {
+			// bash and dash answer at once.
+			if (bash)
+				report("warning: wait_for_job: job %u is stopped", one->number);
+			return one->status();
 		}
 		return wait_for_job(*table, *one, signo, /*by_pid=*/false);
 	}
@@ -12371,8 +12380,11 @@ int tree_walking_executor::wait_for_operand(const char* operand, int& signo) {
 	}
 	const pid_t target = static_cast<pid_t>(parsed.value);
 	if (table != nullptr) {
-		if (job* const one = table->with_process(target); one != nullptr)
+		if (job* const one = table->with_process(target); one != nullptr) {
+			if (_state.like_zsh())
+				let_go_on(*one);
 			return wait_for_job(*table, *one, signo, /*by_pid=*/true);
+		}
 		if (int status = 0; table->recall(target, /*keep=*/!_state.like_zsh(), status))
 			return status;
 	}
@@ -12462,8 +12474,10 @@ int exit_descriptor(std::span<const pid_t> pids) noexcept {
 		if (sigs.any_pending())
 			for (int s = 1; s < kMaxSignal; ++s)
 				if (s != SIGCHLD && sigs.pending(s) &&
-				    (sigs.disposition_of(s) == disposition::handler || sigs.interrupts_command(s)))
+				    (sigs.disposition_of(s) == disposition::handler || sigs.interrupts_command(s))) {
+					sigs.note_in_builtin();
 					return s;
+				}
 		return 0;
 	};
 	if (const int signo = arrival(); signo != 0 || !still_running(pid))
@@ -12554,7 +12568,7 @@ bool tree_walking_executor::chld_trap_after_reap() {
 // `return` in bash. In zsh `return`, and in both `break` and `continue`, come after
 // the wait.
 bool tree_walking_executor::run_chld_trap_in_wait() {
-	if (run_traps_in_wait() == shell_state::trap_in_wait::goes_on)
+	if (run_traps_and_wait_on() == shell_state::trap_in_wait::goes_on)
 		return true;
 	if (_state.like_zsh() && !_exit_requested && _flow != control_flow::normal &&
 	    _flow != control_flow::interrupted) {

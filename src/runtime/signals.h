@@ -13,6 +13,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 
 namespace lesh::runtime {
 
@@ -237,6 +238,11 @@ public:
 	// took any other route would be a second timing to get wrong. This one is
 	// indistinguishable from a real arrival by the time run_pending_traps sees it.
 	void note_pending(int signo);
+	// A builtin let in what is pending while it ran: `kill` to the shell itself, or
+	// a `wait` that a signal cut short. zsh runs the trap inside the builtin, whose
+	// own status then stands (#535).
+	void note_in_builtin() noexcept { _in_builtin = _in_builtin || any_pending(); }
+	[[nodiscard]] bool take_in_builtin() noexcept { return std::exchange(_in_builtin, false); }
 	// A signal taken at a command boundary that cannot be dealt with there - in a
 	// layer, or inside its own trap. Pending again, but no longer fresh: it was
 	// there before the next command, whose waits it does not end.
@@ -515,6 +521,7 @@ private:
 	uint8_t _inherited = 0;
 	bool _debug_bash = false;
 	bool _debug_set = false;
+	bool _in_builtin = false;  // see note_in_builtin
 	void note_debug_set() noexcept;
 	void sync_debug() noexcept {
 		_debug = _entries[kDebugTrap].how != disposition::handler ? 0

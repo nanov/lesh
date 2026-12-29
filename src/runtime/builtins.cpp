@@ -3879,6 +3879,7 @@ int zsh_signal_named(const char* text) {
 			++failed;
 		}
 	}
+	state.signals().note_in_builtin();
 	return {failed};
 }
 

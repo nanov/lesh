@@ -939,6 +939,7 @@ private:
 	int wait_for_operand(const char* operand, int& signo);
 	// A job until it ends: its status. `signo` when a signal came first.
 	int wait_for_job(job_table& table, job& one, int& signo, bool by_pid);
+	void let_go_on(job& one) noexcept;
 
 	// JOB CONTROL (#275), job_builtins.cpp.
 	void join_job(pid_t group, bool foreground, pid_t shell) noexcept;
@@ -1578,6 +1579,7 @@ private:
 	// no lazy layer is open.
 	bool fork_out_of_layer(shell_state::unscoped why) override;
 	shell_state::trap_in_wait run_traps_in_wait() override;
+	shell_state::trap_in_wait run_traps_and_wait_on();
 	void sigchld_trap_set() override;
 	[[nodiscard]] bool at_the_top() const noexcept {
 		return _function_depth == 0 && _source_depth == 0;
@@ -2652,6 +2654,9 @@ private:
 	// The N of the last TRAPxxx when it said `return N`: not 0 is an interrupt. A
 	// body whose last command fails is none.
 	int _trap_interrupts = 0;
+	// The status of the `read` a trap runs in, when one that interrupts ends it; -1
+	// for none.
+	int _status_of_read = -1;
 	int _interrupter = 0;  // see interrupter()
 	// What the last `$( )` parsed its body into, kept for the next one: 32 KB
 	// taken and given back each time was 6% of `$(:)`, and more whenever malloc
