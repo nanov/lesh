@@ -11,3 +11,6 @@ x=5 & wait; echo $?; echo a | x=5 & wait; echo $?
 
 --- an open bracket is text
 [[ '[a' == [a ]]; echo $?; case '[a' in [a) echo y;; esac; v='[ab'; echo "${v#[a}" "${v/[a/x}"
+
+--- $# before a - or a ? is the number of arguments (#534)
+set -- a b c; echo $#-$1 "$#-$1-$3" "$#?" ${#}-$1 $(( $#-1 ))

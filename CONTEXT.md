@@ -133,7 +133,9 @@ On an Array it is arithmetic and 1-based, a negative one counts from the end, an
 always takes one, and chains (`${f[i][1,2]}`). The unbraced `$f[i]` and `$#f` take
 one on any name, unless `ksharrays` (for `$f[i]`) or `posixidentifiers` (for
 `$#f`) is on, as in the sh, ksh and bash presets, where they never do (#283,
-#329).
+#329). For the same reason `"$#-$1"` begins with the length of `$-` in the lesh
+and zsh presets, as in zsh, and with the number of arguments in the others:
+`${#}` is that number everywhere (#534).
 _Avoid_: key, index. The code currently uses both, for opposite halves of the same
 call.
 

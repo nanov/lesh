@@ -1451,11 +1451,12 @@ public:
 
 	// ZSH'S ARRAYS OVER THE SHELL'S OWN TABLES (#347, zsh_parameters.cpp):
 	// `$argv` is the positional parameters, `$dirstack` the directory stack,
-	// `$funcstack` and its three traces the call_frames below.
+	// `$funcstack` and its three traces the call_frames below. `$signals` is an
+	// ordinary variable in zsh: here the first write makes it one (#534).
 	// None in the sh and bash presets, nor while a variable has the name. Asked
 	// after a name was not found, or was found to need more than a store.
 	enum class zsh_array : uint8_t {
-		argv, dirstack, funcstack, functrace, funcfiletrace, funcsourcetrace, eval_context,
+		signals, argv, dirstack, funcstack, functrace, funcfiletrace, funcsourcetrace, eval_context,
 		history_words, reserved_words, dis_reserved_words,
 		// from here on, only with their module loaded
 		scheduled, epochtime, errnos, none
@@ -3631,6 +3632,7 @@ private:
 		name_filter names;
 		names.add("argv");
 		names.add("dirstack");
+		names.add("signals");
 		for (const std::string_view name :
 		     {"funcstack", "functrace", "funcfiletrace", "funcsourcetrace", "zsh_eval_context", "epochtime", "errnos",
 		      "zsh_scheduled_events",
@@ -3843,6 +3845,7 @@ private:
 		int8_t seconds_digits = -1;  // the decimals after `typeset -F SECONDS`
 		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
 		uint64_t unset = 0;        // the ones `unset` made ordinary names
+		bool signals_unset = false;  // zsh's $signals, the same
 		int64_t subshells = 0;     // what a script's BASH_SUBSHELL=n adds to the count
 	};
 	mutable computed_parameters _computed;

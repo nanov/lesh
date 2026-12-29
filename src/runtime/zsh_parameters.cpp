@@ -36,6 +36,7 @@ namespace {
 using zsh_array = shell_state::zsh_array;
 
 constexpr struct { std::string_view name; zsh_array what; } kArrays[] = {
+	{"signals", zsh_array::signals},
 	{"argv", zsh_array::argv},
 	{"dirstack", zsh_array::dirstack},
 	{"funcstack", zsh_array::funcstack},
@@ -69,7 +70,9 @@ const call_frame* shown_frame(const call_frame* f) noexcept {
 shell_state::zsh_array shell_state::find_zsh_array(std::string_view name) const {
 	for (const auto& row : kArrays)
 		if (row.name == name)
-			return like_zsh() && (row.what < zsh_array::epochtime || module_parameter_on(name))
+			return like_zsh() && (row.what < zsh_array::epochtime || module_parameter_on(name)) &&
+			               // Nor behind a local that was unset.
+			               !(row.what == zsh_array::signals && (_computed.signals_unset || is_local(name)))
 			           ? row.what
 			           : zsh_array::none;
 	return zsh_array::none;
@@ -113,6 +116,13 @@ array_view shell_state::zsh_array_view(zsh_array which) const {
 		l.ends.push_back(static_cast<uint32_t>(l.bytes.size()));
 	};
 	switch (which) {
+		case zsh_array::signals:
+			for (int s = kExitTrap; s < kMaxSignal; ++s)
+				if (const std::string_view name = signal_state::signal_name(s); !name.empty())
+					add(name);
+			add("ZERR");
+			add("DEBUG");
+			break;
 		case zsh_array::argv:
 			l.ends.reserve(_positional.size());
 			for (size_t i = 0; i < _positional.size(); ++i)
@@ -191,7 +201,7 @@ array_view shell_state::zsh_array_view(zsh_array which) const {
 }
 
 // The write's entry: made from the table now, moved back into it by
-// take_zsh_array once the writer is done with it.
+// take_zsh_array once the writer is done with it. $signals stays a variable.
 shell_state::variable* shell_state::seed_zsh_array(std::string_view name) {
 	const zsh_array which = zsh_array_named(name);
 	if (which == zsh_array::none)
@@ -204,7 +214,8 @@ shell_state::variable* shell_state::seed_zsh_array(std::string_view name) {
 		a.ends.append(now.ends, now.count);
 	}
 	v->assigned = true;
-	_seeded_array = which;
+	if (which != zsh_array::signals)
+		_seeded_array = which;
 	return v;
 }
 

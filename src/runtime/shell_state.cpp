@@ -291,7 +291,7 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 			return name == "LBUFFER" || name == "RBUFFER" || name == "MANPATH" ||
 			       name == "manpath" || name == "PROMPT2" || name == "PROMPT3" ||
 			       name == "PROMPT4" || name == "RPROMPT" || name == "SECONDS" ||
-			       name == "BASHPID" || name == "SRANDOM";
+			       name == "BASHPID" || name == "SRANDOM" || name == "signals";
 		case 8:
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
 			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
@@ -1817,12 +1817,14 @@ void shell_state::become_a_shell() {
 		return (_computed.unset >> what & 1u) == 0;
 	}
 	const zsh_array which = zsh_array_named(name);
-	return which != zsh_array::none && which != zsh_array::argv && which != zsh_array::dirstack;
+	return which != zsh_array::none && which > zsh_array::dirstack;
 }
 
 // `export` and `readonly` of a parameter that is computed but never changes: it
 // becomes a variable with that value.
 [[gnu::cold]] bool shell_state::hold_constant(std::string_view name) {
+	if (zsh_array_named(name) == zsh_array::signals)
+		return seed_zsh_array(name) != nullptr;
 	if (!kComputedNames.may_have(name) || !like_zsh())
 		return false;
 	switch (computed_named(name, _emulation.shell)) {
@@ -2750,7 +2752,7 @@ bool shell_state::special_parameter(std::string_view name) const {
 	std::string_view array;
 	return write_hooks::special_tie(name, scalar, array) || name == "IFS" || name == "HOME" ||
 	       name == "OPTIND" || name == "LINENO" || name == "RANDOM" || name == "SECONDS" ||
-	       name == "COLUMNS" || name == "LINES" || name == "PS1" || name == "OPTARG" || zsh_array_named(name) != zsh_array::none ||
+	       name == "COLUMNS" || name == "LINES" || name == "PS1" || name == "OPTARG" || (zsh_array_named(name) != zsh_array::none && name != "signals") ||
 	       computed_hash(name) || name == "ZSH_EVAL_CONTEXT" || name == "pipestatus" ||
 	       one_of(kShownIntegers, name) || one_of(kShownReadonlyIntegers, name) || one_of(kShownScalars, name);
 }
@@ -2889,7 +2891,8 @@ void shell_state::mark_assigned_exported(std::string_view name) {
 	if (name.size() == 10)
 		if (const int written = assign_statuses_scalar(name, value); written >= 0)
 			return written;
-	if (zsh_array_named(name) == zsh_array::none)
+	if (const zsh_array which = zsh_array_named(name);
+	    which == zsh_array::none || which == zsh_array::signals)
 		return -1;
 	const std::string_view one[] = {value};
 	return set_array(name, one) ? 1 : 0;
@@ -3230,6 +3233,8 @@ tl::vector<shell_state::variable_row> shell_state::variables() const {
 			rows.push_back(row);
 		}
 	}
+	if (const zsh_array which = zsh_array_named("signals"); which != zsh_array::none)
+		rows.push_back({"signals", {}, true, false, false, true, false, zsh_array_view(which), {}});
 	std::sort(rows.begin(), rows.end(),
 	          [](const variable_row& a, const variable_row& b) { return a.name < b.name; });
 	return rows;
@@ -3239,8 +3244,12 @@ bool shell_state::unset(std::string_view name) {
 	name = read_name(name);
 	if (name.size() == 10) [[unlikely]]
 		unset_statuses(name);
-	if (zsh_array_named(name) != zsh_array::none) [[unlikely]]
-		return set_array(name, {});
+	if (const zsh_array which = zsh_array_named(name); which != zsh_array::none) [[unlikely]] {
+		if (which != zsh_array::signals)
+			return set_array(name, {});
+		_computed.signals_unset = true;
+		return true;
+	}
 	if (const call_list calls = call_list_named(name); calls >= call_list::version && calls != call_list::none) [[unlikely]] {
 		if (calls != call_list::version)
 			t_refusal = "cannot unset";
@@ -3291,6 +3300,8 @@ bool shell_state::unset(std::string_view name) {
 		// zsh's special parameters stay exported: `unset PATH; PATH=/bin` is in
 		// the environment again.
 		const bool stays_exported = hooked && it->exported && like_zsh();
+		if (hooked && name == "signals" && !is_local(name)) [[unlikely]]
+			_computed.signals_unset = true;
 		erase_variable(it);
 		if (stays_exported)
 			mark_exported(name);

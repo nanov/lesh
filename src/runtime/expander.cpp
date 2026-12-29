@@ -2813,7 +2813,8 @@ expansion_status expander::evaluate_subscript(std::string_view interior, int64_t
 // reference, and every segment of every word paid for it.
 expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size_t end,
                                                      std::string_view name,
-                                                     bool double_quoted) const noexcept {
+                                                     bool double_quoted,
+                                                     bool arithmetic) const noexcept {
 	unbraced_tail out;
 	if (text[end] == '[') {
 		const uint32_t close =
@@ -2827,11 +2828,12 @@ expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size
 		if (name != "#")
 			return out;
 		// zsh's `$#*` and `$#@` count the positional parameters: `$(( $#*3 ))` is
-		// `${#*}3`. Not `$#-`, which zsh reads the same way, `$(( $#-1 ))` being
-		// the length of `$-` and a 1 - lesh keeps the count there, and before a `?`,
-		// which arithmetic uses too. `$#$` is the length of `$$`, not before what
+		// `${#*}3`. So are `$#-` and `$#?` in a word (#534), but not in arithmetic:
+		// zsh's `$(( $#-1 ))` is the length of `$-` and a 1, and lesh keeps the
+		// count there. `$#$` is the length of `$$`, not before what
 		// makes the second `$` an expansion with brackets of its own.
 		if ((text[end] == '*' || text[end] == '@' ||
+		     (!arithmetic && (text[end] == '-' || text[end] == '?')) ||
 		     (text[end] == '$' && (end + 1 >= text.size() ||
 		                           (text[end + 1] != '(' && text[end + 1] != '{')))) &&
 		    !_options.on(zsh_opt::opt::posixidentifiers)) {
@@ -2880,7 +2882,8 @@ expander::array_step expander::expand_array_parameter(
 	bool subscripts_quoted = false;
 	if (subscripts.empty() && end < text.size() && op == param_op::none && body.size() >= 2 &&
 	    body[1] != '{') {
-		const unbraced_tail tail = take_unbraced_tail(text, end, name, ctx.double_quoted);
+		const unbraced_tail tail =
+			take_unbraced_tail(text, end, name, ctx.double_quoted, ctx.arithmetic);
 		if (tail.resume != 0) {
 			step.resume = tail.resume;
 			if (tail.counted.empty()) {
@@ -2892,7 +2895,7 @@ expander::array_step expander::expand_array_parameter(
 				// `$#a[2]`, the length of the element.
 				if (step.resume < text.size() && text[step.resume] == '[' && is_assignable_name(name)) [[unlikely]] {
 					const unbraced_tail group =
-						take_unbraced_tail(text, step.resume, name, ctx.double_quoted);
+						take_unbraced_tail(text, step.resume, name, ctx.double_quoted, ctx.arithmetic);
 					if (group.resume != 0) {
 						subscripts = text.substr(step.resume, group.resume - step.resume);
 						subscripts_quoted = ctx.double_quoted;
@@ -3764,6 +3767,7 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic
 		resolved = expand_to_value(text, expand_context{.split = false,
 		                                                .fields = false,
 		                                                .double_quoted = true,
+		                                                .arithmetic = true,
 		                                                .mode = lex_mode::word_interior});
 		_saw_empty_at = outer_empty_at;
 		_saw_other_content = outer_other;
@@ -8394,6 +8398,8 @@ size_t expander::switched_unbraced_end(std::string_view text, size_t at,
 			at = close;
 	} else if (name == "#" && shell_name::starts(text, at)) {
 		return shell_name::end(text, at);
+	} else if (name == "#" && at < text.size() && (text[at] == '-' || text[at] == '?')) {
+		return at + 1;
 	}
 	// `$=x:t` and `$^a:h`, as `$x:t` takes its modifiers.
 	if (at < text.size() && text[at] == ':' && !_options.on(zsh_opt::opt::ksharrays) &&

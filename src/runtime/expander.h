@@ -766,6 +766,8 @@ private:
 		// on its token: only then is `<(...)` a segment rather than bytes, so the
 		// inner text of `$(( a<(b) ))` and every other word read as they did.
 		bool process_subs = false;
+		// The text is an arithmetic expression: `$#-1` is a subtraction there.
+		bool arithmetic = false;
 		// How the text is LEXED, which is a third thing again: a single quote is an
 		// ordinary byte inside double quotes and in a here-document body, and a
 		// tilde is eligible only where a word begins.
@@ -1146,7 +1148,8 @@ private:
 	};
 	[[nodiscard, gnu::noinline]] unbraced_tail take_unbraced_tail(std::string_view text, size_t end,
 	                                                              std::string_view name,
-	                                                              bool double_quoted) const noexcept;
+	                                                              bool double_quoted,
+	                                                              bool arithmetic) const noexcept;
 	// A word that is one variable and nothing else - `$x`, `${x}`, `"$x"`,
 	// `"${x}"` - expanded without the lexer or the accumulators (#326). False
 	// when the value needs the general path: an Array, an unset name under

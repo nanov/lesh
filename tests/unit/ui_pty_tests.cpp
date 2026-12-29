@@ -12212,7 +12212,7 @@ void hook_arrays_are_driven(const std::string& dir) {
 	                         "autoload -Uz add-zsh-hook\n"
 	                         "precmd() { echo \"FNPOST-$?\"; }\n"
 	                         "foo() { echo \"ARRPOST-$?\"; }\n"
-	                         "pre() { echo \"ARRPRE-$#-$1-$3\"; }\n"
+	                         "pre() { echo \"ARRPRE-${#}-$1-$3\"; }\n"
 	                         "add-zsh-hook precmd foo\n"
 	                         "add-zsh-hook preexec pre\n"
 	                         "PERIOD=1000; periodic() { echo PERIODIC; }\n";

@@ -89,3 +89,13 @@ l=(aa bb cc 'a|b'); i=(aa 'b*'); p='aa|b*'; print -r ${l:#${~p}}; print -r ${l:#
 
 --- and none in the sh emulation (#488)
 emulate sh; p='a|b'; case a in $p) echo yes;; *) echo no;; esac; x='a|bc'; echo ${x#$p}
+
+--- $#- and $#? are the lengths of $- and $? (#534)
+set -- a b; [[ $#- == ${#-} && "$#-" == ${#-} && $#- != 2 ]]; print $?; print $#? "$#?" x$#?y $#?3 $#! ; (exit 130); print $#?; [[ $#-3 == ${#-}3 ]]; print $?; [[ $=#- == ${#-} && $~#? == 1 ]]; print $?; x=$#?; print $x; cat <<X
+$#? $#!
+X
+[[ ${x:+$#-} == ${#-} ]]; print $?
+setopt posixidentifiers; print "$#-" "$#?"
+
+--- and not in the sh emulation (#534)
+emulate sh; set -- a b; echo "$#-" "$#?" $#-3

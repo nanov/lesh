@@ -796,3 +796,6 @@ v='a b'; set -- x; echo $=v $~v "$=v" $=1 $==v
 
 --- bash's case modification is a bad substitution here (#429)
 for f in '${x^^}' '${x,}' '${x~~}' '${x^[a]}'; do (x=ab; eval "echo $f"; echo no) 2>/dev/null; echo "st=$?"; done
+
+--- $# before a - or a ? is the number of arguments (#534)
+set -- a b c; echo $#-$1 "$#-$1-$3" "$#?" ${#}-$1 $(( $#-1 ))
