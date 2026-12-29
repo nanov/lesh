@@ -160,7 +160,7 @@ bool input_too_large(bool was = false) {
 	return true;
 }
 
-// The terminal `fd` is, as `ttyname` names it, or null when it is not one.
+// The terminal `fd` is, as `ttyname` names it. The caller knows that it is one.
 //
 // NOT `ttyname` ITSELF (#356): on macOS it goes through `devname_r`, which scans
 // `/dev` (367 entries) and cost ~0.55 ms of every interactive start, for a name
@@ -168,8 +168,6 @@ bool input_too_large(bool was = false) {
 // path: `F_GETPATH` on macOS, the `/proc/self/fd` link on Linux. `ttyname` stays
 // the answer anywhere else, and wherever those two do not give one.
 const char* terminal_name(int fd, char (&into)[PATH_MAX]) {
-	if (::isatty(fd) == 0)
-		return nullptr;
 #if defined(__APPLE__)
 	if (::fcntl(fd, F_GETPATH, into) != -1)
 		return into;
@@ -285,7 +283,19 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 		return copy != -1 ? copy : ::fcntl(fd, F_DUPFD_CLOEXEC, 10);
 	};
 	const int tty_fd = own(STDIN_FILENO);
-	const int out_fd = own(STDOUT_FILENO);
+	// `lesh >out` draws on the terminal it reads (#529), which `<` may have opened
+	// for reading only.
+	int out_fd;
+	if (::isatty(STDOUT_FILENO) != 0) [[likely]] {
+		out_fd = own(STDOUT_FILENO);
+	} else if ((::fcntl(STDIN_FILENO, F_GETFL) & O_ACCMODE) == O_RDWR || logging.tty == nullptr) {
+		out_fd = own(STDIN_FILENO);
+	} else {
+		const int opened = ::open(logging.tty, O_WRONLY | O_NOCTTY | O_CLOEXEC);
+		out_fd = own(opened != -1 ? opened : STDIN_FILENO);
+		if (opened != -1)
+			::close(opened);
+	}
 	if (tty_fd != -1)
 		state.set_tty_fd(tty_fd);
 

@@ -4654,6 +4654,27 @@ TEST_P(UiPtyJobs, AReadOfDevTtyWaitsWithoutTurning) {
 }
 #endif
 
+// #529: `lesh >out`, also with a terminal that is open for reading only.
+TEST_P(UiPtyJobs, AShellWithItsOutputInAFileDrawsOnTheTerminal) {
+	const std::string lesh = "'" + std::filesystem::absolute(LESH_BINARY).string() + "'";
+	int number = 0;
+	// Every prompt is counted, and waited for before a line for another shell is typed.
+	std::size_t drawn = 1;
+	const auto prompt_drawn = [&] { return shell->wait_for("\x1b]133;A", ++drawn); };
+	for (const char* input : {"", " </dev/tty"}) {
+		const std::string mark = "only-" + std::to_string(++number);
+		ASSERT_TRUE(run("cd ~") && prompt_drawn() && prompt_drawn()) << input << seen();
+		shell->type(lesh + " >~/out" + input + "\r");
+		ASSERT_TRUE(prompt_drawn()) << input << seen();
+		shell->type("cd /usr; pwd\r");
+		ASSERT_TRUE(prompt_drawn()) << input << seen();
+		shell->type("exit\r");
+		ASSERT_TRUE(prompt_drawn()) << input << seen();
+		ASSERT_TRUE(run("[[ \"$(<~/out)\" == /usr ]] && echo only-$((" + std::to_string(number) + "))")) << seen();
+		EXPECT_TRUE(shell->wait_for(mark + "\r\n") && prompt_drawn() && prompt_drawn()) << input << seen();
+	}
+}
+
 // #526: neither a report to the terminal nor the prompt goes where a command's
 // output does.
 TEST_P(UiPtyJobs, WhatIsWrittenForTheTerminalStaysOutOfRedirectedOutput) {
