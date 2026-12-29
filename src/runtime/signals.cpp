@@ -73,9 +73,10 @@ bool g_catches_cpu_tick = false;
 volatile sig_atomic_t g_key_interrupt = 0;
 volatile sig_atomic_t g_relay_holds = 0;
 // #483: a Ctrl-Z typed ahead of the job was read, or may be on the terminal;
-// and the terminal is being asked, so a SIGTSTP is its answer. Only Darwin's
-// answers (look_for_stop_key).
+// and the terminal is being asked, so a SIGTSTP or a SIGQUIT is its answer. Only
+// Darwin's answers (look_for_stop_key). A Ctrl-\\ was read (#545).
 bool g_stop_noted = false;
+bool g_quit_noted = false;
 #if defined(__APPLE__)
 bool g_stop_sought = false;
 #endif
@@ -540,7 +541,7 @@ void relay_key(int signo, const siginfo_t* info, volatile sig_atomic_t& held) no
 		return;
 	const int saved = errno;
 	if (!default_in_fork(signo) &&
-	    ((signo == SIGTSTP && g_stop_asking != 0) || from_the_keyboard(info))) {
+	    (g_stop_asking != 0 || from_the_keyboard(info))) {
 		if (g_relay_to != 0)
 			(void)::kill(static_cast<pid_t>(g_relay_to), signo);
 		else {
@@ -1764,6 +1765,7 @@ bool relay_interrupt(const siginfo_t* info) noexcept {
 void note_interrupt_key() noexcept { g_key_interrupt = 1; }
 
 void note_stop_key() noexcept { g_stop_noted = true; }
+void note_quit_key() noexcept { g_quit_noted = true; }
 void look_for_stop_key() noexcept {
 #if defined(__APPLE__)
 	g_stop_sought = true;
@@ -1773,6 +1775,7 @@ bool forget_stop_key() noexcept {
 #if defined(__APPLE__)
 	g_stop_sought = false;
 #endif
+	g_quit_noted = false;
 	return std::exchange(g_stop_noted, false);
 }
 
@@ -1926,6 +1929,8 @@ void keyboard_relay::begin(const signal_state& signals, int tty) noexcept {
 		return;
 	if (g_stop_noted)
 		g_key_stop = 1;
+	else if (g_quit_noted)
+		g_key_quit = 1;
 #if defined(__APPLE__)
 	else if (g_stop_sought && g_relay_stops != 0) {
 		int queued = 0;

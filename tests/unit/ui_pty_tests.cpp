@@ -6069,6 +6069,22 @@ TEST_P(UiPtyTypedAhead, ControlZStopsTheCommandItsEnterStarted) {
 	EXPECT_TRUE(shell->wait_until_up() && prompt()) << seen();
 }
 
+// #545. The first line's key was read with the Enter, the second's is on the queue.
+TEST_P(UiPtyTypedAhead, ControlBackslashEndsTheCommandItsEnterStarted) {
+	ASSERT_TRUE(shell->type_while_held({"/bin/sleep 1000\r", "\x1c", "echo then-$((3 * 3))-$?\r"}));
+	ASSERT_TRUE(shell->wait_for("lesh: quit       /bin/sleep 1000")) << seen();
+	EXPECT_TRUE(shell->wait_for("then-9-131") && prompt()) << seen();
+	if (!an_unread_stop_is_one())
+		return;
+	ASSERT_TRUE(shell->wait_until_editing() && shell->type_while_held({"/bin/sleep 1000 | cat\r", "\x1c"}));
+	ASSERT_TRUE(shell->wait_for("lesh: quit       /bin/sleep 1000", 2) && run("echo st-$?")) << seen();
+	EXPECT_TRUE(shell->wait_for("st-131")) << seen();
+	// No job of the line takes it: it is not the next line's.
+	ASSERT_TRUE(shell->type_while_held({"echo ran-$((1 + 1))\r", "\x1c"})) << seen();
+	EXPECT_TRUE(shell->wait_for("ran-2") && run("/bin/sh -c 'echo later-$((3 * 3))'")) << seen();
+	EXPECT_TRUE(shell->wait_for("later-9")) << seen();
+}
+
 TEST_P(UiPtyTypedAhead, ControlZWithNoJobToStopLosesNothing) {
 	// A builtin's line, and the job of the line after it is not its own.
 	ASSERT_TRUE(shell->type_while_held({"echo ran-$((1 + 1))\r", "\x1a",

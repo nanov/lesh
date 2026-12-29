@@ -3853,8 +3853,8 @@ void event_loop::quiesce(bool runs, bool typed_line) {
 		_sched.park_group(group_index(fiber_group::save_under));
 		if (_options.manage_terminal) {
 			settle_keyboard_query(runs);
-			// A CTRL-Z TYPED BEHIND THE ENTER IS THE COMMAND'S, AS A SIGNAL
-			// (#483), and the runtime delivers it: one read with the answer above,
+			// A CTRL-Z OR CTRL-\\ TYPED BEHIND THE ENTER IS THE COMMAND'S, AS A SIGNAL
+			// (#483, #545), and the runtime delivers it: one read with the answer above,
 			// or one the cooked terminal finds in its queue when it is asked. Not
 			// a queue that may wrap, which asking would spoil.
 			if (runs && typed_line)
@@ -4130,11 +4130,13 @@ namespace {
 
 void event_loop::note_stop_among(tl::vector<leshper::event>& keys, std::size_t from) {
 	const int suspend = _terminal.suspend_key();
+	const int quit = _terminal.quit_key();
 	tl::small_string scratch;
 	for (std::size_t at = from; at < keys.size(); ++at) {
-		if (!is_key(keys[at], suspend, scratch))
+		const bool stops = is_key(keys[at], suspend, scratch);
+		if (!stops && !is_key(keys[at], quit, scratch))
 			continue;
-		runtime::note_stop_key();
+		stops ? runtime::note_stop_key() : runtime::note_quit_key();
 		keys.erase(keys.begin() + static_cast<std::ptrdiff_t>(at));
 		return;
 	}

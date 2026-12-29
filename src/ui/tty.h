@@ -351,6 +351,8 @@ public:
 	// The byte that suspends a command on this terminal - the user's own
 	// `stty susp` - or -1 when none does.
 	[[nodiscard]] int suspend_key() const noexcept;
+	// The same for `stty quit`.
+	[[nodiscard]] int quit_key() const noexcept;
 
 	// `tcsetpgrp(fd, getpgrp())` through `set_foreground_pgrp`, and `take_back`
 	// when another group has it. The read-entry reclaim of fish #9181.

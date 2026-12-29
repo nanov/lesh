@@ -1097,8 +1097,8 @@ void pass_missed_interrupt(const pid_t* children, size_t count) noexcept;
 // Ctrl-C read as a key (the kitty protocol), about to be raised by the shell.
 void note_interrupt_key() noexcept;
 
-// A CTRL-Z TYPED AHEAD (#483), behind the Enter that starts a command: the
-// editor takes VSUSP from the driver, so the shell has to deliver it. Asked for
+// A CTRL-Z OR CTRL-\\ TYPED AHEAD (#483, #545), behind the Enter that starts a command:
+// the editor takes VSUSP and VQUIT from the driver, so the shell has to deliver it. Asked for
 // by the host before the line runs, done by the first keyboard_relay after it -
 // the line's first job with the terminal - and forgotten when the line is over,
 // so it never reaches a later line's job. The job stops before it reads a key.
@@ -1108,8 +1108,9 @@ void note_interrupt_key() noexcept;
 // signals and all, when a cooked terminal is asked how much there is. Linux
 // never does, and the byte stays input there.
 void note_stop_key() noexcept;
+void note_quit_key() noexcept;
 void look_for_stop_key() noexcept;
-// True when one was noted and no job took it.
+// True when a Ctrl-Z was noted and no job took it.
 bool forget_stop_key() noexcept;
 
 // A KEY BETWEEN THE ENTER AND THE JOB (#483). A line typed at the prompt has a

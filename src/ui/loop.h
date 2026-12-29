@@ -1398,7 +1398,7 @@ private:
 	void interrupt_among_keys(leshper::input_instant now);
 	// A SIGINT behind the keys in hand: the pick is over, and they are nobody's.
 	void interrupt_the_pick() noexcept;
-	// Takes the Ctrl-Z out of keys nobody can put back, for the job (#483).
+	// Takes the Ctrl-Z or Ctrl-\\ out of keys nobody can put back, for the job (#483).
 	void note_stop_among(tl::vector<leshper::event>& keys, std::size_t from);
 	void drain_signal_topic(turn_result& result);
 	void drain_watch_topic(std::size_t slot, int polled_fd, turn_result& result);

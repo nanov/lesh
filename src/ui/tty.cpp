@@ -357,6 +357,11 @@ int terminal::suspend_key() const noexcept {
 	return _saved && (_original.c_lflag & ISIG) != 0 && key != _POSIX_VDISABLE ? key : -1;
 }
 
+int terminal::quit_key() const noexcept {
+	const cc_t key = _original.c_cc[VQUIT];
+	return _saved && (_original.c_lflag & ISIG) != 0 && key != _POSIX_VDISABLE ? key : -1;
+}
+
 bool is_dev_tty(int fd) noexcept {
 	struct stat own{};
 	struct stat alias{};
