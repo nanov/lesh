@@ -5367,8 +5367,10 @@ TEST_P(UiPtyJobs, KeysInACommandSubstitutionOfTheLastStage) {
 	shell->type("l\r");
 	ASSERT_TRUE(shell->wait_for("lesh: suspended") && prompt()) << seen();
 	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
-	shell->type("fg\r");
 	EXPECT_TRUE(shell->wait_for("in-l-")) << seen();
+	shell->type("fg\r");
+	// A Ctrl-C before `fg` is read takes the rest of the word with it.
+	ASSERT_TRUE(shell->wait_until_continued()) << seen();
 	shell->type("\x03");
 	EXPECT_TRUE(prompt()) << seen();
 }
