@@ -2653,21 +2653,25 @@ static bool has_assignment_child(const tree& t, node_index command) noexcept {
 }
 
 // Whether a redirection gives the command an input that is no terminal: not
-// `<&0` or `</dev/tty`, which may be one.
+// `<&0` or `</dev/tty`, which may be one, and count beside a file too: under
+// multios both are read (#524).
 bool tree_walking_executor::redirects_input(const tree& t, node_index command) noexcept {
 	const node& self = t[command];
+	bool redirects = false;
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node& r = t[t.child_of(self, i)];
 		if (r.kind == node_kind::here_doc)
-			return true;
+			redirects = true;
 		if (r.kind != node_kind::redirect)
 			continue;
 		const std::string_view op = t.text_of_token(syntax::redirect_operator(t, r));
-		if (op.starts_with('<') && op != "<&" &&
-		    t.text_of(r).find("/dev/") == std::string_view::npos)
-			return true;
+		if (!op.starts_with('<'))
+			continue;
+		if (op == "<&" || t.text_of(r).find("/dev/") != std::string_view::npos)
+			return false;
+		redirects = true;
 	}
-	return false;
+	return redirects;
 }
 
 // zsh's null command: in the zsh and lesh presets, without shnullcmd, a
@@ -8193,6 +8197,7 @@ int tree_walking_executor::run_in_foreground_child(const tree& t, node_index n, 
 		if (run_exit_trap(from_trap))
 			status = from_trap;
 		std::fflush(nullptr);
+		finish_orphan_writers();
 		_exit(status);
 	}
 	place_in_group(pid, pid);

@@ -4474,6 +4474,27 @@ TEST_P(UiPtyJobs, ATerminalAmongTheInputsStopsAndGoesOnWithTheJob) {
 	EXPECT_TRUE(shell->wait_for("st-130")) << seen();
 }
 
+TEST_P(UiPtyJobs, ABuiltinWithATerminalAmongItsInputsStops) {
+	// Its fd 0 is a pipe, but it waits for the terminal all the same.
+	ASSERT_TRUE(run("set -o leshnici")) << seen();
+	std::size_t round = 0;
+	for (const char* command : {"cat <<<$((6 * 7)) </dev/tty", "head -n 5 <<<$((6 * 7)) </dev/tty"}) {
+		++round;
+		shell->type(std::string{command} + "\r");
+		ASSERT_TRUE(shell->wait_for("42\r\n", round)) << command << ": " << seen();
+		shell->type("\x1a");
+		ASSERT_TRUE(shell->wait_for("lesh: suspended", round) && prompt()) << command << ": " << seen();
+		shell->type("fg\r");
+		ASSERT_TRUE(shell->wait_for("[1]  + continued", round)) << command << ": " << seen();
+		// Once as the terminal's echo and once from the command.
+		const std::string word = "word-" + std::to_string(round);
+		shell->type(word + "\r");
+		ASSERT_TRUE(shell->wait_for(word + "\r\n", 2)) << command << ": " << seen();
+		shell->type("\x04");
+		ASSERT_TRUE(shell->wait_until_editing() && prompt()) << command << ": " << seen();
+	}
+}
+
 TEST_P(UiPtyJobs, ARawModeProgramGetsItsModesBack) {
 	// What vim does: raw modes, stopped with them in force, and `fg`.
 	shell->type("/bin/sh -c 'stty raw -echo; kill -STOP $$; stty -a | tr \" ;\" \"\\n\\n\" | "
