@@ -359,6 +359,12 @@ def main() -> int:
     ap.add_argument("--verbose", "-v", action="store_true", help="show diffs for expected failures too")
     ap.add_argument("paths", nargs="*", default=["tests/spec"])
     args = ap.parse_args()
+    # zsh lowers a background job by 5. At nice 20 it cannot, and says so on standard
+    # error: 53 cases failed for `nice -n 10` inside `nice -n 10`.
+    # Not os.nice(0): at 20 that is refused as well.
+    if (nice := os.getpriority(os.PRIO_PROCESS, 0)) > 14:
+        sys.exit(f"spec_run.py: started at nice {nice}, and above 14 zsh may have no room to "
+                 "lower its background jobs by 5; is one `nice` inside another?")
     memory_guard.start()
 
     files: list[Path] = []
