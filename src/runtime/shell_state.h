@@ -2668,7 +2668,8 @@ public:
 	// Whether a `$( )` whose body body_fits_layer accepts runs in a layer of
 	// this process (#331 phase 3). True unless the process was started with
 	// `LESH_SUBSHELL=fork`, the bisect switch for the layer, independent of
-	// LESH_SPAWN (owner decision 4). Read once, in the constructor.
+	// LESH_SPAWN (owner decision 4). Read once, in the constructor. At a prompt it
+	// also makes the last stage of every pipeline a process again (#523).
 	void set_subshells_in_layer(bool v) noexcept { _subshells_in_layer = v; }
 	[[nodiscard]] bool subshells_in_layer() const noexcept { return _subshells_in_layer; }
 
@@ -3045,6 +3046,13 @@ public:
 		// held until end_wait.
 		virtual trap_in_wait run_traps_in_wait() { return trap_in_wait::goes_on; }
 		virtual void end_wait() {}
+		// The last stage of a pipeline at a prompt (#523), which the shell runs:
+		// its pipe is at its end, true when a stage before it had news to look
+		// at; and the terminal, which those stages have, for a read of the
+		// shell's own. False when there is nothing to take.
+		virtual bool stage_input_ended() { return false; }
+		virtual bool take_stage_terminal() { return false; }
+		virtual void give_stage_terminal_back() {}
 		// The elements a subscript with search flags names, as an assignment to it
 		// would find them. False when it was refused, and reported.
 		virtual bool find_subscript(std::string_view name, std::string_view text, int64_t& first,
@@ -3120,6 +3128,16 @@ public:
 	void end_wait() {
 		if (_hook_runner != nullptr)
 			_hook_runner->end_wait();
+	}
+	bool stage_input_ended() {
+		return _hook_runner != nullptr && _hook_runner->stage_input_ended();
+	}
+	bool take_stage_terminal() {
+		return _hook_runner != nullptr && _hook_runner->take_stage_terminal();
+	}
+	void give_stage_terminal_back() {
+		if (_hook_runner != nullptr)
+			_hook_runner->give_stage_terminal_back();
 	}
 	// Runs the hook when it has a function or an array, one flag test when not.
 	// True when the shell is leaving from inside it, with `last_status()` the

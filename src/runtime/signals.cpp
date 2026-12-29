@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
@@ -217,7 +218,52 @@ void cut_waits(bool ends_utility) noexcept {
 	}
 }
 
+// --- the last stage at a prompt (#523) ----------------------------------------
+
+volatile sig_atomic_t g_stage_watch = 0;
+volatile sig_atomic_t g_stage_news = 0;
+
+void note_stage_news() noexcept {
+	// In this order: see take_pending.
+	g_stage_news = 1;
+	g_any_pending = 1;
+	if (g_wait != nullptr) {
+		const int saved = errno;
+		cut_waits(/*ends_utility=*/false);
+		errno = saved;
+	}
+}
+
+stage_watch::stage_watch() noexcept : _outer(g_stage_watch) {
+	static bool filled = false;
+	if (!std::exchange(filled, true))
+		fill_the_handlers_calls();
+	_bit = (g_caught & caught_bit(SIGCHLD)) == 0;
+	g_caught |= caught_bit(SIGCHLD);
+	g_stage_watch = 1;
+	// What ended before the watch began has sent its signal already.
+	g_stage_news = 1;
+	g_any_pending = 1;
+}
+
+void stage_watch::stop() noexcept {
+	if (!std::exchange(_on, false))
+		return;
+	g_stage_watch = _outer;
+	if (_bit)
+		g_caught &= ~caught_bit(SIGCHLD);
+	// The outer stage's may have come meanwhile.
+	g_stage_news = _outer;
+	if (_outer != 0)
+		g_any_pending = 1;
+}
+
+bool take_key_stop() noexcept { return std::exchange(g_key_stop, 0) != 0; }
+bool take_key_quit() noexcept { return std::exchange(g_key_quit, 0) != 0; }
+
 void forget_pending_signals() noexcept {
+	g_stage_watch = 0;
+	g_stage_news = 0;
 	g_hung_up = 0;
 	g_catches_hangup = 0;
 	g_relay_above = 0;
@@ -276,6 +322,8 @@ extern "C" void record_signal(int signo) {
 		g_any_pending = 1;
 		if (signo == SIGINT && g_on_interrupt != nullptr)
 			g_on_interrupt();
+		if (signo == SIGCHLD)
+			stage_child_changed();
 		if (g_prompt_wake >= 0 && ::getpid() == g_wakes_prompt_of) {
 			const int saved = errno;
 			(void)!::write(g_prompt_wake, "", 1);
@@ -449,6 +497,8 @@ void relay_key(int signo, const siginfo_t* info, volatile sig_atomic_t& held) no
 			held = 1;
 			if (signo == SIGTSTP && g_stoppable != nullptr)
 				cut_waits(/*ends_utility=*/false);  // a write goes on
+			if (g_stage_watch != 0)
+				note_stage_news();
 		}
 	}
 	errno = saved;
@@ -1274,6 +1324,8 @@ bool signal_state::take_pending(int& signo) {
 	// AFTER the scan would wipe the summary of a slot the scan had already
 	// passed, and that signal would wait for an unrelated one to be noticed.
 	g_any_pending = 0;
+	if (g_stage_news != 0) [[unlikely]]
+		g_any_pending = 1;  // not a signal to take: look_at_stages'
 	int found = 0;
 	for (int i = 1; i < kMaxSignal; ++i) {
 		if (g_pending[i] == 0)
@@ -1504,6 +1556,35 @@ void goes_on_as_a_job() noexcept {
 }
 
 void went_to_a_job() noexcept { g_utility_ended = SIGTSTP; }
+
+bool process_is_leaving(pid_t pid) noexcept {
+#if defined(__APPLE__)
+	struct kinfo_proc its;
+	return !process_of(pid, its) || its.kp_proc.p_stat == SZOMB ||
+	       (its.kp_proc.p_flag & P_WEXIT) != 0;
+#else
+	// `pid (name) state ppid pgrp session tty tpgid flags`; the name may hold
+	// anything, a `)` too.
+	constexpr unsigned long kExiting = 0x4;  // PF_EXITING
+	char path[32];
+	char text[512];
+	std::snprintf(path, sizeof path, "/proc/%d/stat", static_cast<int>(pid));
+	const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return true;
+	const ssize_t got = ::read(fd, text, sizeof text - 1);
+	::close(fd);
+	if (got <= 0)
+		return true;
+	text[got] = '\0';
+	const char* const after = std::strrchr(text, ')');
+	char state = 0;
+	unsigned long flags = 0;
+	return after != nullptr &&
+	       std::sscanf(after + 1, " %c %*d %*d %*d %*d %*d %lu", &state, &flags) == 2 &&
+	       (state == 'Z' || state == 'X' || (flags & kExiting) != 0);
+#endif
+}
 
 // --- keyboard_relay (#458) ----------------------------------------------------
 

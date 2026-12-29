@@ -39,6 +39,7 @@
 #include <utility>
 #include <algorithm>
 #include <sys/resource.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
@@ -4145,6 +4146,8 @@ wait_answer answer_to_signals(const shell_state& state) {
 	// reports it, and the command goes with it.
 	if (tl::memory_limit::passed()) [[unlikely]]
 		return wait_answer::run;
+	if (g_stage_news != 0) [[unlikely]]
+		return wait_answer::run;  // #523
 	const bool layered = state.layer_depth() != 0;
 	if (signals.pending(SIGINT) && signals.interrupts_command(SIGINT))
 		return wait_answer::interrupted;
@@ -4175,6 +4178,30 @@ byte_read answer_signals(shell_state& state, wait_answer answer) {
 	                                                   : byte_read::left;
 }
 
+// How many bytes of its pipe the last stage at a prompt (#523) may read without
+// asking whether one is there: `| while read l` asked before each byte. A count
+// that is too high, because someone else read them, costs the host its turn while
+// the shell waits in read(2), which a signal cuts all the same.
+class bytes_ahead {
+public:
+	[[nodiscard]] bool take(int fd) noexcept {
+		if (_left == 0 || fd != _fd)
+			return false;
+		--_left;
+		return true;
+	}
+	void count(int fd) noexcept {
+		int there = 0;
+		_left = ::ioctl(fd, FIONREAD, &there) == 0 && there > 1 && ::isatty(fd) == 0 ? there - 1 : 0;
+		_fd = fd;
+	}
+
+private:
+	int _fd = -1;
+	int _left = 0;
+};
+bytes_ahead g_ahead;
+
 [[gnu::noinline]] byte_read read_byte_answering(shell_state& state, int fd, char& c) {
 	for (;;) {
 		if (const byte_read over = answer_signals(state, answer_to_signals(state));
@@ -4183,17 +4210,25 @@ byte_read answer_signals(shell_state& state, wait_answer answer) {
 		interruptible_wait wait{fd};
 		if (answer_to_signals(state) != wait_answer::none)
 			continue;
-		state.cooperation().await_readable(fd);
-		if (wait.cut())
-			continue;
-		if (answer_to_signals(state) != wait_answer::none)
-			continue;
+		if (g_stage_watch == 0 || !g_ahead.take(fd)) {
+			state.cooperation().await_readable(fd);
+			if (wait.cut())
+				continue;
+			if (answer_to_signals(state) != wait_answer::none)
+				continue;
+			if (g_stage_watch != 0)
+				g_ahead.count(fd);
+		}
 		before_blocking();
 		const ssize_t n = ::read(fd, &c, 1);
 		if (n == 1)
 			return byte_read::byte;
-		if (!wait.cut() && (n == 0 || errno != EINTR))
+		if (!wait.cut() && (n == 0 || errno != EINTR)) {
+			// A Ctrl-C ends the pipe before it can be told from its end (#523).
+			if (g_stage_watch != 0 && state.stage_input_ended()) [[unlikely]]
+				continue;
 			return byte_read::end;
+		}
 	}
 }
 } // namespace
@@ -4224,6 +4259,8 @@ byte_read read_some(shell_state& state, int fd, char* into, size_t size, ssize_t
 		const int error = errno;
 		if (got > 0 || (!wait.cut() && (got == 0 || error != EINTR))) {
 			wait.finish();
+			if (got == 0 && g_stage_watch != 0 && state.stage_input_ended()) [[unlikely]]
+				continue;
 			errno = error;
 			return byte_read::byte;
 		}
@@ -5085,6 +5122,7 @@ builtin_result bash_read(shell_state& state, char** argv, bool own_input) {
 			return refuse(o.array, "not an indexed array");
 	}
 	const held_flow held{{}, state};
+	const stage_terminal terminal{state, fd};
 	if (seconds == 0) {  // only asks
 		const byte_read ready = readable_within(state, fd, 0);
 		return {ready == byte_read::byte ? 0 : 1};
@@ -5295,6 +5333,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		}
 	// So is what `-d` waits for, which the terminal would hold back until Enter.
 	const bool own_end = delimiter.front() != '\n';
+	const stage_terminal terminal{state, fd};
 	const echo_off quiet{state, fd, unseen, by_character || own_end};
 	// `-t SECONDS`: nothing arriving in time fails with nothing assigned.
 	if (!parsed.opts.timeout.empty() && read == 0) [[unlikely]] {

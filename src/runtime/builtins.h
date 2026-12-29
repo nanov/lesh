@@ -124,6 +124,26 @@ enum class byte_read { byte, end, interrupted, trapped, left };
 // One read(2) of up to `size` bytes, a signal answered as read_byte does it.
 // `got` is what it returned.
 [[nodiscard]] byte_read read_some(shell_state& state, int fd, char* into, size_t size, ssize_t& got);
+// While the shell reads the terminal itself in the last stage of a pipeline at a
+// prompt (#523): the stages before it have the terminal, and a read of a shell in
+// the background fails. One load anywhere else.
+class stage_terminal {
+public:
+	stage_terminal(shell_state& state, int fd) noexcept : _state(state) {
+		if (g_stage_watch != 0) [[unlikely]]
+			_on = ::isatty(fd) != 0 && state.take_stage_terminal();
+	}
+	~stage_terminal() {
+		if (_on) [[unlikely]]
+			_state.give_stage_terminal_back();
+	}
+	stage_terminal(const stage_terminal&) = delete;
+	stage_terminal& operator=(const stage_terminal&) = delete;
+
+private:
+	shell_state& _state;
+	bool _on = false;
+};
 // For the person at the terminal, wherever standard error goes.
 void write_to_terminal(const shell_state& state, std::string_view text);
 // zsh's question before `rm *` at a prompt; `directory` is what stands before the

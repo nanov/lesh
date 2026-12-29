@@ -21,6 +21,9 @@
 #include <optional>
 #include <string_view>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 namespace lesh::runtime {
 
 namespace {
@@ -559,6 +562,30 @@ void split_elements(std::string_view text, tl::vector<tl::small_string>& out) {
 
 } // namespace
 
+// The editor reads fd 0, which in the last stage of a pipeline is the pipe: the
+// terminal is there while a value is edited (#523).
+class keys_on_stdin {
+public:
+	explicit keys_on_stdin(const shell_state& state) noexcept {
+		if (g_stage_watch == 0 || state.tty_fd() < 0 || ::isatty(STDIN_FILENO) != 0) [[likely]]
+			return;
+		_pipe = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
+		if (_pipe >= 0)
+			(void)::dup2(state.tty_fd(), STDIN_FILENO);
+	}
+	~keys_on_stdin() {
+		if (_pipe < 0)
+			return;
+		(void)::dup2(_pipe, STDIN_FILENO);
+		::close(_pipe);
+	}
+	keys_on_stdin(const keys_on_stdin&) = delete;
+	keys_on_stdin& operator=(const keys_on_stdin&) = delete;
+
+private:
+	int _pipe = -1;
+};
+
 // `vared NAME`: a parameter's value edited as a line.
 builtin_result builtin_vared(shell_state& state, char** argv) {
 	vared_options o;
@@ -577,6 +604,7 @@ builtin_result builtin_vared(shell_state& state, char** argv) {
 		return {1};
 	}
 
+	const stage_terminal terminal{state, state.tty_fd()};
 	parameter_value now;
 	const bool there = state.lookup_value(bare, now);
 	if (!there && !o.create && !element) {
@@ -629,6 +657,7 @@ builtin_result builtin_vared(shell_state& state, char** argv) {
 			report_zsh(kVared, "no such keymap `%s'", o.keymap);
 			return {1};
 		}
+		const keys_on_stdin keys{state};
 		ended = editor->edit_value(text, left, right, keymap, o.eof_ends);
 	}
 	if (ended == editor_console::edited::unavailable) {

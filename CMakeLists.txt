@@ -475,6 +475,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/job_builtins.cpp
 	src/runtime/job_keywords.cpp
 	src/runtime/jobs.cpp
+	src/runtime/last_stage.cpp
 	src/runtime/job_report.cpp
 	src/runtime/job_report.h
 	src/runtime/pattern.cpp

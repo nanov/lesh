@@ -974,7 +974,47 @@ private:
 			return WEXITSTATUS(wait_status);
 		return foreground_job_news(t, n, {&pid, 1}, {&wait_status, 1}, 128 + WTERMSIG(wait_status));
 	}
-	void await_stages(pid_t group, std::span<const pid_t> pids, std::span<int> ended, bool timed);
+	// `now`: what is known of each already, from look_at_stages.
+	void await_stages(pid_t group, std::span<const pid_t> pids, std::span<int> ended, bool timed,
+	                  std::span<const job_phase> now = {});
+	// THE LAST STAGE AT A PROMPT (#523), last_stage.cpp: the shell runs it while
+	// the stages before it are a job of processes with the terminal. The record
+	// lives in run_pipeline's frame, and only for such a stage.
+	struct stage_job {
+		stage_job* outer = nullptr;
+		const syntax::tree* t = nullptr;
+		syntax::node_index n{};
+		pid_t group = 0;
+		std::span<const pid_t> pids;
+		std::span<int> ended;        // the wait statuses
+		std::span<job_phase> now;
+		size_t left = 0;             // how many have not ended
+		uint32_t callbacks = 0;      // _callback_depth when it began
+		int cut_by = 0;              // SIGQUIT or SIGTSTP: what ended the stage
+		int status = 0;              // the stopped job's
+		bool has_terminal = false;   // the shell, for a read of its own
+		bool reclaimed = false;      // no process is left, and the terminal is back
+		bool interrupted = false;    // one of them died of SIGINT
+		bool stop_owed = false;      // a Ctrl-Z that came where nothing can stop
+		bool in_child = false;       // the process that goes on after a Ctrl-Z
+		bool leaves = false;         // and ends with the stage
+	};
+	[[nodiscard]] bool stage_runs_at_prompt(const syntax::tree& t, syntax::node_index stage) const;
+	[[nodiscard]] bool stage_is_plain(const syntax::tree& t, syntax::node_index n) const;
+	[[nodiscard]] bool stage_command_is_plain(const syntax::tree& t, syntax::node_index n) const;
+	int run_last_stage_at_prompt(stage_job& job, syntax::node_index stage, int input_fd);
+	[[gnu::cold, gnu::noinline]] void look_at_stages();
+	void look_at_stage(stage_job& job, size_t which);
+	void note_stage(stage_job& job, size_t which, int wait_status);
+	void suspend_stage(stage_job& job);
+	void return_stage_terminal(stage_job& job) noexcept;
+	bool stage_input_ended() override;
+	bool take_stage_terminal() override;
+	void give_stage_terminal_back() override;
+	enum class line_place : uint8_t { nowhere, at_top, inside };
+	[[nodiscard]] line_place place_in_line(const syntax::tree& t, syntax::node_index n,
+	                                       uint32_t& offset) const;
+	void become_rest() noexcept;
 	// zsh's `time` (#511) reports the processes of the pipeline it stands before,
 	// each with the time it took itself. While one is timed the pipeline's code
 	// says here which stage is over, the first to end first.
@@ -2487,6 +2527,7 @@ private:
 	job_table* _outer_jobs = nullptr;
 	// The command of the shell's input being run, for a stop inside it.
 	const syntax::tree* _line_tree = nullptr;
+	stage_job* _stage_job = nullptr;
 	// The reader a Ctrl-Z may make a job, and the job once it has (#484).
 	struct {
 		stoppable_reader offer;

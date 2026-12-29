@@ -5106,6 +5106,12 @@ void tree_walking_executor::run_pending_traps() {
 		return;  // the common case, kept cheap
 	if (tl::memory_limit::passed()) [[unlikely]]
 		memory_limit_passed();
+	if (g_stage_news != 0) [[unlikely]] {
+		const control_flow before = _flow;
+		look_at_stages();
+		if (_flow != before)
+			return;  // the stage is over, and the rest is for the next boundary
+	}
 	// zsh's DEBUG after the command that set it (#428): see take_debug_set.
 	if (_state.signals().take_debug_set()) [[unlikely]]
 		debug_after_set();
@@ -5234,6 +5240,10 @@ void tree_walking_executor::run_pending_traps() {
 		for (int s = 1; s < kMaxSignal; ++s)
 			if (deferred.test(static_cast<size_t>(s)))
 				_state.signals().defer_pending(s);
+	if (_stage_job != nullptr && _stage_job->stop_owed && _trap_running.none()) [[unlikely]] {
+		_stage_job->stop_owed = false;
+		(void)::kill(-_stage_job->group, SIGTSTP);
+	}
 	if (interrupted_by == 0)
 		return;
 
@@ -9440,6 +9450,13 @@ void tree_walking_executor::reclaim_terminal() noexcept {
 	// SIGTTOU is ignored in the shell for the whole interactive session
 	// (`ignore_background_write_signals`, re-asserted at every read entry), so
 	// this cannot stop the process it is trying to give the terminal back to.
+	//
+	// In the last stage of a pipeline the terminal is the other stages', which a
+	// command of a trap or a hook had it from (#523).
+	if (stage_job* const around = _stage_job;
+	    around != nullptr && around->left != 0 && around->cut_by != SIGTSTP && !around->has_terminal)
+		[[unlikely]]
+		return return_stage_terminal(*around);
 	(void)tcsetpgrp(tty_fd, getpgrp());
 }
 
@@ -14164,12 +14181,17 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// counts. Read once, at launch, from the option the emulation sets: on in
 	// the zsh and lesh presets, off under `emulate sh` and `emulate bash`. Not
 	// for `a | b &`, and not while the shell hands the terminal to its jobs:
-	// there the stages own the terminal while the shell runs, and a command the
-	// stage starts, a Ctrl-Z or a Ctrl-C would each need the shell's part of
-	// the job to be part of the job - which is how bash's lastpipe is gated too.
-	// In sh and bash the stage gets a layer (last_stage_place).
+	// there the stages own the terminal while the shell runs, and only a stage
+	// that starts no process of its own is the shell's (#523, last_stage.cpp).
+	// bash's lastpipe is off there. In sh and bash the stage gets a layer
+	// (last_stage_place).
 	const bool shell_may_run_last = !background && _state.tty_fd() < 0;
+	const bool at_prompt = !background && hands_over_terminal() &&
+	                       stage_runs_at_prompt(t, t.child_of(self, self.children_count - 1));
 	int in_shell_status = -1;  // the last stage's, when the shell ran it
+	tl::arena_array<int> ended{_pool, self.children_count};
+	tl::arena_array<job_phase> known{_pool, at_prompt ? self.children_count : 0};
+	stage_job job{.t = &t, .n = n};
 	keyboard_relay relay;
 	if (!background && hands_over_terminal())
 		relay.begin(_state.signals(), _state.tty_fd());
@@ -14190,6 +14212,28 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 		}
 
 		const node_index stage = t.child_of(self, i);
+		if (is_last && at_prompt) {
+			// The others wait at the line: the terminal is theirs before one of
+			// them runs, and nobody else gives it away once the stage does.
+			(void)::tcsetpgrp(_state.tty_fd(), group);
+			relay.to(group);
+			pass_missed_interrupt(pids.data(), pids.size());
+			line.go();
+			relay.end();
+			for (size_t k = 0; k < pids.size(); ++k) {
+				ended.push(0);
+				known.push(job_phase::running);
+			}
+			job.group = group;
+			job.pids = {pids.data(), pids.size()};
+			job.ended = {ended.data(), ended.size()};
+			job.now = {known.data(), known.size()};
+			job.left = pids.size();
+			in_shell_status = run_last_stage_at_prompt(job, stage, input_fd);
+			if (is_timed(t, n)) [[unlikely]]
+				timed_stage_over(i);
+			break;
+		}
 		if (is_last && shell_may_run_last) {
 			if (const stage_place place = last_stage_place(t, stage);
 			    place == stage_place::shell ||
@@ -14219,8 +14263,16 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			// was still the shell's. `ls | less` pages because of this line.
 			//
 			// Before the dup2s further down: fd 0 is about to become a pipe.
-			line.await(is_last);
-			join_job(group, !background, shell);
+			if (at_prompt) {
+				// In the group first: the shell gives it the terminal (#523).
+				join_job(group, /*foreground=*/false, shell);
+				line.await(false);
+				if (::getppid() != shell)
+					_exit(128 + SIGINT);
+			} else {
+				line.await(is_last);
+				join_job(group, !background, shell);
+			}
 			// A stage is a SUBSHELL ENVIRONMENT, and this is the one place per stage
 			// that is already inside it - after the fork, before anything in the
 			// stage is evaluated. So the traps reset here, exactly as they do for
@@ -14356,9 +14408,11 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	}
 
 	// Only now, so that a key reaches every stage and not the first alone.
-	relay.to(group);
-	pass_missed_interrupt(pids.data(), pids.size());
-	line.go();
+	if (!at_prompt) [[likely]] {
+		relay.to(group);
+		pass_missed_interrupt(pids.data(), pids.size());
+		line.go();
+	}
 
 	// Every member must be waited on or it becomes a zombie. POSIX defines the
 	// pipeline's status as its LAST command's - unless `set -o pipefail`, which
@@ -14384,11 +14438,23 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	int last_wait = 0;
 	int rightmost_failure_wait = 0;
 	tl::arena_array<int> statuses{_pool, pids.size() + 1};
-	tl::arena_array<int> ended{_pool, pids.size()};
-	for (size_t i = 0; i < pids.size(); ++i)
+	for (size_t i = ended.size(); i < pids.size(); ++i)
 		ended.push(0);
+	if (job.in_child || job.cut_by == SIGTSTP) [[unlikely]] {
+		// The job is the shell's to wait for, with `fg`; in its child the others
+		// are nobody's.
+		for (size_t i = 0; i < pids.size(); ++i)
+			statuses.push(job.now[i] == job_phase::ended     ? status_from_wait(ended[i])
+			              : job.now[i] == job_phase::stopped && !job.in_child
+			                  ? 128 + WSTOPSIG(ended[i])
+			                  : 0);
+		statuses.push(in_shell_status);
+		record_pipeline(statuses.data(), static_cast<uint32_t>(statuses.size()), true);
+		return in_shell_status;
+	}
 	if (controlled)
-		await_stages(group, {pids.data(), pids.size()}, {ended.data(), ended.size()}, timed);
+		await_stages(group, {pids.data(), pids.size()}, {ended.data(), ended.size()}, timed,
+		             {known.data(), known.size()});
 	else if (timed) [[unlikely]]
 		await_timed({pids.data(), pids.size()}, {ended.data(), ended.size()});
 	if (timed) [[unlikely]]
@@ -14473,6 +14539,19 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// cat` both members are in the foreground group and both die of SIGINT, so the
 	// deciding member is a killed one and the two candidate rules agree there.
 	note_interrupt_after_handoff(pipefail ? rightmost_failure_wait : last_wait);
+	// `sleep 9 | exit`: the shell leaves after the others, and a Ctrl-C or a
+	// Ctrl-Z meanwhile takes the `exit` back (#523).
+	if (at_prompt && !plain && _exit_called && !hung_up()) [[unlikely]] {
+		int key = 0;
+		for (size_t i = 0; i < pids.size(); ++i)
+			if (known[i] == job_phase::running &&
+			    (WIFSTOPPED(ended[i]) || (WIFSIGNALED(ended[i]) && WTERMSIG(ended[i]) == SIGINT)))
+				key = ended[i];
+		if (key != 0) {
+			_exit_requested = _exit_called = false;
+			note_interrupt_after_handoff(key);
+		}
+	}
 	if (!plain && controlled) [[unlikely]]
 		return foreground_job_news(t, n, {pids.data(), pids.size()}, {ended.data(), ended.size()},
 		                           pipefail ? rightmost_failure : last_status);

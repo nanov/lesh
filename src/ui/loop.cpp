@@ -431,6 +431,8 @@ void signal_hub::deliver(int signo) noexcept {
 		_pending[signo] = 1;
 	}
 	poke();
+	if (signo == SIGCHLD)
+		runtime::stage_child_changed();  // #523: async-signal-safe as well
 
 	// THE CHAIN, and it is last on purpose (#134). Our own work is done and the
 	// wakeup is already in the pipe, so whatever the shell installed before us -

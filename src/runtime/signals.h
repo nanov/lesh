@@ -556,6 +556,42 @@ void went_to_a_job() noexcept;
 // Whether `signo` is one of the four.
 [[nodiscard]] bool ends_a_utility(int signo) noexcept;
 
+// THE SHELL RUNS THE LAST STAGE OF A PIPELINE AT A PROMPT (#523), and the stages
+// before it own the terminal: what a key does to them is what the shell hears of
+// it. While `g_stage_watch` is set, every SIGCHLD - and a Ctrl-Z or Ctrl-\\ that
+// came to the shell itself - leaves `g_stage_news`, sets g_any_pending and cuts the
+// wait the shell is in, as a trapped signal does. The executor looks at the
+// stages from its next boundary or from that wait (look_at_stages).
+extern volatile sig_atomic_t g_stage_watch;
+extern volatile sig_atomic_t g_stage_news;
+// Async-signal-safe.
+void note_stage_news() noexcept;
+// From every SIGCHLD handler: one load when no such stage runs.
+inline void stage_child_changed() noexcept {
+	if (g_stage_watch != 0) [[unlikely]]
+		note_stage_news();
+}
+// For the length of the stage. Nested: a trap's or a hook's pipeline.
+class stage_watch {
+public:
+	stage_watch() noexcept;
+	~stage_watch() { stop(); }
+	stage_watch(const stage_watch&) = delete;
+	stage_watch& operator=(const stage_watch&) = delete;
+	void stop() noexcept;
+
+private:
+	bool _on = true;
+	bool _bit = false;  // of g_caught, SIGCHLD's: waits are to be armed
+	sig_atomic_t _outer;
+};
+// Whether `pid` is on its way out: its descriptors may be closed, and so its
+// pipe at its end, before it can be waited for.
+[[nodiscard]] bool process_is_leaving(pid_t pid) noexcept;
+// A Ctrl-Z or Ctrl-\\ that came to the shell and that no job took: taken.
+[[nodiscard]] bool take_key_stop() noexcept;
+[[nodiscard]] bool take_key_quit() noexcept;
+
 // A WAIT THAT A CAUGHT SIGNAL ENDS WHEREVER IT LANDS (#472). A signal between
 // the last look at the flags and the entry into a blocking call has already run
 // its handler, and there is nothing left to interrupt the call. So the handler

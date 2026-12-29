@@ -535,6 +535,13 @@ public:
 		                  std::chrono::seconds{10});
 	}
 
+	// After `fg`: its notice comes before the SIGCONT, which takes back a SIGTSTP
+	// that came before it, in zsh as well.
+	[[nodiscard]] bool wait_until_none_stopped() {
+		return read_until([&] { return std::ranges::none_of(session_members(_session), is_stopped); },
+		                  std::chrono::seconds{10});
+	}
+
 	// `times` processes of the session run `program`: they are through exec, where
 	// macOS loses a SIGTSTP (see `announced_to_stop`).
 	[[nodiscard]] bool wait_until_running(std::string_view program, std::ptrdiff_t times = 1) {
@@ -4961,6 +4968,272 @@ TEST_P(UiPtyStoppedReader, WhereItMayNotForkItReadsOn) {
 	EXPECT_EQ(contents("two"), "one\ntwo\n");
 }
 
+// --- the last stage of a pipeline is the shell's (#523) ------------------------
+//
+// The stage before it owns the terminal, so a line typed here comes to it: that
+// is how each case moves on. `gate` below is a file the shell's stage waits for.
+
+// Says up-2, takes a line from the terminal and hands it down the pipe.
+constexpr std::string_view kProducer =
+	"/bin/sh -c 'echo up-$((1 + 1)) >&2; read q </dev/tty; echo $q'";
+// The same, and Ctrl-C does nothing to it.
+constexpr std::string_view kDeafProducer =
+	"/bin/sh -c 'trap \"\" INT; echo up-$((1 + 1)) >&2; read q </dev/tty; echo $q'";
+
+TEST_P(UiPtyJobs, TheLastStageKeepsWhatItSets) {
+	ASSERT_TRUE(run("/bin/echo a | read x; echo \"one:$x:$?:$pipestatus:\"")) << seen();
+	EXPECT_TRUE(shell->wait_for("one:a:0:0 0:")) << seen();
+	ASSERT_TRUE(run("/bin/echo b | cat | { read y; z=1 }; echo \"two:$y$z:$pipestatus:\"")) << seen();
+	EXPECT_TRUE(shell->wait_for("two:b1:0 0 0:")) << seen();
+	ASSERT_TRUE(run("print -l 1 2 3 | while read l; do ((n += l)); done; echo three:$n:")) << seen();
+	EXPECT_TRUE(shell->wait_for("three:6:")) << seen();
+	ASSERT_TRUE(run("(exit 3) | v=1; echo \"four:$?:$v:$pipestatus:\"")) << seen();
+	EXPECT_TRUE(shell->wait_for("four:3:1:3:")) << seen();
+	ASSERT_TRUE(run("setopt pipefail; (exit 4) | { w=1 }; echo \"five:$?:$w:\"; unsetopt pipefail"))
+		<< seen();
+	EXPECT_TRUE(shell->wait_for("five:4:1:")) << seen();
+	ASSERT_TRUE(run("! /bin/echo c | read x; echo \"six:$?:$x:\"")) << seen();
+	EXPECT_TRUE(shell->wait_for("six:1:c:")) << seen();
+	// A producer that is a function, and a `return` and a `break` of the stage.
+	ASSERT_TRUE(run("f() { echo p; /bin/echo q }; f | while read l; do r=$r$l; done; echo seven:$r:"))
+		<< seen();
+	EXPECT_TRUE(shell->wait_for("seven:pq:")) << seen();
+	ASSERT_TRUE(run("g() { /bin/echo a | return 7; echo wr$((1 + 1))ong }; g; echo eight:$?:")) << seen();
+	EXPECT_TRUE(shell->wait_for("eight:7:")) << seen();
+	ASSERT_TRUE(run("for i in 1 2 3; do /bin/echo a | break; done; echo nine:$i:")) << seen();
+	EXPECT_TRUE(shell->wait_for("nine:1:")) << seen();
+	ASSERT_TRUE(run("/bin/echo a | cd /; echo ten:$PWD:")) << seen();
+	EXPECT_TRUE(shell->wait_for("ten:/:")) << seen();
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+}
+
+TEST_P(UiPtyJobs, TheLastStageStaysAProcessWhereItIsNotPlain) {
+	// `exec cmd`, unlike zsh: nobody means to close the terminal with a pipeline.
+	ASSERT_TRUE(run("/bin/echo a | exec cat; echo one-$((1 + 1))")) << seen();
+	EXPECT_TRUE(shell->wait_for("one-2")) << seen();
+	ASSERT_TRUE(run("x=0; /bin/echo a | (read x); echo two:$x:")) << seen();
+	EXPECT_TRUE(shell->wait_for("two:0:")) << seen();
+	ASSERT_TRUE(run("/bin/echo a | read x &")) << seen();
+	ASSERT_TRUE(run("wait; echo three:$x:")) << seen();
+	EXPECT_TRUE(shell->wait_for("three:0:")) << seen();
+	// With redirections alone `exec` is the shell's.
+	ASSERT_TRUE(run("/bin/echo a | exec 7>~/there; echo four >&7; exec 7>&-; echo $(<~/there)-4")) << seen();
+	EXPECT_TRUE(shell->wait_for("four-4")) << seen();
+	for (const char* preset : {"bash", "sh"}) {
+		start(preset);
+		ASSERT_TRUE(run("x=0; echo a | read x; echo five:$x:")) << preset << seen();
+		EXPECT_TRUE(shell->wait_for("five:0:")) << preset << seen();
+	}
+}
+
+TEST_P(UiPtyJobs, ControlCEndsTheShellsLastStageAndTheLine) {
+	for (const std::string& stage : {"read x", "{ read x; z=1 }", "while read x; do z=1; done",
+	                                "{ y=kept; while :; do :; done }"}) {
+		const std::size_t up = shell->count_of("up-2") + 1;
+		shell->type(std::string{kProducer} + " | cat | " + stage + "; echo wr$((1 + 1))ong\r");
+		ASSERT_TRUE(shell->wait_until_up(up)) << stage << seen();
+		shell->type("\x03");
+		ASSERT_TRUE(run("echo \"st:$?:$pipestatus:\"")) << stage << seen();
+		ASSERT_TRUE(shell->wait_for("st:130:130 130 130:", up)) << stage << seen();
+	}
+	ASSERT_TRUE(run("echo \"end:$z:$y:\"")) << seen();
+	EXPECT_TRUE(shell->wait_for("end::kept:")) << seen();
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+	// The producer is over, and the terminal the shell's.
+	shell->type("/bin/echo a | { read x; echo in-$((1 + 1)); while :; do :; done }\r");
+	ASSERT_TRUE(shell->wait_for("in-2")) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("echo over:$?:")) << seen();
+	EXPECT_TRUE(shell->wait_for("over:130:")) << seen();
+}
+
+TEST_P(UiPtyJobs, AProducerThatTakesControlCLeavesItsLastLines) {
+	// ping, which prints its sums and leaves with 0.
+	shell->type("/bin/sh -c 'trap \"echo sums; exit 0\" INT; echo up-$((1 + 1)) >&2; "
+	            "while :; do sleep 0.05; done' | while read l; do last=$l; done; echo got:$last:\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("\x03");
+	EXPECT_TRUE(shell->wait_for("got:sums:")) << seen();
+	EXPECT_TRUE(prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, ControlZStopsWhereTheProducerIsDeafToControlC) {
+	// The Ctrl-C comes to nobody who says so; the Ctrl-Z gives the prompt back.
+	for (const std::string& stage : {"{ while [[ ! -e ~/gate ]]; do :; done; read x; echo in:$x: }",
+	                                "while read x; do echo in:$x:; done"}) {
+		const std::size_t up = shell->count_of("up-2") + 1;
+		shell->type(std::string{kDeafProducer} + " | " + stage + "\r");
+		ASSERT_TRUE(shell->wait_until_up(up)) << seen();
+		shell->type("\x03\x1a");
+		ASSERT_TRUE(shell->wait_for("lesh: suspended", up) && prompt()) << seen();
+		ASSERT_TRUE(run(": >~/gate; echo st-$?")) << seen();
+		shell->type("fg\r");
+		ASSERT_TRUE(shell->wait_for("[1]  + continued", up)) << seen();
+		shell->type("late\r");
+		ASSERT_TRUE(shell->wait_for("in:late:", up) && prompt()) << seen();
+		ASSERT_TRUE(run("/bin/rm ~/gate")) << seen();
+	}
+}
+
+TEST_P(UiPtyJobs, AStoppedLastStageGoesOnWithFgAndStopsAgain) {
+	shell->type(std::string{kProducer} + " | { read x; echo in:$x:; read y; echo end:$x:$y: }; echo wr$((1 + 1))ong\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("\x1a");
+	ASSERT_TRUE(shell->wait_for("lesh: suspended") && run("echo st:$?:$x:")) << seen();
+	EXPECT_TRUE(shell->wait_for("st:" + std::to_string(128 + SIGTSTP) + "::")) << seen();
+	ASSERT_TRUE(run("jobs -l | grep -c suspended | sed s/^/stages/")) << seen();
+	EXPECT_TRUE(shell->wait_for("stages2")) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued") && shell->wait_until_none_stopped()) << seen();
+	shell->type("\x1a");
+	ASSERT_TRUE(shell->wait_for("lesh: suspended", 2) && prompt()) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued", 2)) << seen();
+	shell->type("late\r");
+	ASSERT_TRUE(shell->wait_for("in:late:") && shell->wait_for("end:late::") && prompt()) << seen();
+	ASSERT_TRUE(run("jobs | grep -c . | sed s/^/left/")) << seen();
+	EXPECT_TRUE(shell->wait_for("left0")) << seen();
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+}
+
+TEST_P(UiPtyJobs, AComputingLastStageStops) {
+	// The producer over, and alive: what was set before the key stays.
+	for (const std::string& producer : {std::string{"/bin/echo q"}, std::string{kProducer}}) {
+		const std::size_t in = shell->count_of("in-2") + 1;
+		shell->type(producer + " | { v=$((v + 1)); echo in-$((1 + 1)); while [[ ! -e ~/gate ]]; do :; done; "
+		                       "read x; echo end:$v:$x: }\r");
+		ASSERT_TRUE(shell->wait_for("in-2", in)) << seen();
+		if (in == 2)
+			ASSERT_TRUE(shell->wait_until_up()) << seen();
+		shell->type("\x1a");
+		ASSERT_TRUE(shell->wait_for("lesh: suspended", in) && run("echo v:$v:; : >~/gate")) << seen();
+		EXPECT_TRUE(shell->wait_for("v:" + std::to_string(in) + ":")) << seen();
+		shell->type("fg\r");
+		// The first producer may be over: then it has a row of its own.
+		ASSERT_TRUE(shell->wait_for("continued  ", in)) << seen();
+		EXPECT_EQ(shell->count_of("exit 127"), 0u) << seen();
+		if (in == 2)
+			shell->type("q\r");
+		ASSERT_TRUE(shell->wait_for("end:" + std::to_string(in) + ":q:") && prompt()) << seen();
+		ASSERT_TRUE(run("/bin/rm ~/gate")) << seen();
+	}
+}
+
+TEST_P(UiPtyJobs, TheRestOfALoopWaitsForItsStoppedLastStage) {
+	shell->type("for i in 1 2; do " + std::string{kProducer} + " | read x; echo got:$i:$x:; done\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("\x1a");
+	ASSERT_TRUE(shell->wait_for("lesh: suspended") && prompt()) << seen();
+	EXPECT_EQ(shell->count_of("got:1:"), 0u) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued")) << seen();
+	shell->type("one\r");
+	ASSERT_TRUE(shell->wait_for("got:1:one:") && shell->wait_until_up(2)) << seen();
+	shell->type("two\r");
+	EXPECT_TRUE(shell->wait_for("got:2:two:") && prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, TheLastStageReadsTheTerminalBesideALiveProducer) {
+	// What is typed is the read's, and no command: in zsh it is run.
+	shell->type("/bin/sh -c 'echo a; while [ ! -e ~/gate ]; do sleep 0.02; done' | "
+	            "{ read x; echo in-$((1 + 1)); read y </dev/tty; read -k k </dev/tty; : >~/gate }; "
+	            "echo \"got:$x:$y:$k:\"\r");
+	ASSERT_TRUE(shell->wait_for("in-2")) << seen();
+	shell->type("echo wr$((1 + 1))ong\r");
+	shell->type("k");
+	ASSERT_TRUE(shell->wait_for("got:a:echo wr$((1 + 1))ong:k:")) << seen();
+	EXPECT_TRUE(prompt()) << seen();
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+	// The producer wants it as well, and has it when the shell has read.
+	shell->type(std::string{kProducer} + " | { echo in-$((1 + 1)); read y </dev/tty; read x; }; echo two:$x$y:\r");
+	ASSERT_TRUE(shell->wait_until_up() && shell->wait_for("in-2", 2)) << seen();
+	shell->type("l\r");
+	shell->type("l\r");
+	EXPECT_TRUE(shell->wait_for("two:ll:") && prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, VaredAsTheLastStage) {
+	shell->type("v=ab; /bin/echo q | vared -p 'edit>' v; echo got:$v:\r");
+	ASSERT_TRUE(shell->wait_for("edit>", 2)) << seen();
+	shell->type("c\r");
+	EXPECT_TRUE(shell->wait_for("got:abc:") && prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, TrapsDuringTheLastStage) {
+	// Each trap has a pipeline of its own, inside the one it came in.
+	ASSERT_TRUE(run("trap '/bin/echo i | read t; echo int:$t:' INT")) << seen();
+	shell->type(std::string{kProducer} + " | { read x; z=1 }; echo after:$z:\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("\x03");
+	EXPECT_TRUE(shell->wait_for("int:i:") && shell->wait_for("after:1:") && prompt()) << seen();
+	ASSERT_TRUE(run("trap - INT; TRAPINT() { echo fn-$((1 + 1)); return 1 }")) << seen();
+	shell->type(std::string{kProducer} + " | { read x; z=1 }; echo wr$((1 + 1))ong\r");
+	ASSERT_TRUE(shell->wait_until_up(2)) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(shell->wait_for("fn-2") && run("echo st:$?:")) << seen();
+	EXPECT_TRUE(shell->wait_for("st:130:")) << seen();
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+	ASSERT_TRUE(run("unfunction TRAPINT; trap '/bin/echo c | read t; echo chld:$t:' CHLD")) << seen();
+	shell->type("/bin/echo a | " + std::string{kProducer} + " | { read x; z=2 }; echo last:$x:$z:\r");
+	ASSERT_TRUE(shell->wait_until_up(3)) << seen();
+	shell->type("b\r");
+	EXPECT_TRUE(shell->wait_for("chld:c:") && shell->wait_for("last:b:2:")) << seen();
+	EXPECT_TRUE(run("trap - CHLD")) << seen();
+}
+
+TEST_P(UiPtyJobs, AProducerWaitsForTheTerminalATrapHas) {
+	// The trap's pipeline has the terminal when the producer comes to read it, and
+	// goes on only once that has stopped the producer.
+	ASSERT_TRUE(run("trap '[[ ! -s ~/pid || -e ~/on ]] || { /bin/sh -c \": >~/on; until ps -o stat= -p "
+	                "\\$(cat ~/pid) | grep -q T; do sleep 0.02; done; echo c\" | read t; echo chld:$t: }' CHLD"))
+		<< seen();
+	shell->type("/bin/sh -c 'until [ -s ~/pid ]; do sleep 0.02; done' | /bin/sh -c 'echo $$ >~/pid; "
+	            "until [ -e ~/on ]; do sleep 0.02; done; read q </dev/tty; echo $q' | read x; "
+	            "echo last:$x:\r");
+	ASSERT_TRUE(shell->wait_for("chld:c:")) << seen();
+	shell->type("b\r");
+	EXPECT_TRUE(shell->wait_for("last:b:")) << seen();
+	EXPECT_TRUE(run("trap - CHLD")) << seen();
+}
+
+TEST_P(UiPtyJobs, ALastStageInAHookAndInAWidget) {
+	ASSERT_TRUE(run("precmd() { /bin/echo h | read h }")) << seen();
+	ASSERT_TRUE(run("echo hook:$h:")) << seen();
+	EXPECT_TRUE(shell->wait_for("hook:h:")) << seen();
+	ASSERT_TRUE(run("unfunction precmd; w() { /bin/echo w | read w; zle -M widget:$w: }; zle -N w; "
+	                "bindkey '^T' w")) << seen();
+	shell->type("\x14");
+	EXPECT_TRUE(shell->wait_for("widget:w:")) << seen();
+	EXPECT_TRUE(prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, LeavingInTheLastStage) {
+	// After the producers, and not at all when a Ctrl-C comes first.
+	shell->type(std::string{kProducer} + " | exit 3\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("echo st:$?:")) << seen();
+	EXPECT_TRUE(shell->wait_for("st:130:")) << seen();
+	// With a suspended loop in the table `exit` warns once, there too.
+	shell->type(std::string{kProducer} + " | while read x; do :; done\r");
+	ASSERT_TRUE(shell->wait_until_up(2)) << seen();
+	shell->type("\x1a");
+	ASSERT_TRUE(shell->wait_for("lesh: suspended") && prompt()) << seen();
+	shell->type("/bin/echo a | exit 4\r");
+	ASSERT_TRUE(shell->wait_for("you have suspended jobs.")) << seen();
+	shell->type("/bin/echo a | exit 4\r");
+	const std::optional<int> status = shell->reap();
+	ASSERT_TRUE(status.has_value()) << seen();
+	EXPECT_EQ(WIFEXITED(*status) ? WEXITSTATUS(*status) : -1, 4) << seen();
+}
+
+TEST_P(UiPtyJobs, LeshSubshellForkMakesTheLastStageAProcess) {
+	const terminal_env_scope forks{{{"LESH_SUBSHELL", "fork"}}};
+	start();
+	ASSERT_TRUE(run("x=0; /bin/echo a | read x; echo got:$x:")) << seen();
+	EXPECT_TRUE(shell->wait_for("got:0:")) << seen();
+}
+
 // As cat(1), so that a Ctrl-C keeps what was typed.
 TEST_P(UiPtyJobs, CatHandsALineOnBeforeItWaitsForTheNext) {
 	ASSERT_TRUE(prompt()) << seen();
@@ -5852,23 +6125,19 @@ TEST(UiPtyExecution, ControlCDuringAReadWithAnIntTrapRunsItOnceAndTheReadGoesOnI
 	}
 }
 
-TEST(UiPtyExecution, ReadFromAPipeAndFromAFileAreUnchangedInBothModes) {
-	// The two non-tty descriptors the ticket names, and neither reaches an
-	// interactive host at all: the pipeline stage is a forked child, whose
-	// `enter_subshell` put the no-op cooperation back, and the redirected `read`
-	// is a regular file, which is readable the instant it is asked about.
-	//
-	// `echo hi | read y` therefore leaves `$y` UNCHANGED in the parent - POSIX's
-	// subshell rule, and the assertion that this ticket did not accidentally move
-	// the read into the shell process.
+TEST(UiPtyExecution, ReadFromAPipeAndFromAFileInBothModes) {
+	// The two non-tty descriptors the ticket names. The pipe is read by the shell
+	// itself, which runs the last stage (#523) and parks for it as for a terminal;
+	// the redirected `read` is a regular file, which is readable the instant it is
+	// asked about.
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		shell.type("y=kept; echo hi | read y; echo pipe=[$y]-$((1 + 1))\r");
-		EXPECT_TRUE(shell.wait_for("pipe=[kept]-2"))
+		shell.type("y=old; echo hi | read y; echo \"pipe=[$y]\"-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("pipe=[hi]-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 
 		shell.type("printf 'from-a-file\\n' > \"$HOME/in\"; read z < \"$HOME/in\";"

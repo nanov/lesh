@@ -361,19 +361,8 @@ void tree_walking_executor::say_death(const job_table& table, const job& one) {
 // zsh and lesh presets; bash and dash go on in the shell. So does zsh in a
 // `.` script, and after a command of the line's own list.
 bool tree_walking_executor::hold_rest(const tree& t, node_index n, job& one) {
-	if (_line_tree == nullptr || !_state.like_zsh())
-		return false;
-	uint32_t offset = t.span_of(t[n]).offset;
-	bool inside = inside_a_construct(t, n);
-	using kind = shell_state::call_frame::kind;
-	for (const shell_state::call_frame* f = &_state.call_frame_now(); f != nullptr; f = f->outer) {
-		if (f->what == kind::trap || f->what == kind::startup)
-			return false;
-		inside = inside || f->what == kind::function || f->what == kind::eval;
-		if (f->caller != nullptr && f->caller->tree == _line_tree)
-			offset = f->caller->offset;
-	}
-	if (!inside)
+	uint32_t offset = 0;
+	if (place_in_line(t, n, offset) != line_place::inside)
 		return false;
 	int ends[2];
 	if (::pipe(ends) != 0)
@@ -406,10 +395,7 @@ bool tree_walking_executor::hold_rest(const tree& t, node_index n, job& one) {
 		::close(ends[0]);
 		if (got <= 0)
 			_exit(128 + SIGHUP);  // the shell is gone
-		// The line ends with the command it is at, and the child with it.
-		const_cast<tree*>(_line_tree)->end_at_running_command();
-		_input_ended = true;
-		_holds_rest = true;
+		become_rest();
 		one.go = -1;
 		return true;
 	}
@@ -424,6 +410,34 @@ bool tree_walking_executor::hold_rest(const tree& t, node_index n, job& one) {
 	p.pid = pid;
 	one.processes.push_back(std::move(p));
 	return true;
+}
+
+// Where `n` stands in the line typed at the prompt, under zsh's rules for a stop:
+// `nowhere` in a trap, a startup file, or with no line. `offset` is where the line
+// is at.
+auto tree_walking_executor::place_in_line(const tree& t, node_index n, uint32_t& offset) const
+	-> line_place {
+	if (_line_tree == nullptr || !_state.like_zsh())
+		return line_place::nowhere;
+	offset = t.span_of(t[n]).offset;
+	bool inside = inside_a_construct(t, n);
+	using kind = shell_state::call_frame::kind;
+	for (const shell_state::call_frame* f = &_state.call_frame_now(); f != nullptr; f = f->outer) {
+		if (f->what == kind::trap || f->what == kind::startup)
+			return line_place::nowhere;
+		inside = inside || f->what == kind::function || f->what == kind::eval;
+		if (f->caller != nullptr && f->caller->tree == _line_tree)
+			offset = f->caller->offset;
+	}
+	return inside ? line_place::inside : line_place::at_top;
+}
+
+// In a child that goes on with the line: it ends with the command it is at, and
+// the child with it.
+void tree_walking_executor::become_rest() noexcept {
+	const_cast<tree*>(_line_tree)->end_at_running_command();
+	_input_ended = true;
+	_holds_rest = true;
 }
 
 [[noreturn]] void tree_walking_executor::leave_rest(int status) {
@@ -461,11 +475,15 @@ void tree_walking_executor::await_job(job& one) {
 // or ended, whichever says so first: a stage that stopped, wherever it stands,
 // ends the wait once no other stage runs (#161 left the middle one hanging).
 void tree_walking_executor::await_stages(pid_t group, std::span<const pid_t> pids,
-                                         std::span<int> ended, bool timed) {
+                                         std::span<int> ended, bool timed,
+                                         std::span<const job_phase> now) {
 	tl::arena_array<bool> settled{_pool, pids.size()};
-	for (size_t i = 0; i < pids.size(); ++i)
-		settled.push(false);
-	for (size_t left = pids.size(); left > 0;) {
+	size_t left = 0;
+	for (size_t i = 0; i < pids.size(); ++i) {
+		settled.push(!now.empty() && now[i] != job_phase::running);
+		left += settled[i] ? 0 : 1;
+	}
+	while (left > 0) {
 		int status = 0;
 		const pid_t got = reap(-group, WUNTRACED, &status);
 		size_t which = 0;
