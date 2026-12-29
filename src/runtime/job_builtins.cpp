@@ -210,6 +210,49 @@ void tree_walking_executor::forget_job(job_table& table, const job& one, bool wa
 	table.erase(one);
 }
 
+// zsh's go to the terminal, wherever the output of the `&`, `wait` or `fg` goes; bash's
+// to standard error (#537).
+void tree_walking_executor::tell_of_job(std::string_view said) const {
+	const int tty = _state.like_zsh() ? _state.tty_fd() : -1;
+	if (tty < 0) {
+		put(said);
+		return;
+	}
+	std::fflush(stdout);
+	std::fflush(stderr);
+	while (!said.empty()) {
+		const ssize_t wrote = ::write(tty, said.data(), said.size());
+		if (wrote < 0 && errno == EINTR)
+			continue;
+		if (wrote <= 0)
+			return;
+		said.remove_prefix(static_cast<size_t>(wrote));
+	}
+}
+
+// Whether a `&` says `[1] 4242`. zsh: wherever it stands, unless `unsetopt monitor`.
+// bash: with `set +m` too, but not in a `.`, a trap or $PROMPT_COMMAND. dash: never.
+bool tree_walking_executor::tells_of_start() const noexcept {
+	if (!_state.interactive())
+		return false;
+	switch (style_of(_state)) {
+	case job_style::zsh:
+		return _state.forms_process_groups() && _state.opts().job_notices;
+	case job_style::bash:
+		return !_state.in_subshell() && !in_layer() && !_in_prompt_command && _trap_running.none() &&
+		       !_state.in_sourced_file();
+	case job_style::dash:
+		return false;
+	}
+	return false;
+}
+
+// Whether the end of one is told. bash's `set +m` says nothing of it.
+bool tree_walking_executor::tells_of_end() const noexcept {
+	return _state.like_zsh() ? _state.opts().job_notices
+	                         : _state.forms_process_groups() || style_of(_state) != job_style::bash;
+}
+
 void tree_walking_executor::start_job(const tree& t, node_index n, std::span<const pid_t> pids) {
 	job_table& table = jobs_to_add_to();
 	const job_style style = style_of(_state);
@@ -227,8 +270,7 @@ void tree_walking_executor::start_job(const tree& t, node_index n, std::span<con
 		poll_job(*table.current());
 	if (style != job_style::zsh || !_state.in_subshell())  // zsh's subshell has no current job
 		table.started(one, style == job_style::bash);
-	// zsh's and bash's `[1] 4242`; dash says nothing.
-	if (!_state.interactive() || !_state.forms_process_groups() || style == job_style::dash)
+	if (!tells_of_start())
 		return;
 	tl::string said{"["};
 	said.append(tl::decimal{one.number});
@@ -238,7 +280,7 @@ void tree_walking_executor::start_job(const tree& t, node_index n, std::span<con
 		said.append(tl::decimal{pids[i]});
 	}
 	said.push_back('\n');
-	put(said);
+	tell_of_job(said);
 }
 
 void tree_walking_executor::fill_job(job& one, const tree& t, node_index n,
@@ -339,7 +381,7 @@ void tree_walking_executor::job_has_stopped(job_table& table, job& one) {
 		append_directory(said, here.view(), how.home);
 		said.append(")\n");
 	}
-	put(said);
+	tell_of_job(said);
 }
 
 void tree_walking_executor::say_death(const job_table& table, const job& one) {
@@ -358,7 +400,7 @@ void tree_walking_executor::say_death(const job_table& table, const job& one) {
 			return;
 		table.show(said, one, how);
 	}
-	put(said);
+	tell_of_job(said);
 }
 
 // WHAT IS LEFT OF A FUNCTION, A LOOP OR A GROUP when a command in it stops at a
@@ -552,7 +594,7 @@ int tree_walking_executor::continue_job(job_table& table, job& one, bool backgro
 	if (how.style == job_style::zsh) {
 		how.directory = !background && one.directory.view() != here.view();
 		table.show(said, one, how);
-		put(said);
+		tell_of_job(said);
 	} else {
 		if (background) {
 			said.push_back('[');
@@ -1007,10 +1049,15 @@ int tree_walking_executor::wait_for_job(job_table& table, job& one, int& signo,
 			return one.status();
 	}
 	const int status = one.status();
-	if (_state.interactive() && _state.forms_process_groups()) {
+	if (_state.interactive() && _state.forms_process_groups() && tells_of_end()) {
+		// `unsetopt notify`: at the next prompt.
+		if (_state.like_zsh() && !_state.opts().notify) {
+			one.changed = true;
+			return status;
+		}
 		tl::string said;
 		table.show(said, one, line_for_jobs());
-		put(said);
+		tell_of_job(said);
 	}
 	// zsh and dash answer a later `wait` for its pid as well.
 	forget_job(table, one, by_pid);
@@ -1143,7 +1190,8 @@ bool tree_walking_executor::job_news(tl::string& out) {
 			table->stopped(one);
 		const tl::string here = _state.logical_working_directory();
 		how.here = here.view();
-		table->show(out, one, how);
+		if (one.phase() == job_phase::stopped || tells_of_end())
+			table->show(out, one, how);
 		if (one.phase() == job_phase::ended)
 			forget_job(*table, one, /*waited_for=*/false);
 		else

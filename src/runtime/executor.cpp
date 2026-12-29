@@ -4030,7 +4030,9 @@ bool tree_walking_executor::run_named_file(std::string_view path, int& status) {
 			commands.emplace_back(value.scalar);
 	}
 	for (const tl::string& command : commands) {
+		_in_prompt_command = true;
 		(void)run_source(command);
+		_in_prompt_command = false;
 		if (_exit_requested)
 			return;
 		// An aborted one abandoned its own line, not the next one.

@@ -3094,6 +3094,9 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 		const bool was;
 		~monitor_change() {
 			const bool now = state.opts().monitor;
+			if (state.like_zsh() && state.interactive() &&
+			    (now != was || (!state.opts().job_notices && names_monitor(argv + 1)))) [[unlikely]]
+				state.mutable_opts().job_notices = now;
 			if (now == was && (!now || state.forms_process_groups())) [[likely]]
 				return;
 			if (state.like_zsh()) {

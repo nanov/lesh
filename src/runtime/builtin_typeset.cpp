@@ -2245,8 +2245,11 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 	}
 	if (refuses_change(state, plain, plain_enable))
 		return option_change::refused;
-	if (state_option_named(plain) != state_option::none)
+	if (const state_option which = state_option_named(plain); which != state_option::none) {
+		if (which == state_option::monitor && state.interactive())
+			state.mutable_opts().job_notices = plain_enable;
 		return option_change::applied;
+	}
 	if (apply_lesh_option(state.mutable_opts(), name, enable))
 		return option_change::applied;
 	int row = zsh_option_row(name);

@@ -4741,6 +4741,61 @@ TEST_P(UiPtyJobs, ASubshellIsOneJob) {
 	EXPECT_TRUE(prompt()) << seen();
 }
 
+// zsh's notices go to the terminal, wherever the `&` stands and whatever is
+// redirected around it; `notify` off keeps the end for the next prompt, and `monitor`
+// off keeps both to itself (#537).
+TEST_P(UiPtyJobs, TheNoticesOfABackgroundJobGoToTheTerminal) {
+	std::size_t starts = 0;
+	std::size_t ends = 0;
+	const auto told = [&](std::string_view line, std::size_t more) {
+		ASSERT_TRUE(run(std::string{line})) << seen();
+		starts += more;
+		ends += more;
+		EXPECT_TRUE(until([&] { return shell->count_of("done       /bin/sleep .01") >= ends; }))
+			<< line << seen();
+		EXPECT_EQ(shell->count_of("done       /bin/sleep .01"), ends) << line << seen();
+		EXPECT_EQ(shell->count_of("\n[1] "), starts) << line << seen();
+	};
+	told("{ /bin/sleep .01 & wait } >~/out 2>&1", 1);
+	told("f() { /bin/sleep .01 & wait }; f 2>>~/out", 1);
+	ASSERT_TRUE(run("[[ -s ~/out ]] || echo empty-$((1 + 1))")) << seen();
+	EXPECT_TRUE(shell->wait_for("empty-2")) << seen();
+	told("unsetopt monitor; { /bin/sleep .01 & wait }; setopt monitor", 0);
+	told("g() { setopt localoptions nomonitor; /bin/sleep .01 & wait }; g", 0);
+	told("set +m; /bin/sleep .01 & wait; set -m", 0);
+	ASSERT_TRUE(run("unsetopt notify")) << seen();
+	shell->type("{ /bin/sleep .01 & wait }; echo before-$((1 + 1))\r");
+	ASSERT_TRUE(prompt()) << seen();
+	const std::string text = seen();
+	EXPECT_LT(text.rfind("before-2"), text.rfind("done       /bin/sleep .01")) << text;
+}
+
+// bash's `[1] 4242` goes to standard error, with `set +m` as well, and is not said in
+// a `.`, a trap and $PROMPT_COMMAND.
+TEST_P(UiPtyJobs, WhereBashSaysThatAJobBegan) {
+	ASSERT_TRUE(run("emulate bash; PS1='lesh-test>'; cd ~")) << seen();
+	// `[1] 4242`, and neither `[1]+  Done` nor what a line typed holds.
+	const auto told = [&] {
+		const std::string text = seen();
+		std::size_t count = 0;
+		for (std::size_t at = 0; (at = text.find("[1] ", at)) != std::string::npos; at += 4)
+			count += text[at + 4] >= '0' && text[at + 4] <= '9' ? 1 : 0;
+		return count;
+	};
+	const auto starts = [&](std::string_view line, std::size_t more) {
+		const std::size_t before = told();
+		ASSERT_TRUE(run(std::string{line})) << seen();
+		EXPECT_EQ(told() - before, more) << line << seen();
+	};
+	starts("{ /bin/sleep .01 & wait; } 2>out; grep -c '^.1. [0-9]' out | sed 's/^/told-/'", 0);
+	EXPECT_TRUE(shell->wait_for("told-1")) << seen();
+	starts("echo '/bin/sleep .01 &' >dot; . ./dot; wait", 0);
+	starts("trap '/bin/sleep .01 &' USR1; kill -USR1 $$; wait", 0);
+	starts("eval '/bin/sleep .01 &'; wait", 1);
+	starts("set +m; /bin/sleep .01 & wait; set -m", 1);
+	starts("PROMPT_COMMAND='/bin/sleep .01 &'", 0);
+}
+
 TEST_P(UiPtyJobs, TheBashAndShPresetsSayItTheirWay) {
 	ASSERT_TRUE(run("emulate bash; PS1='lesh-test>'")) << seen();
 	shell->type(announced_to_stop("sleep 1000") + "\r");

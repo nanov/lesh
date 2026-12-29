@@ -230,6 +230,9 @@ public:
 	bool job_news(tl::string& out);
 	// Whether a job did something `job_news` has not told of.
 	[[nodiscard]] bool has_job_news();
+	void tell_of_job(std::string_view said) const;
+	[[nodiscard]] bool tells_of_start() const noexcept;
+	[[nodiscard]] bool tells_of_end() const noexcept;
 	// Whether running or stopped jobs keep the first `exit` from leaving, which
 	// is said in the preset's words.
 	bool jobs_object();
@@ -2409,6 +2412,7 @@ private:
 	// Set with `_exit_requested` by the `exit` builtin itself, so an always
 	// block can tell an exit from an error (run_try_always).
 	bool _exit_called = false;
+	bool _in_prompt_command = false;
 	bool _skips_exit_trap = false;  // see zsh_expansion_failed
 	// The depth of the call a `return` ended last, for run_exit_trap.
 	int _returned_depth = -1;

@@ -82,3 +82,10 @@ sleep 9 & kill %1000000001; echo $?; jobs %1; kill %1
 
 --- the name in a complaint keeps its question mark
 f() { kill %?bar; wait %?bar; kill %foo; jobs %?bar; echo $?; }; f 2>&1
+
+--- a job in a function, a group or a loop has the first free number [divergence: zsh counts the command around it, so that the job is 2 there and %1 names nothing (#537)]
+f() { sleep 9 & jobs; kill %1; wait $!; echo $?; }; f; { sleep 8 & jobs; }; kill %1
+=== expect
+[1]  + running    sleep 9
+143
+[1]  + running    sleep 8

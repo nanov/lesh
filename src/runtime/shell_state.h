@@ -1765,6 +1765,9 @@ public:
 		bool no_glob = false;         // -f
 		bool hash_all = false;        // -h, inert
 		bool monitor = false;         // -m, inert
+		// Off after `unsetopt monitor` at a zsh prompt, whose job control stays:
+		// nothing is said of a `&` and of its end (#537).
+		bool job_notices = true;
 		bool no_exec = false;         // -n
 		bool error_on_unset = false;  // -u
 		bool verbose = false;         // -v
