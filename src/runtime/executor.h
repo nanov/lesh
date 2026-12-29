@@ -4,6 +4,7 @@
 #include "substrate/process_room.h"
 #include "substrate/stack_room.h"
 #include "substrate/unwind_canary.h"
+#include "leshtl/clock.h"
 #include "leshtl/heap.h"
 #include "runtime/expander.h"
 #include "runtime/history_expand.h"
@@ -169,6 +170,8 @@ void append_traced_pattern(tl::string& to, std::string_view pattern, bool zsh);
 
 // Whether this child has not ended. Reaps nothing.
 [[nodiscard]] bool still_running(pid_t pid, int until = WEXITED) noexcept;
+// A descriptor that poll finds readable once one of `pids` has exited, or -1.
+[[nodiscard]] int exit_descriptor(std::span<const pid_t> pids) noexcept;
 
 // How many jobs run and how many have stopped.
 struct job_count {
@@ -954,6 +957,7 @@ private:
 	void job_has_stopped(job_table& table, job& one);
 	void say_death(const job_table& table, const job& one);
 	bool hold_rest(const syntax::tree& t, syntax::node_index n, job& one);
+	bool fork_rest(job& one, bool of_stage, bool leaves);
 	[[noreturn, gnu::cold]] void leave_rest(int status);
 	void await_job(job& one);
 	int continue_job(job_table& table, job& one, bool background);
@@ -992,10 +996,9 @@ private:
 		uint32_t callbacks = 0;      // _callback_depth when it began
 		int cut_by = 0;              // SIGQUIT or SIGTSTP: what ended the stage
 		int status = 0;              // the stopped job's
-		bool has_terminal = false;   // the shell, for a read of its own
 		bool reclaimed = false;      // no process is left, and the terminal is back
 		bool interrupted = false;    // one of them died of SIGINT
-		bool stop_owed = false;      // a Ctrl-Z that came where nothing can stop
+		tl::steady_clock::time_point noted{};  // when a Ctrl-C was, for all of them
 		bool in_child = false;       // the process that goes on after a Ctrl-Z
 		bool leaves = false;         // and ends with the stage
 	};
@@ -1006,7 +1009,37 @@ private:
 	[[gnu::cold, gnu::noinline]] void look_at_stages();
 	void look_at_stage(stage_job& job, size_t which);
 	void note_stage(stage_job& job, size_t which, int wait_status);
-	void suspend_stage(stage_job& job);
+	// Such stages nest, in a loop or a trap. Those with a process left share one
+	// group, which has the terminal: null and 0 when there is none.
+	[[nodiscard]] stage_job* live_stage() const noexcept {
+		for (stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
+			if (at->cut_by != SIGTSTP && at->left != 0)
+				return at;
+		return nullptr;
+	}
+	[[nodiscard]] pid_t stage_group() const noexcept {
+		const stage_job* const live = live_stage();
+		return live != nullptr ? live->group : 0;
+	}
+	[[nodiscard]] bool in_the_stage() const noexcept;
+	[[nodiscard]] bool stage_can_stop() const noexcept;
+	// Before a fork for the foreground: the group the child is to join. 0 outside
+	// such a stage.
+	[[nodiscard]] pid_t join_stage() noexcept {
+		return _stage_job != nullptr ? stage_group() : 0;
+	}
+	[[gnu::cold, gnu::noinline]] pid_t reap_in_stage(pid_t pid, int flags, int* status) noexcept;
+	int look_at_producers() noexcept;
+	void stop_later(pid_t group) noexcept;
+	void pay_owed_stop() noexcept;
+	void interrupt_noted() noexcept;
+	void suspend_stage();
+	int suspend_stage_in_program(const syntax::tree& t, syntax::node_index n,
+	                             std::span<const pid_t> pids, std::span<const int> ended);
+	void goes_on_in_child(bool leaves) noexcept;
+	void cut_stages() noexcept;
+	int stopped_with_stages(job_table& table, job& one);
+	const stage_job* add_producers(job& one, const stage_job* at);
 	void return_stage_terminal(stage_job& job) noexcept;
 	bool stage_input_ended() override;
 	bool take_stage_terminal() override;
@@ -1816,6 +1849,11 @@ private:
 	// site's - `WUNTRACED` is a property of a wait that Ctrl-Z can reach, and only
 	// two of the seven are.
 	pid_t reap(pid_t pid, int flags, int* status) noexcept {
+		if (_stage_job != nullptr && pid > 0 && (flags & WNOHANG) == 0) [[unlikely]]
+			return reap_in_stage(pid, flags, status);
+		return reap_now(pid, flags, status);
+	}
+	pid_t reap_now(pid_t pid, int flags, int* status) noexcept {
 		for (;;) {
 			// A hang-up that came before the wait interrupts nothing.
 			const bool leaving = hung_up() && (flags & WNOHANG) == 0;
@@ -2556,6 +2594,8 @@ private:
 	// The command of the shell's input being run, for a stop inside it.
 	const syntax::tree* _line_tree = nullptr;
 	stage_job* _stage_job = nullptr;
+	bool _stage_terminal_taken = false;  // by the shell, for a read of its own
+	bool _stage_stop_owed = false;       // a Ctrl-Z that came where nothing can stop
 	// The reader a Ctrl-Z may make a job, and the job once it has (#484).
 	struct {
 		stoppable_reader offer;
@@ -2571,7 +2611,11 @@ private:
 	class callback_scope {
 	public:
 		explicit callback_scope(tree_walking_executor& ex) noexcept : _ex(ex) { ++_ex._callback_depth; }
-		~callback_scope() { --_ex._callback_depth; }
+		~callback_scope() {
+			--_ex._callback_depth;
+			if (_ex._stage_stop_owed) [[unlikely]]
+				note_stage_news();
+		}
 		callback_scope(const callback_scope&) = delete;
 		callback_scope& operator=(const callback_scope&) = delete;
 

@@ -180,7 +180,7 @@ void tree_walking_executor::go_on_with_rest(job& one) noexcept {
 	if (one.go < 0)
 		return;
 	for (const job_process& p : one.processes)
-		if (p.pid != one.rest && p.now != job_phase::ended)
+		if (p.pid != one.rest && !p.beside && p.now != job_phase::ended)
 			return;
 	if (one.process(one.rest)->now == job_phase::running) {
 		const char go = 'g';
@@ -189,8 +189,9 @@ void tree_walking_executor::go_on_with_rest(job& one) noexcept {
 	}
 	::close(std::exchange(one.go, -1));
 	::close(std::exchange(one.go_reader, -1));
-	tl::erase_if(one.processes, [&one](const job_process& p) { return p.pid != one.rest; });
-	one.processes[0].text = std::move(one.whole);
+	tl::erase_if(one.processes,
+	             [&one](const job_process& p) { return p.pid != one.rest && !p.beside; });
+	one.process(one.rest)->text = std::move(one.whole);
 }
 
 // Outside a prompt, which has yet to tell of them.
@@ -288,6 +289,8 @@ int tree_walking_executor::foreground_job_news(const tree& t, node_index n,
 		say_death(table, one);
 		return status;
 	}
+	if (_stage_job != nullptr && in_the_stage()) [[unlikely]]
+		return suspend_stage_in_program(t, n, pids, ended);
 	job_table& table = jobs_to_add_to();
 	job& one = table.add(style_of(_state) != job_style::bash);
 	fill_job(one, t, n, pids);
@@ -371,8 +374,19 @@ bool tree_walking_executor::hold_rest(const tree& t, node_index n, job& one) {
 	// The rest has gone with a job already (#523).
 	if (_abandoned_with.has_value()) [[unlikely]]
 		return false;
-	if (place_in_line(t, n, offset) != line_place::inside)
+	if (place_in_line(t, n, offset) != line_place::inside || !fork_rest(one, false, false))
 		return false;
+	if (one.go < 0)
+		return true;
+	syntax::deparse_job(one.whole, *_line_tree, running_command(*_line_tree, offset));
+	// A function's name says more than the command inside it.
+	one.named_whole = _function_depth > 0;
+	return true;
+}
+
+// `of_stage`: of a pipeline's last stage. `leaves`: the child ends with that and
+// not with the line.
+bool tree_walking_executor::fork_rest(job& one, bool of_stage, bool leaves) {
 	int ends[2];
 	if (::pipe(ends) != 0)
 		return false;
@@ -393,10 +407,11 @@ bool tree_walking_executor::hold_rest(const tree& t, node_index n, job& one) {
 	if (pid == 0) {
 		::close(ends[1]);
 		join_job(one.group, /*foreground=*/false, 0);
-		_state.enter_subshell();
+		_state.enter_subshell(/*pipeline_stage=*/of_stage);
 		drop_unhanded_process_subs();
 		_exit_trap_ran = false;
 		(void)own_jobs();
+		goes_on_in_child(of_stage && leaves);
 		char go = 0;
 		ssize_t got = 0;
 		while ((got = ::read(ends[0], &go, 1)) < 0 && errno == EINTR) {
@@ -404,7 +419,8 @@ bool tree_walking_executor::hold_rest(const tree& t, node_index n, job& one) {
 		::close(ends[0]);
 		if (got <= 0)
 			_exit(128 + SIGHUP);  // the shell is gone
-		become_rest();
+		if (!leaves)
+			become_rest();
 		one.go = -1;
 		return true;
 	}
@@ -412,9 +428,6 @@ bool tree_walking_executor::hold_rest(const tree& t, node_index n, job& one) {
 	one.go_reader = ends[0];
 	one.go = ends[1];
 	one.rest = pid;
-	syntax::deparse_job(one.whole, *_line_tree, running_command(*_line_tree, offset));
-	// A function's name says more than the command inside it.
-	one.named_whole = _function_depth > 0;
 	job_process p;
 	p.pid = pid;
 	one.processes.push_back(std::move(p));

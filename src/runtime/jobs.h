@@ -29,6 +29,9 @@ struct job_process {
 	pid_t pid = 0;
 	job_phase now = job_phase::running;
 	int status = 0;  // the wait status, of a stop or of the end
+	// A producer of the pipeline whose last stage the job's rest is: that does
+	// not wait for it (#523).
+	bool beside = false;
 	tl::string text;
 };
 

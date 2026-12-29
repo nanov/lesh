@@ -19,15 +19,22 @@
 //     and `bg` find what they would have found had the stage been a process all
 //     along. The shell keeps the variables as they were and abandons the line.
 //
+//   - A PROGRAM the stage starts, and a `( )`, joins the group while one of its
+//     processes is left, as in zsh, and all of them are one job: a key comes to
+//     the program and to them. Stopped with it, they are one entry of `jobs`, and
+//     what is left of the stage and of the line waits in a child for the program
+//     alone (suspend_stage_in_program): the others may be waiting for the stage to
+//     read.
+//
 // Whether the shell runs a stage is decided before anything forks
-// (stage_runs_at_prompt): one that starts no process and runs no code but its
-// own - builtins, assignments and the constructs around them. Any other is a
-// process, as every stage was before.
+// (stage_runs_at_prompt).
 
 #include "runtime/executor.h"
 
 #include "runtime/builtins.h"
+#include "runtime/jobs.h"
 #include "runtime/signals.h"
+#include "syntax/deparse.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -48,6 +55,13 @@ using syntax::tree;
 
 // What a wait answers for a child the kernel no longer knows.
 constexpr int kNoChild = 127 << 8;
+// What came to two processes within it was one key.
+constexpr auto kOneKey = std::chrono::seconds{keyboard_relay::kHandoffBound};
+// How long a producer may take to die of a key. Known to have died later than this
+// after a program joined its group, it had a key the program had too. Within it a
+// key typed after the join comes to the program twice: to many the second Ctrl-C
+// means "at once", so it is short.
+constexpr auto kDying = std::chrono::milliseconds{50};
 constexpr auto kPromptSubst = static_cast<size_t>(zsh_opt::row("promptsubst"));
 
 // The builtins that start no process, run no code and leave the jobs alone.
@@ -149,7 +163,7 @@ static_assert(std::is_sorted(std::begin(kPlain), std::end(kPlain)));
 // A simple command first, by its name: that is what `a | b` of two programs is,
 // and all it pays.
 bool tree_walking_executor::stage_runs_at_prompt(const tree& t, node_index stage) const {
-	if (!stage_is_plain(t, stage) || !_state.like_zsh() ||
+	if (!last_stage_in_shell(t, stage) || !stage_is_plain(t, stage) || !_state.like_zsh() ||
 	    !_state.opts().on(zsh_opt::opt::lastpipe))
 		return false;
 	// LESH_SUBSHELL=fork: the stage is a process again.
@@ -161,13 +175,10 @@ bool tree_walking_executor::stage_runs_at_prompt(const tree& t, node_index stage
 	       !reads_more_than_the_pipe(t, stage);
 }
 
-// WHAT THE TEXT DOES NOT SHOW may still run a program in the stage: a value that is
+// WHAT THE TEXT DOES NOT SHOW may still run a `$( )` in the stage: a value that is
 // a glob with code (`${~x}`), an array subscript with one, a trap's commands. It
-// runs as in any command of the shell. A `$( )` has the terminal for its length
-// (stage_lease), and a program its own group and the terminal: both can read it, and
-// a Ctrl-C ends the stage and the producers with 130. A Ctrl-Z in a `$( )` is
-// answered when that is over, as a prompt's `$( )` never stops. One in a program
-// stops the program with the rest of the line, and the producers as a second job.
+// has the terminal for its length (stage_lease). A Ctrl-Z in it is answered when it
+// is over, as a prompt's `$( )` never stops.
 bool tree_walking_executor::stage_is_plain(const tree& t, node_index n) const {
 	const node& self = t[n];
 	const bool calls = (_state.recorded_mode() & arith_calls) != 0;
@@ -198,6 +209,7 @@ bool tree_walking_executor::stage_is_plain(const tree& t, node_index n) const {
 		case node_kind::case_clause:
 		case node_kind::case_item:
 		case node_kind::brace_group:
+		case node_kind::subshell:
 		case node_kind::try_always:
 		case node_kind::conditional:
 		case node_kind::cond_unary:
@@ -254,9 +266,13 @@ bool tree_walking_executor::stage_command_is_plain(const tree& t, node_index n) 
 			where = at::no_words;
 			continue;
 		}
+		const builtin_lookup found = find_builtin(_state, name);
+		if (found.kind == builtin_kind::none && !found.extension) {
+			where = at::words;  // a program, in the producers' group
+			continue;
+		}
 		if (!std::ranges::binary_search(kPlain, name))
 			return false;
-		const builtin_lookup found = find_builtin(_state, name);
 		if (found.kind == builtin_kind::none || found.extension)
 			return false;
 		// They run the chpwd hook.
@@ -287,6 +303,8 @@ int tree_walking_executor::run_last_stage_at_prompt(stage_job& job, node_index s
 		status = run_last_stage_in_shell(*job.t, stage, input_fd, stage_place::shell);
 	}
 	_stage_job = job.outer;
+	if (_stage_job == nullptr)
+		_stage_stop_owed = false;
 	if (job.in_child) {
 		if (job.leaves)
 			leave_rest(status);
@@ -314,10 +332,6 @@ int tree_walking_executor::run_last_stage_at_prompt(stage_job& job, node_index s
 		if (!job.interrupted && job.left != 0)
 			(void)::kill(-job.group, SIGINT);
 	}
-	// A program of the stage stopped, a job of its own: the prompt does not wait
-	// for the producers, which stop as well.
-	if (_flow == control_flow::interrupted && _abandoned_with == 128 + SIGTSTP && job.left != 0)
-		(void)::kill(-job.group, SIGTSTP);
 	return status;
 }
 
@@ -346,77 +360,272 @@ void tree_walking_executor::look_at_stage(stage_job& job, size_t which) {
 		note_stage(job, which, got > 0 ? status : kNoChild);
 		// It wanted the terminal while the shell had it, and has it now.
 		if (job.now[which] == job_phase::stopped && stopped_by_the_terminal(status) &&
-		    !job.has_terminal && ::tcgetpgrp(_state.tty_fd()) == job.group) {
+		    !_stage_terminal_taken && ::tcgetpgrp(_state.tty_fd()) == job.group) {
 			job.now[which] = job_phase::running;
 			(void)::kill(-job.group, SIGCONT);
 		}
 	}
 }
 
+// Whether the shell is in the commands of the innermost stage itself: not in a
+// trap's, a hook's or a `$( )`'s.
+bool tree_walking_executor::in_the_stage() const noexcept {
+	return _stage_job != nullptr && !_stage_job->in_child && _stage_job->cut_by == 0 &&
+	       _stage_job->callbacks == _callback_depth && _trap_running.none() && !in_layer() &&
+	       _capture_layers == 0;
+}
+
+// And, for a Ctrl-Z, in those of every stage whose producers it stops.
+bool tree_walking_executor::stage_can_stop() const noexcept {
+	if (!in_the_stage())
+		return false;
+	for (const stage_job* at = _stage_job->outer; at != nullptr && !at->in_child; at = at->outer)
+		if (at->left != 0 && at->callbacks != _callback_depth)
+			return false;
+	return true;
+}
+
+// The Ctrl-Z came where nothing can stop, as in a prompt's `$( )`: the others go
+// on, and it is answered as soon as the stage's own commands do.
+void tree_walking_executor::stop_later(pid_t group) noexcept {
+	_stage_stop_owed = true;
+	(void)::kill(-group, SIGCONT);
+}
+
+void tree_walking_executor::pay_owed_stop() noexcept {
+	if (!stage_can_stop())
+		return;
+	_stage_stop_owed = false;
+	if (const pid_t group = stage_group(); group != 0) {
+		(void)::kill(-group, SIGTSTP);
+		return;
+	}
+	g_key_stop = 1;
+	note_stage_news();
+}
+
+void tree_walking_executor::interrupt_noted() noexcept {
+	const auto now = tl::steady_clock::now();
+	for (stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
+		at->noted = now;
+}
+
 // What became of the other stages, and what that means for the shell's own.
 void tree_walking_executor::look_at_stages() {
 	g_stage_news = 0;
-	for (stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
-		// Once it has stopped, the job table waits for them.
-		for (size_t i = 0; at->cut_by != SIGTSTP && i < at->pids.size(); ++i)
-			look_at_stage(*at, i);
+	(void)look_at_producers();
 	if (_stage_job == nullptr || _stage_job->in_child || _stage_job->cut_by != 0)
 		return;
 	stage_job& job = *_stage_job;
-	if (job.left == 0 && !std::exchange(job.reclaimed, true))
-		reclaim_terminal();
-
+	bool over = false;
 	bool interrupted = false;
 	bool quit = take_key_quit();
 	bool running = false;
-	for (size_t i = 0; i < job.pids.size(); ++i) {
-		const int ended = job.ended[i];
-		if (job.now[i] == job_phase::ended && WIFSIGNALED(ended)) {
-			interrupted = interrupted || WTERMSIG(ended) == SIGINT;
-			quit = quit || WTERMSIG(ended) == SIGQUIT;
+	const auto now = tl::steady_clock::now();
+	for (stage_job* at = &job; at != nullptr && !at->in_child; at = at->outer) {
+		over = (at->left == 0 && !std::exchange(at->reclaimed, true)) || over;
+		bool key = false;
+		for (size_t i = 0; i < at->pids.size(); ++i) {
+			const int ended = at->ended[i];
+			if (at->now[i] == job_phase::ended && WIFSIGNALED(ended)) {
+				key = key || WTERMSIG(ended) == SIGINT;
+				quit = quit || WTERMSIG(ended) == SIGQUIT;
+			}
+			running = running || at->now[i] == job_phase::running ||
+			          (at->now[i] == job_phase::stopped && stopped_by_the_terminal(ended));
 		}
-		running = running || job.now[i] == job_phase::running ||
-		          (job.now[i] == job_phase::stopped && stopped_by_the_terminal(ended));
+		// Once, however many of them it killed, and the program beside them.
+		if (key && !std::exchange(at->interrupted, true))
+			interrupted = interrupted || now - at->noted > kOneKey;
 	}
-	// Once, however many of them it killed.
-	if (interrupted && !std::exchange(job.interrupted, true))
+	if (over)
+		reclaim_terminal();
+	if (interrupted) {
+		interrupt_noted();
 		note_interrupt_after_handoff(SIGINT);
+	}
 
-	// Not inside a trap's commands or a hook's: they are not the stage.
-	const bool in_the_stage = _trap_running.none() && !in_layer() && _capture_layers == 0 &&
-	                          _callback_depth == job.callbacks;
-	if (quit && in_the_stage && !interrupted &&
+	const pid_t group = stage_group();
+	if (quit && !interrupted && in_the_stage() &&
 	    _state.signals().disposition_of(SIGQUIT) != disposition::handler) {
 		job.cut_by = SIGQUIT;
 		_flow = control_flow::interrupted;
 		return;
 	}
 	const bool key = take_key_stop();
-	if (job.left != 0 && (running || key)) {
+	if (group != 0 && (running || key)) {
 		// The shell had the terminal, and the key: they stop first.
 		if (key)
-			(void)::kill(-job.group, SIGTSTP);
+			(void)::kill(-group, SIGTSTP);
 		return;
 	}
-	if (job.left == 0 && !key)
+	if (group == 0 && !key)
 		return;
-	if (in_the_stage)
-		return suspend_stage(job);
-	if (job.left == 0) {
+	if (stage_can_stop())
+		return suspend_stage();
+	if (group == 0)
 		g_key_stop = 1;  // the next job's
-		return;
-	}
-	job.stop_owed = true;
-	(void)::kill(-job.group, SIGCONT);
+	else
+		stop_later(group);
 }
 
-void tree_walking_executor::suspend_stage(stage_job& job) {
+// Looks at every producer that is left. The signal of a key that ended or
+// stopped one of them since the last look, or 0.
+int tree_walking_executor::look_at_producers() noexcept {
+	int key = 0;
+	for (stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
+		// Once it has stopped, the job table waits for them.
+		for (size_t i = 0; at->cut_by != SIGTSTP && i < at->pids.size(); ++i) {
+			const job_phase was = at->now[i];
+			look_at_stage(*at, i);
+			if (at->now[i] == was)
+				continue;
+			const int status = at->ended[i];
+			if (at->now[i] == job_phase::stopped && WSTOPSIG(status) == SIGTSTP)
+				key = SIGTSTP;
+			else if (at->now[i] == job_phase::ended && WIFSIGNALED(status) &&
+			         (WTERMSIG(status) == SIGINT || WTERMSIG(status) == SIGQUIT))
+				key = WTERMSIG(status);
+		}
+	return key;
+}
+
+// A PROGRAM OF THE STAGE, and a `( )`, joins the producers' group: one job, as in
+// zsh. THE TERMINAL STAYS THEIRS MEANWHILE, and is not the shell's for the fork as
+// at a prompt: a `cat` that comes to read it just then stops, and on macOS its
+// read fails with EINTR when it goes on. A key typed before the child is among
+// them is one typed before the command, and what it did to them is passed on to
+// the child (reap_in_stage).
+
+// THE WAIT FOR A CHILD WHILE PRODUCERS RUN. It ends as waitpid does, and looks
+// at the producers whenever something became of one:
+//
+//   - one that wanted the terminal while the shell had it goes on;
+//   - a key that ended or stopped one before the child was among them is the
+//     child's as well (kDying);
+//   - a stop where the shell cannot be left, in a trap or a `$( )`, is owed.
+//
+// For the child by its pid and not by the group: a program may have made its own.
+pid_t tree_walking_executor::reap_in_stage(pid_t pid, int flags, int* status) noexcept {
+	const int until = WEXITED | ((flags & WUNTRACED) != 0 ? WSTOPPED : 0);
+	const int fd = live_stage() != nullptr && still_running(pid, until) ? exit_descriptor({&pid, 1})
+	                                                                    : -1;
+	if (fd < 0)
+		return reap_now(pid, flags, status);
+	pid_t got = 0;
+	const auto joined = tl::steady_clock::now();
+	bool first = true;
+	while (got == 0) {
+		g_stage_news = 0;
+		if (const int key = look_at_producers(); key != 0 && (flags & WUNTRACED) != 0 &&
+		                                        (first || tl::steady_clock::now() - joined < kDying))
+			(void)::kill(pid, key);
+		first = false;
+		const pid_t group = stage_group();
+		bool stopped = false;
+		for (const stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
+			for (size_t i = 0; at->cut_by != SIGTSTP && i < at->pids.size(); ++i)
+				stopped = stopped || (at->now[i] == job_phase::stopped &&
+				                      !stopped_by_the_terminal(at->ended[i]));
+		const bool stops = stage_can_stop();
+		if (group != 0 && stopped && !stops)
+			stop_later(group);
+		if (!still_running(pid, until) || hung_up()) {
+			got = reap_now(pid, flags, status);
+			if (got <= 0)
+				break;
+			if (WIFSTOPPED(*status) && group != 0 && ::getpgid(pid) == group &&
+			    (!stops || stopped_by_the_terminal(*status))) {
+				got = 0;
+				if (stops)
+					(void)::kill(-group, SIGCONT);
+				else
+					stop_later(group);
+			}
+			continue;
+		}
+		const interruptible_wait wait{fd};
+		if (g_stage_news != 0 || hung_up())
+			continue;
+		before_blocking();
+		const int watched[] = {fd};
+		_state.cooperation().await_deadline(-1, watched);
+	}
+	::close(fd);
+	if (got > 0 && WIFSIGNALED(*status) && WTERMSIG(*status) == SIGINT)
+		interrupt_noted();
+	note_stage_news();  // the next boundary looks at what this only waited past
+	return got;
+}
+
+// The producers of the pipelines that stop here, the outermost first. That one
+// names the job, with its stages that are over. The last answer is it.
+auto tree_walking_executor::add_producers(job& one, const stage_job* at) -> const stage_job* {
+	if (at == nullptr || at->in_child)
+		return nullptr;
+	const stage_job* const outer = add_producers(one, at->outer);
+	if (at->callbacks != _callback_depth)
+		return nullptr;
+	for (size_t i = 0; i < at->pids.size(); ++i) {
+		if (outer != nullptr && at->now[i] == job_phase::ended)
+			continue;
+		job_process p;
+		p.pid = at->pids[i];
+		p.now = at->now[i];
+		p.status = p.now == job_phase::running ? 0 : at->ended[i];
+		p.beside = true;
+		syntax::deparse_job(p.text, *at->t, at->t->child_of((*at->t)[at->n], static_cast<uint32_t>(i)));
+		one.processes.push_back(std::move(p));
+	}
+	return outer != nullptr ? outer : at;
+}
+
+// The stages end here for the shell, which has the terminal again.
+void tree_walking_executor::cut_stages() noexcept {
+	for (stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
+		if (at->callbacks == _callback_depth)
+			at->cut_by = SIGTSTP;
+	g_stage_watch = 0;
+	_stage_terminal_taken = false;
+	reclaim_terminal();
+	_flow = control_flow::interrupted;
+}
+
+// And in the child that goes on with them their producers are nobody's.
+void tree_walking_executor::goes_on_in_child(bool leaves) noexcept {
+	stage_job* outermost = nullptr;
+	for (stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer) {
+		at->in_child = true;
+		at->cut_by = 0;
+		if (at->callbacks == _callback_depth)
+			outermost = at;
+	}
+	if (leaves && outermost != nullptr)
+		outermost->leaves = true;
+	_stage_terminal_taken = _stage_stop_owed = false;
+	g_stage_watch = 0;
+	g_stage_news = 0;
+	_flow = control_flow::normal;
+}
+
+int tree_walking_executor::stopped_with_stages(job_table& table, job& one) {
+	const int status = one.status();
+	for (stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
+		if (at->cut_by == SIGTSTP)
+			at->status = status;
+	job_has_stopped(table, one);
+	return status;
+}
+
+// Between two commands of the stage, or in one that waits: the shell forks, and
+// the child, which goes on from here, stops as the last process of the job.
+void tree_walking_executor::suspend_stage() {
 	uint32_t offset = 0;
-	const line_place place =
-		job.callbacks == 0 ? place_in_line(*job.t, job.n, offset) : line_place::nowhere;
+	const bool leaves = place_in_line(*_stage_job->t, _stage_job->n, offset) != line_place::inside ||
+	                    _stage_job->callbacks != 0;
 	std::fflush(nullptr);
 	refresh_jobs();
-	const pid_t group = job.left != 0 ? job.group : 0;
+	const pid_t group = stage_group();
 	const pid_t pid = fork_child();
 	if (pid == -1) {
 		report_no_process(errno);
@@ -430,38 +639,72 @@ void tree_walking_executor::suspend_stage(stage_job& job) {
 		drop_unhanded_process_subs();
 		_exit_trap_ran = false;
 		(void)own_jobs();
-		g_stage_watch = 0;
-		g_stage_news = 0;
-		job.in_child = true;
-		job.leaves = place != line_place::inside;
-		if (!job.leaves)
+		goes_on_in_child(leaves);
+		if (!leaves)
 			become_rest();
 		(void)::raise(SIGTSTP);
 		return;
 	}
 	place_in_group(pid, group != 0 ? group : pid);
 	int ended = 0;
-	if (reap(pid, WUNTRACED, &ended) <= 0)
+	if (reap_now(pid, WUNTRACED, &ended) <= 0)
 		ended = kNoChild;
-	job.cut_by = SIGTSTP;  // the terminal is the shell's again
-	g_stage_watch = 0;
-	reclaim_terminal();
-	tl::arena_array<pid_t> pids{_pool, job.pids.size() + 1};
-	for (const pid_t one : job.pids)
-		pids.push(one);
-	pids.push(pid);
+	cut_stages();
 	job_table& table = jobs_to_add_to();
-	runtime::job& one = table.add(true);
-	fill_job(one, *job.t, job.n, {pids.data(), pids.size()});
-	one.group = group != 0 ? group : pid;
+	job& one = table.add(true);
+	one.directory.assign(_state.logical_working_directory().view());
 	one.pipefail = _state.opts().pipefail;
-	for (size_t i = 0; i < job.pids.size(); ++i)
-		if (job.now[i] != job_phase::running)
-			(void)one.note(job.pids[i], job.ended[i]);
+	one.group = group != 0 ? group : pid;
+	const stage_job& named = *add_producers(one, _stage_job);
+	job_process rest;
+	rest.pid = pid;
+	syntax::deparse_job(rest.text, *named.t,
+	                    named.t->child_of((*named.t)[named.n], (*named.t)[named.n].children_count - 1));
+	one.processes.push_back(std::move(rest));
 	(void)one.note(pid, ended);
-	job.status = one.status();
-	job_has_stopped(table, one);
-	_flow = control_flow::interrupted;
+	(void)stopped_with_stages(table, one);
+}
+
+// Command `n` of the stage stopped, `pids` with `ended`: the producers stop too, and
+// a child of the shell waits for it with what is left of the stage and of the line,
+// as for one that stops in a function (hold_rest).
+int tree_walking_executor::suspend_stage_in_program(const tree& t, node_index n,
+                                                    std::span<const pid_t> pids,
+                                                    std::span<const int> ended) {
+	uint32_t offset = 0;
+	const bool leaves = place_in_line(*_stage_job->t, _stage_job->n, offset) != line_place::inside ||
+	                    _stage_job->callbacks != 0;
+	pid_t group = stage_group();
+	if (group != 0) {
+		(void)::kill(-group, SIGTSTP);
+		for (stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
+			for (size_t i = 0; i < at->pids.size(); ++i)
+				while (at->now[i] == job_phase::running) {
+					int status = 0;
+					const pid_t got = reap_now(at->pids[i], WUNTRACED, &status);
+					note_stage(*at, i, got > 0 ? status : kNoChild);
+				}
+	}
+	for (size_t i = 0; group == 0 && i < pids.size(); ++i)
+		if (WIFSTOPPED(ended[i]))
+			group = ::getpgid(pids[i]);
+	job_table& table = jobs_to_add_to();
+	job& one = table.add(true);
+	const stage_job& named = *add_producers(one, _stage_job);
+	syntax::deparse_job(one.whole, *named.t,
+	                    named.t->child_of((*named.t)[named.n], (*named.t)[named.n].children_count - 1));
+	fill_job(one, t, n, pids);
+	one.group = group;
+	one.pipefail = _state.opts().pipefail;
+	for (size_t i = 0; i < pids.size(); ++i)
+		(void)one.note(pids[i], ended[i]);
+	// Shown as the stage it is in, as when that was a process.
+	one.processes.back().text.assign(one.whole.view());
+	const int status = one.status();
+	if (fork_rest(one, /*of_stage=*/true, leaves) && one.go < 0)
+		return status;  // the child, told to go on
+	cut_stages();
+	return stopped_with_stages(table, one);
 }
 
 bool tree_walking_executor::stage_input_ended() {
@@ -473,7 +716,7 @@ bool tree_walking_executor::stage_input_ended() {
 		if (job->now[i] != job_phase::running || !process_is_leaving(job->pids[i]))
 			continue;
 		int status = 0;
-		note_stage(*job, i, reap(job->pids[i], 0, &status) > 0 ? status : kNoChild);
+		note_stage(*job, i, reap_now(job->pids[i], 0, &status) > 0 ? status : kNoChild);
 		news = true;
 	}
 	if (news)
@@ -482,19 +725,15 @@ bool tree_walking_executor::stage_input_ended() {
 }
 
 bool tree_walking_executor::take_stage_terminal() {
-	stage_job* const job = _stage_job;
-	if (job == nullptr || job->in_child || job->left == 0 || job->has_terminal)
+	if (_stage_terminal_taken || live_stage() == nullptr)
 		return false;
-	job->has_terminal = true;
+	_stage_terminal_taken = true;
 	reclaim_terminal();
 	return true;
 }
 
 void tree_walking_executor::give_stage_terminal_back() {
-	stage_job* const job = _stage_job;
-	if (job == nullptr || job->in_child || job->cut_by == SIGTSTP)
-		return;
-	job->has_terminal = false;
+	_stage_terminal_taken = false;
 	reclaim_terminal();
 }
 
@@ -508,11 +747,12 @@ void tree_walking_executor::return_stage_terminal(stage_job& job) noexcept {
 		(void)::kill(-job.group, SIGINT);
 	(void)::tcsetpgrp(_state.tty_fd(), job.group);
 	bool wanted = false;
-	for (size_t i = 0; i < job.pids.size(); ++i)
-		if (job.now[i] == job_phase::stopped && stopped_by_the_terminal(job.ended[i])) {
-			job.now[i] = job_phase::running;
-			wanted = true;
-		}
+	for (stage_job* at = &job; at != nullptr && !at->in_child; at = at->outer)
+		for (size_t i = 0; at->cut_by != SIGTSTP && i < at->pids.size(); ++i)
+			if (at->now[i] == job_phase::stopped && stopped_by_the_terminal(at->ended[i])) {
+				at->now[i] = job_phase::running;
+				wanted = true;
+			}
 	if (wanted)
 		(void)::kill(-job.group, SIGCONT);
 	note_stage_news();

@@ -5175,20 +5175,83 @@ TEST_P(UiPtyJobs, ACommandSubstitutionTheScanCannotSeeHasTheTerminal) {
 	}
 }
 
-TEST_P(UiPtyJobs, AProgramTheScanCannotSeeStopsAndGivesThePromptBack) {
+TEST_P(UiPtyJobs, AProgramStopsWithItsProducersAndGivesThePromptBack) {
 	ASSERT_TRUE(run(": >~/f1; g='~/f1(e:gg:)'; gg() { /bin/sh -c 'echo up-$((1 + 1)) >&2; read q </dev/tty; "
-	                "echo p:$q:' }")) << seen();
-	shell->type("/bin/sh -c 'echo a; exec sleep 1000' | { read x; : ${~g}; echo wr$((1 + 1))ong }; echo wr$((1 + 1))ong\r");
+	                "echo p:$q:'; true }")) << seen();
+	shell->type("/bin/sh -c 'echo a; exec sleep 1000' | { read x; : ${~g}; echo rest-$((1 + 1)) }; echo wr$((1 + 1))ong\r");
 	ASSERT_TRUE(shell->wait_until_up() && shell->wait_until_running("sleep")) << seen();
 	shell->type("\x1a");
-	// The program is a job, and the producers are another.
-	ASSERT_TRUE(shell->wait_for("lesh: suspended", 2) && run("echo st:$?:")) << seen();
+	// One job, and what is left of the stage waits for the program alone.
+	ASSERT_TRUE(shell->wait_for("lesh: suspended") && run("echo st:$?:")) << seen();
 	EXPECT_TRUE(shell->wait_for("st:" + std::to_string(128 + SIGTSTP) + ":")) << seen();
 	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
-	shell->type("fg %1\r");
-	ASSERT_TRUE(shell->wait_for("[1]  - continued")) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("[1]  + continued")) << seen();
 	shell->type("l\r");
-	EXPECT_TRUE(shell->wait_for("p:l:") && prompt()) << seen();
+	EXPECT_TRUE(shell->wait_for("p:l:") && shell->wait_for("rest-2")) << seen();
+	shell->type("\x03");
+	EXPECT_TRUE(run("echo left:$(jobs | wc -l | tr -d ' '):")) << seen();
+	EXPECT_TRUE(shell->wait_for("left:0:")) << seen();
+}
+
+TEST_P(UiPtyJobs, AProgramOfTheLastStageIsInTheProducersJob) {
+	// Its group is theirs, and what the stage set after it stays.
+	ASSERT_TRUE(run("/bin/sh -c 'echo $$; echo b; exec sleep 0.2' | { read p; "
+	                "/bin/sh -c 'ps -o pgid= -p $$ >~/group'; read y; ( z=1 ); /usr/bin/false }; st=$?; "
+	                "read g <~/group; echo \"one:$((g == p)):$y$z:$st:\"")) << seen();
+	EXPECT_TRUE(shell->wait_for("one:1:b:1:")) << seen();
+	// The producer reads the terminal again while a program runs, and so does one.
+	shell->type("/bin/sh -c 'while read q; do echo $q; [ $q = 3 ] && exit; done </dev/tty' | "
+	            "while read l; do /bin/sh -c 'echo got-$0' $l; done; echo two:$l:\r");
+	for (const std::string line : {"1", "2", "3"}) {
+		shell->type(line + "\r");
+		ASSERT_TRUE(shell->wait_for("got-" + line)) << seen();
+	}
+	ASSERT_TRUE(shell->wait_for("two::") && prompt()) << seen();
+	shell->type("/bin/sh -c 'echo a; while [ ! -e ~/gate ]; do sleep 0.02; done' | { read x; " +
+	            std::string{kProducer} + "; ( " + std::string{kProducer} + " ); : >~/gate }; echo three:$x:\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("k\r");
+	ASSERT_TRUE(shell->wait_until_up(2)) << seen();
+	shell->type("l\r");
+	EXPECT_TRUE(shell->wait_for("three:a:") && prompt()) << seen();
+}
+
+TEST_P(UiPtyJobs, AKeyComesOnceToAProgramOfTheLastStage) {
+	// Up, it has the key from the terminal, and the shell sends it no second one when
+	// the producer dies.
+	shell->type("/bin/sh -c 'echo a; exec sleep 1000' | { read x; /bin/sh -c 'trap \"echo int >>~/ints\" INT; "
+	            "sleep 0.3; echo up-$((1 + 1)); while [ ! -s ~/ints ]; do sleep 0.02; done; sleep 0.2; "
+	            "sleep 0.1'; echo wr$((1 + 1))ong }; echo wr$((1 + 1))ong\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("echo st:$?:$(wc -l <~/ints | tr -d ' '):")) << seen();
+	EXPECT_TRUE(shell->wait_for("st:130:1:")) << seen();
+}
+
+TEST_P(UiPtyJobs, AProgramAndAFullPipeStopTwice) {
+	// The producer cannot write until the rest reads, and the rest waits for the
+	// program alone.
+	shell->type("/usr/bin/seq 1 40000 | { read x; /bin/sh -c 'echo up-$((1 + 1)); read q </dev/tty; echo p:$q:'; "
+	            "while read y; do z=$y; done; echo end:$x:$z: }; echo wr$((1 + 1))ong\r");
+	ASSERT_TRUE(shell->wait_until_up()) << seen();
+	for (std::size_t times = 1; times <= 2; ++times) {
+		shell->type("\x1a");
+		ASSERT_TRUE(shell->wait_for("lesh: suspended  /usr/bin/seq", times) && prompt()) << seen();
+		shell->type("fg\r");
+		ASSERT_TRUE(shell->wait_for("[1]  + continued", times) && shell->wait_until_none_stopped()) << seen();
+	}
+	shell->type("l\r");
+	EXPECT_TRUE(shell->wait_for("p:l:") && shell->wait_for("end:1:40000:") && prompt()) << seen();
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+	// One that stops itself takes the producer with it.
+	shell->type("/bin/sh -c 'echo a; exec sleep 1000' | { read x; /bin/sh -c 'kill -STOP $$; echo on-$((1 + 1))' }\r");
+	ASSERT_TRUE(shell->wait_for("suspended (signal)") && prompt()) << seen();
+	shell->type("fg\r");
+	ASSERT_TRUE(shell->wait_for("on-2")) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("echo left:$(jobs | wc -l | tr -d ' '):")) << seen();
+	EXPECT_TRUE(shell->wait_for("left:0:")) << seen();
 }
 
 TEST_P(UiPtyJobs, ControlZInAHooksLastStageAfterItsProducers) {

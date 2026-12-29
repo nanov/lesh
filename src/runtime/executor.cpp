@@ -5278,10 +5278,8 @@ void tree_walking_executor::run_pending_traps() {
 		for (int s = 1; s < kMaxSignal; ++s)
 			if (deferred.test(static_cast<size_t>(s)))
 				_state.signals().defer_pending(s);
-	if (_stage_job != nullptr && _stage_job->stop_owed && _trap_running.none()) [[unlikely]] {
-		_stage_job->stop_owed = false;
-		(void)::kill(-_stage_job->group, SIGTSTP);
-	}
+	if (_stage_stop_owed) [[unlikely]]
+		pay_owed_stop();
 	if (interrupted_by == 0)
 		return;
 
@@ -8233,19 +8231,24 @@ int tree_walking_executor::run_in_foreground_child(const tree& t, node_index n, 
 	std::fflush(nullptr);
 	refresh_jobs();
 	keyboard_relay relay;
-	if (hands_over_terminal())
+	pid_t beside = 0;
+	if (hands_over_terminal()) {
 		relay.begin(_state.signals(), _state.tty_fd());
+		beside = join_stage();
+	}
 	const pid_t shell = ::getpid();  // take_terminal_in_child
 	const pid_t pid = fork_child_for_keys();
 	if (pid == -1) {
 		report_no_process(errno);
+		if (beside != 0) [[unlikely]]
+			reclaim_terminal();
 		return 1;
 	}
 	if (pid == 0) {
 		// ONE JOB, whatever it runs (#275): the group and the terminal are the
 		// subshell's, for `(read x)` as for `(nvim .; :)`, and Ctrl-Z stops all
 		// of it. Before enter_subshell, which drops the terminal.
-		join_job(0, /*foreground=*/true, shell);
+		join_job(beside, /*foreground=*/true, shell);
 		// POSIX: a subshell resets traps to default, except those set to ignore.
 		_state.enter_subshell();
 		// bash's and dash's `( jobs )` has none to list.
@@ -8266,8 +8269,8 @@ int tree_walking_executor::run_in_foreground_child(const tree& t, node_index n, 
 		finish_orphan_writers();
 		_exit(status);
 	}
-	place_in_group(pid, pid);
-	relay.to(pid);
+	place_in_group(pid, beside != 0 ? beside : pid);
+	relay.to(beside != 0 ? beside : pid);
 	pass_missed_interrupt(&pid, 1);
 	int wait_status = 0;
 	// A `( )` is a foreground job, so it reaps like one (#158 decision 5):
@@ -8871,7 +8874,7 @@ bool tree_walking_executor::spawn_lane_fits(bool found, const spawn_context& ctx
 	// A TERMINAL to hand over. A background job and a `$( )` dropped it at
 	// `enter_subshell`; a foreground `( )` keeps it.
 	const bool terminal = _state.tty_fd() >= 0;
-	if (terminal && !(ctx.foreground && spawns_with_terminal()))
+	if (terminal && !(ctx.foreground && ctx.group == 0 && spawns_with_terminal()))
 		return false;
 	// Fds moved before the redirections are applied. No caller asks for this
 	// today - `run_simple_command` takes the defaults - but the order between
@@ -9509,10 +9512,9 @@ void tree_walking_executor::reclaim_terminal() noexcept {
 	//
 	// In the last stage of a pipeline the terminal is the other stages', which a
 	// command of a trap or a hook had it from (#523).
-	if (stage_job* const around = _stage_job;
-	    around != nullptr && around->left != 0 && around->cut_by != SIGTSTP && !around->has_terminal)
-		[[unlikely]]
-		return return_stage_terminal(*around);
+	if (_stage_job != nullptr && !_stage_terminal_taken) [[unlikely]]
+		if (stage_job* const around = live_stage(); around != nullptr)
+			return return_stage_terminal(*around);
 	(void)tcsetpgrp(tty_fd, getpgrp());
 }
 
@@ -12281,9 +12283,6 @@ int tree_walking_executor::wait_for_operand(const char* operand, int& signo) {
 	return 127;
 }
 
-namespace {
-
-// A descriptor that poll finds readable once one of `pids` has exited, or -1.
 int exit_descriptor(std::span<const pid_t> pids) noexcept {
 #if defined(__APPLE__)
 	const int kq = ::kqueue();
@@ -12305,8 +12304,6 @@ int exit_descriptor(std::span<const pid_t> pids) noexcept {
 	return -1;
 #endif
 }
-
-} // namespace
 
 // POSIX XCU 2.11: a signal with a trap that arrives while `wait` blocks makes
 // it return at once, with a status above 128, and the trap runs after it. So
@@ -13283,13 +13280,18 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 		               cmd.standard_path);
 	}
 	keyboard_relay relay;
-	if (hands_over_terminal())
+	pid_t beside = 0;
+	if (hands_over_terminal()) {
 		relay.begin(_state.signals(), _state.tty_fd());
-	const spawned child = spawn(argv, {.foreground = true}, &expanded, &t, n,
+		beside = join_stage();
+	}
+	const spawned child = spawn(argv, {.group = beside, .foreground = true}, &expanded, &t, n,
 	                            cmd.standard_path);
 	if (child.pid > 0) {
-		relay.to(child.pid);
+		relay.to(beside != 0 ? beside : child.pid);
 		pass_missed_interrupt(&child.pid, 1);  // no relay: a script's command
+	} else if (beside != 0) [[unlikely]] {
+		reclaim_terminal();
 	}
 	if (child.pid == -1)
 		return 1;
