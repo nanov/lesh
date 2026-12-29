@@ -222,16 +222,59 @@ void cut_waits(bool ends_utility) noexcept {
 
 volatile sig_atomic_t g_stage_watch = 0;
 volatile sig_atomic_t g_stage_news = 0;
+volatile sig_atomic_t g_stage_beside = 0;
+static stage_watch* volatile g_watch = nullptr;  // the innermost
 
 void note_stage_news() noexcept {
 	// In this order: see take_pending.
 	g_stage_news = 1;
 	g_any_pending = 1;
+	if (g_utility_open != 0 && g_utility_ended == 0)
+		g_utility_ended = kAskStage;
+	if (g_stage_beside == 0 || g_on_interrupt != nullptr) {
+		const int saved = errno;
+		stage_watch::look();
+		errno = saved;
+	}
 	if (g_wait != nullptr) {
 		const int saved = errno;
 		cut_waits(/*ends_utility=*/false);
 		errno = saved;
 	}
+}
+
+void stage_watch::look() noexcept {
+	bool one_runs = false;
+	bool key = false;
+	int tty = -1;
+	for (const stage_watch* at = g_watch; at != nullptr; at = at->_outer_watch) {
+		tty = at->_tty;
+		for (const pid_t pid : at->_pids) {
+			siginfo_t info{};
+			// One that the shell has waited for is over as well.
+			if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0)
+				continue;
+			one_runs = one_runs || info.si_pid == 0;
+			key = key || (info.si_pid == pid && info.si_code == CLD_KILLED && info.si_status == SIGINT);
+		}
+	}
+	if (!one_runs && g_stage_beside == 0 && tty >= 0)
+		(void)::tcsetpgrp(tty, ::getpgrp());
+	if (!key || g_on_interrupt == nullptr)
+		return;
+	g_pending[SIGINT] = 1;
+	g_on_interrupt();
+}
+
+static int (*g_stage_ends_utility)(void*) = nullptr;
+static void* g_stage_executor = nullptr;
+
+[[gnu::cold, gnu::noinline]] bool stage_ends_utility() noexcept {
+	g_utility_ended = 0;  // before the look, or a key during it is lost
+	const int signo = g_stage_ends_utility(g_stage_executor);
+	if (signo != 0)
+		g_utility_ended = signo;
+	return signo != 0;
 }
 
 bool take_key_stop() noexcept { return std::exchange(g_key_stop, 0) != 0; }
@@ -240,6 +283,8 @@ bool take_key_quit() noexcept { return std::exchange(g_key_quit, 0) != 0; }
 void forget_pending_signals() noexcept {
 	g_stage_watch = 0;
 	g_stage_news = 0;
+	g_stage_beside = 0;
+	g_watch = nullptr;
 	g_hung_up = 0;
 	g_catches_hangup = 0;
 	g_relay_above = 0;
@@ -306,7 +351,7 @@ extern "C" void record_signal(int signo) {
 			errno = saved;
 		}
 		const bool ends = g_utility_open != 0 && ends_a_utility(signo);
-		if (ends && g_utility_ended == 0)
+		if (ends && g_utility_ended <= 0)
 			g_utility_ended = signo;
 		if (g_wait != nullptr) {
 			const int saved = errno;
@@ -1502,6 +1547,9 @@ utility_window::utility_window() noexcept
 		g_stoppable = offered != nullptr ? this : nullptr;
 	}
 	g_utility_open = 1;
+	// News of a last stage's (#523) that nobody has looked at yet is this one's.
+	if (g_stage_news != 0 && g_utility_ended == 0) [[unlikely]]
+		g_utility_ended = kAskStage;
 }
 
 int utility_window::close() noexcept {
@@ -1511,7 +1559,7 @@ int utility_window::close() noexcept {
 	// Closed before standard output is put back, or a signal in between would
 	// take it away for good.
 	g_utility_open = _outer_open;
-	const int ended = static_cast<int>(g_utility_ended);
+	const int ended = g_utility_ended == kAskStage ? 0 : static_cast<int>(g_utility_ended);
 	g_utility_ended = _outer_ended;
 	for (unsigned i = 0; i < std::size(kEndSignals); ++i)
 		if ((_changed >> i & 1) != 0)
@@ -1543,6 +1591,13 @@ void goes_on_as_a_job() noexcept {
 	g_utility_open = 0;
 	g_key_stop = 0;
 }
+
+void goes_on_in_a_stage() noexcept {
+	g_stoppable->_changed = 0;
+	g_utility_ended = 0;
+}
+
+bool reader_can_stop() noexcept { return g_stoppable != nullptr; }
 
 void went_to_a_job() noexcept { g_utility_ended = SIGTSTP; }
 
@@ -1663,10 +1718,21 @@ void (*recorder_behind(const struct sigaction& current) noexcept)(int) {
 	           : nullptr;
 }
 
-stage_watch::stage_watch(const signal_state& signals) noexcept : _outer(g_stage_watch) {
+stage_watch::stage_watch(const signal_state& signals, std::span<const pid_t> pids, int tty,
+                         int (*ends_utility)(void* self), void* self) noexcept
+    : _pids(pids), _tty(tty), _outer_watch(g_watch), _outer(g_stage_watch) {
+	g_watch = this;
+	if (_outer == 0)
+		g_stage_beside = 0;
+	g_stage_ends_utility = ends_utility;
+	g_stage_executor = self;
 	static bool filled = false;
-	if (!std::exchange(filled, true))
+	if (!std::exchange(filled, true)) {
 		fill_the_handlers_calls();
+		siginfo_t info{};  // and look's
+		(void)::waitid(P_PID, 0, &info, WEXITED | WNOHANG | WNOWAIT);
+		(void)::tcsetpgrp(-1, ::getpgrp());
+	}
 	_bit = (g_caught & caught_bit(SIGCHLD)) == 0;
 	g_caught |= caught_bit(SIGCHLD);
 	g_stage_watch = 1;
@@ -1674,14 +1740,14 @@ stage_watch::stage_watch(const signal_state& signals) noexcept : _outer(g_stage_
 	if (g_relay_stops == 0 && signals.disposition_of(SIGTSTP) == disposition::default_action)
 		_stops = catch_stops(&_stop_was);
 	// What ended before the watch began has sent its signal already.
-	g_stage_news = 1;
-	g_any_pending = 1;
+	note_stage_news();
 }
 
 void stage_watch::stop() noexcept {
 	if (!std::exchange(_on, false))
 		return;
 	g_stage_watch = _outer;
+	g_watch = _outer_watch;
 	if (_stops && g_relay_stops != 0) {
 		g_relay_stops = 0;
 		(void)::sigaction(SIGTSTP, &_stop_was, nullptr);

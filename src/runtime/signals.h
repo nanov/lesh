@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
+#include <span>
 #include <string_view>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -528,7 +529,14 @@ extern volatile sig_atomic_t g_pipe_caught;
 // 0 while there was none. Only what arrives inside the window counts: a signal
 // still pending when a trap action runs `cat` is not that `cat`'s.
 extern volatile sig_atomic_t g_utility_ended;
-[[nodiscard]] inline bool utility_ended() noexcept { return g_utility_ended != 0; }
+// In the last stage of a pipeline at a prompt (#523) the key goes to the stages
+// before it, and the shell hears of it from their SIGCHLD: then it is kAskStage,
+// and whether they had one is asked of the executor.
+inline constexpr int kAskStage = -1;
+[[nodiscard]] bool stage_ends_utility() noexcept;
+[[nodiscard]] inline bool utility_ended() noexcept {
+	return g_utility_ended != 0 && (g_utility_ended != kAskStage || stage_ends_utility());
+}
 // CTRL-Z IN THE MIDDLE OF A READER (#484). `cat big` at a prompt runs in the
 // shell, which cannot stop. So where it would read its next block the shell
 // forks: the child returns from the same call with everything the builtin had,
@@ -555,6 +563,11 @@ inline void withdraw_stop() noexcept { offer_stop(nullptr); }
 void stop_reader() noexcept;
 void goes_on_as_a_job() noexcept;
 void went_to_a_job() noexcept;
+// In that child when the whole stage of a pipeline goes on in it (#523): the
+// reader ends as it always does.
+void goes_on_in_a_stage() noexcept;
+// Whether a reader runs that took the offer.
+[[nodiscard]] bool reader_can_stop() noexcept;
 // Whether `signo` is one of the four.
 [[nodiscard]] bool ends_a_utility(int signo) noexcept;
 
@@ -566,6 +579,9 @@ void went_to_a_job() noexcept;
 // stages from its next boundary or from that wait (look_at_stages).
 extern volatile sig_atomic_t g_stage_watch;
 extern volatile sig_atomic_t g_stage_news;
+// A child of the stage is, or is about to be, in their group, which then keeps the
+// terminal without them.
+extern volatile sig_atomic_t g_stage_beside;
 // Async-signal-safe.
 void note_stage_news() noexcept;
 // From every SIGCHLD handler: one load when no such stage runs.
@@ -576,13 +592,23 @@ inline void stage_child_changed() noexcept {
 // For the length of the stage. Nested: a trap's or a hook's pipeline.
 class stage_watch {
 public:
-	explicit stage_watch(const signal_state& signals) noexcept;
+	// `ends_utility` answers the signal that ends a leshnici builtin, or 0.
+	// `pids` are the stages before it, which have the terminal `tty`.
+	stage_watch(const signal_state& signals, std::span<const pid_t> pids, int tty,
+	            int (*ends_utility)(void* self), void* self) noexcept;
 	~stage_watch() { stop(); }
 	stage_watch(const stage_watch&) = delete;
 	stage_watch& operator=(const stage_watch&) = delete;
 	void stop() noexcept;
+	// In the handler. With no stage left the terminal is the shell's at once: a key
+	// would come to nobody. And while Lua runs, which nothing else can stop, one that
+	// died of a Ctrl-C is the shell's own Ctrl-C.
+	static void look() noexcept;
 
 private:
+	std::span<const pid_t> _pids;
+	int _tty;
+	stage_watch* _outer_watch;
 	bool _on = true;
 	bool _bit = false;  // of g_caught, SIGCHLD's: waits are to be armed
 	bool _stops = false;  // SIGTSTP is caught for it: a hook's, with no line open
@@ -743,6 +769,7 @@ public:
 
 private:
 	friend void goes_on_as_a_job() noexcept;
+	friend void goes_on_in_a_stage() noexcept;
 	friend void stop_reader() noexcept;
 	// Both only where one of the four is caught: `_stdout._window`.
 	const stoppable_reader* _reader;

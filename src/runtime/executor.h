@@ -1011,8 +1011,7 @@ private:
 		bool leaves = false;         // and ends with the stage
 	};
 	[[nodiscard]] bool stage_runs_at_prompt(const syntax::tree& t, syntax::node_index stage) const;
-	[[nodiscard]] bool stage_is_plain(const syntax::tree& t, syntax::node_index n) const;
-	[[nodiscard]] bool stage_command_is_plain(const syntax::tree& t, syntax::node_index n) const;
+	[[nodiscard]] bool stage_wants_process(const syntax::tree& t, syntax::node_index stage) const;
 	int run_last_stage_at_prompt(stage_job& job, syntax::node_index stage, int input_fd);
 	[[gnu::cold, gnu::noinline]] void look_at_stages();
 	void look_at_stage(stage_job& job, size_t which);
@@ -1031,11 +1030,12 @@ private:
 	}
 	[[nodiscard]] bool in_the_stage() const noexcept;
 	[[nodiscard]] bool stage_can_stop() const noexcept;
-	// Before a fork for the foreground: the group the child is to join. 0 outside
-	// such a stage.
+	// Before a fork or a spawn: the group the child is to join, which keeps the
+	// terminal until the next boundary. 0 outside such a stage.
 	[[nodiscard]] pid_t join_stage() noexcept {
-		return _stage_job != nullptr ? stage_group() : 0;
+		return _stage_job != nullptr ? join_producers() : 0;
 	}
+	[[gnu::cold, gnu::noinline]] pid_t join_producers() noexcept;
 	// Whichever of `pids` is first.
 	[[gnu::cold, gnu::noinline]] pid_t reap_in_stage(std::span<const pid_t> pids, int flags,
 	                                                 int* status) noexcept;
@@ -1048,6 +1048,8 @@ private:
 	[[nodiscard]] bool interrupt_among_producers() noexcept;
 	// In a wait that is no command boundary: a `$( )`'s, an open's.
 	[[gnu::cold, gnu::noinline]] void look_while_waiting() noexcept;
+	[[gnu::cold, gnu::noinline]] int look_in_utility() noexcept;
+	bool stop_reader_in_stage();
 	void look_later() noexcept {
 		_stage_look_owed = true;
 		g_any_pending = 1;
@@ -1946,6 +1948,7 @@ private:
 	// EVERY FORK OF THE SHELL is one of these two: see process_room.h for what
 	// they do when there is no process to be had, and signals.h for the second.
 	[[nodiscard]] pid_t fork_child() noexcept {
+		std::ignore = join_stage();
 		pid_t pid = fork_shell();
 		if (pid == -1) [[unlikely]]
 			pid = fork_once_there_is_room(fork_shell);
@@ -1954,6 +1957,7 @@ private:
 		return pid;
 	}
 	[[nodiscard]] pid_t fork_child_for_keys() noexcept {
+		std::ignore = join_stage();
 		pid_t pid = fork_for_keys();
 		if (pid == -1) [[unlikely]]
 			pid = fork_once_there_is_room(fork_for_keys);
@@ -2641,6 +2645,7 @@ private:
 	bool _stage_terminal_taken = false;  // by the shell, for a read of its own
 	bool _stage_stop_owed = false;       // a Ctrl-Z that came where nothing can stop
 	bool _stage_look_owed = false;       // news a wait has seen, for the next boundary
+	int _stage_key = 0;                  // what ended or stopped one before the child joined
 	// The reader a Ctrl-Z may make a job, and the job once it has (#484).
 	struct {
 		stoppable_reader offer;

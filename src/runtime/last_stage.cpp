@@ -24,10 +24,26 @@
 //     the program and to them. Stopped with it, they are one entry of `jobs`, and
 //     what is left of the stage and of the line waits in a child for the program
 //     alone (suspend_stage_in_program): the others may be waiting for the stage to
-//     read.
+//     read. So does whatever else the stage forks, the child of a `$( )` and the
+//     program of a trap: nothing takes the terminal from the producers. Nothing
+//     stops in those, and the Ctrl-Z is answered once they are over.
+//   - A BUILTIN OF LESHNICI'S that would read the pipe or the terminal is a child in
+//     the group. The others run in the shell, and it asks them to end or to stop
+//     when the producers did (look_in_utility).
+//
+// With no producer left a program is a job of its own, as one typed at the prompt,
+// and is forked as that is (#532). Keeping the last producer unreaped, so that its
+// group could still be joined by a spawn, loses keys: one that comes to a group with
+// no living process, between tcsetpgrp and the spawn, is seen by nobody.
+//
+// ONE CTRL-Z CAN BE LOST, and not by lesh: Darwin drops a SIGTSTP that comes to a
+// process in the middle of its exec (19 of 600 sent within 3 ms of the exec by a
+// C program without a shell; SIGINT 0 of 600). Typed in the first milliseconds of a
+// pipeline it can stop the shell's stage and not the producer, or neither.
 //
 // Whether the shell runs a stage is decided before anything forks
-// (stage_runs_at_prompt).
+// (stage_runs_at_prompt): all that a script's shell runs, but for `exec cmd` and
+// leshnici's builtins (stage_wants_process).
 
 #include "runtime/executor.h"
 
@@ -63,17 +79,6 @@ constexpr auto kOneKey = std::chrono::seconds{keyboard_relay::kHandoffBound};
 // means "at once", so it is short.
 constexpr auto kDying = std::chrono::milliseconds{50};
 
-// The builtins that start no process, run no code and leave the jobs alone.
-// Sorted. `eval`, `.`, `trap`, `wait` and `fg` are not among them.
-constexpr std::string_view kPlain[] = {
-	":",        "[",       "alias",     "break",     "cd",     "chdir",    "continue", "declare",
-	"echo",     "exit",    "export",    "false",     "float",  "getopts",  "integer",  "let",
-	"local",    "popd",    "print",     "printf",    "pushd",  "pwd",      "read",     "readonly",
-	"return",   "set",     "setopt",    "shift",     "test",   "true",     "typeset",  "umask",
-	"unalias",  "unset",   "unsetopt",  "vared",
-};
-static_assert(std::is_sorted(std::begin(kPlain), std::end(kPlain)));
-
 [[nodiscard]] bool stopped_by_the_terminal(int wait_status) noexcept {
 	return WIFSTOPPED(wait_status) &&
 	       (WSTOPSIG(wait_status) == SIGTTIN || WSTOPSIG(wait_status) == SIGTTOU);
@@ -84,7 +89,7 @@ static_assert(std::is_sorted(std::begin(kPlain), std::end(kPlain)));
 // A simple command first, by its name: that is what `a | b` of two programs is,
 // and all it pays.
 bool tree_walking_executor::stage_runs_at_prompt(const tree& t, node_index stage) const {
-	if (!last_stage_in_shell(t, stage) || !stage_is_plain(t, stage) || !_state.like_zsh() ||
+	if (!last_stage_in_shell(t, stage) || stage_wants_process(t, stage) || !_state.like_zsh() ||
 	    !_state.opts().on(zsh_opt::opt::lastpipe))
 		return false;
 	// LESH_SUBSHELL=fork: the stage is a process again.
@@ -95,78 +100,33 @@ bool tree_walking_executor::stage_runs_at_prompt(const tree& t, node_index stage
 	       _capture_layers == 0 && _state.captured_output() == nullptr;
 }
 
-// Whether every command of the stage is a program, or a builtin that runs no shell
-// code itself.
-bool tree_walking_executor::stage_is_plain(const tree& t, node_index n) const {
-	const node& self = t[n];
-	switch (self.kind) {
-		case node_kind::pipeline: return true;  // asked when it runs
-		case node_kind::simple_command: return stage_command_is_plain(t, n);
-		case node_kind::word:
-		case node_kind::assignment:
-		case node_kind::extended_assignment:
-		case node_kind::redirect:
-		case node_kind::here_doc:
-		case node_kind::arith_command:
-		case node_kind::compound_list:
-		case node_kind::and_or:
-		case node_kind::negation:
-		case node_kind::if_clause:
-		case node_kind::while_loop:
-		case node_kind::until_loop:
-		case node_kind::for_loop:
-		case node_kind::for_arith:
-		case node_kind::repeat_loop:
-		case node_kind::case_clause:
-		case node_kind::case_item:
-		case node_kind::brace_group:
-		case node_kind::subshell:
-		case node_kind::try_always:
-		case node_kind::conditional:
-		case node_kind::cond_unary:
-		case node_kind::cond_binary:
-		case node_kind::cond_not:
-		case node_kind::cond_and:
-		case node_kind::cond_or: break;
-		default: return false;
-	}
-	for (uint32_t i = 0; i < self.children_count; ++i)
-		if (!stage_is_plain(t, t.child_of(self, i)))
-			return false;
-	return true;
-}
-
-bool tree_walking_executor::stage_command_is_plain(const tree& t, node_index n) const {
-	const node& self = t[n];
-	enum class at : uint8_t { name, after_builtin, no_words } where = at::name;
+// `exec cmd` as the whole stage: nobody means to close the terminal with a
+// pipeline. And a builtin of leshnici's, which reads the pipe and may be stopped
+// there as the program it stands for.
+bool tree_walking_executor::stage_wants_process(const tree& t, node_index stage) const {
+	const node& self = t[stage];
+	if (self.kind != node_kind::simple_command)
+		return false;
+	bool execs = false;
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node& one = t[t.child_of(self, i)];
 		if (one.kind != node_kind::word)
 			continue;
-		// `exec 3<f`, and never `exec cmd`: nobody means to close the terminal
-		// with a pipeline.
-		if (where == at::no_words)
-			return false;
+		if (execs)
+			return true;
 		if (one.first_token != one.last_token ||
 		    (t.token_at(one.first_token).flags & syntax::flag_literal) == 0)
 			return false;
 		const std::string_view name = t.text_of(one);
-		if (where != at::after_builtin && _state.has_function(name))
+		if (_state.has_function(name))
 			return false;
-		if (name == "noglob" || name == "-" || name == "builtin") {
-			where = name == "builtin" ? at::after_builtin : where;
+		if ((name == "-" || name == "noglob") && reads_modifiers())
 			continue;
-		}
-		if (name == "exec" && where == at::name) {
-			where = at::no_words;
-			continue;
-		}
-		const builtin_lookup found = find_builtin(_state, name);
-		return found.kind == builtin_kind::none
-		           ? !found.extension  // a program, in the producers' group
-		           : !found.extension && std::ranges::binary_search(kPlain, name);
+		execs = name == "exec";
+		if (!execs)
+			return find_builtin(_state, name).extension;
 	}
-	return true;
+	return false;
 }
 
 int tree_walking_executor::run_last_stage_at_prompt(stage_job& job, node_index stage,
@@ -176,7 +136,9 @@ int tree_walking_executor::run_last_stage_at_prompt(stage_job& job, node_index s
 	_stage_job = &job;
 	int status = 0;
 	{
-		stage_watch watch{_state.signals()};
+		stage_watch watch{_state.signals(), job.pids, job.tty,
+		                  [](void* self) { return static_cast<tree_walking_executor*>(self)->look_in_utility(); },
+		                  this};
 		status = run_last_stage_in_shell(*job.t, stage, input_fd, stage_place::shell);
 	}
 	_stage_job = job.outer;
@@ -321,13 +283,67 @@ void tree_walking_executor::look_while_waiting() noexcept {
 	look_later();
 }
 
+// The same while a builtin of leshnici's runs in the shell: the signal that ends
+// it, or 0. The terminal is the shell's once the producers are gone, and a reader
+// of its own stops where it is.
+int tree_walking_executor::look_in_utility() noexcept {
+	if (_stage_job == nullptr || _stage_job->in_child)
+		return 0;
+	g_stage_news = 0;
+	(void)look_at_producers();
+	const pid_t group = stage_group();
+	if (group == 0)
+		reclaim_terminal();
+	else if (producer_stopped()) {
+		if (reader_can_stop() && stage_can_stop())
+			g_key_stop = 1;
+		else
+			stop_later(group);
+	}
+	int ended = 0;
+	if (interrupt_among_producers()) {
+		note_key_interrupt();
+		ended = SIGINT;
+	}
+	for (const stage_job* at = _stage_job; at != nullptr && !at->in_child; at = at->outer)
+		for (size_t i = 0; ended == 0 && i < at->pids.size(); ++i)
+			if (at->now[i] == job_phase::ended && WIFSIGNALED(at->ended[i]) &&
+			    WTERMSIG(at->ended[i]) == SIGQUIT)
+				ended = SIGQUIT;
+	look_later();
+	return ended;
+}
+
+pid_t tree_walking_executor::join_producers() noexcept {
+	if (_stage_job->in_child)
+		return 0;
+	// From here on the end of the last one no longer brings the terminal back.
+	const bool had_one = std::exchange(g_stage_beside, 1) != 0;
+	if (!had_one && g_stage_news != 0) {
+		g_stage_news = 0;
+		if (const int key = look_at_producers(); key != 0)
+			_stage_key = key;
+		look_later();
+	}
+	const pid_t group = stage_group();
+	if (group == 0 && !had_one) {
+		g_stage_beside = 0;
+		reclaim_terminal();
+	}
+	return group;
+}
+
 void tree_walking_executor::put_in_stage(pid_t pid) noexcept {
 	const pid_t group = stage_group();
 	if (group == 0)
 		return;
 	(void)::setpgid(pid, group);
 	// The key came before it was among them.
-	if (const int key = look_at_producers(); key == SIGINT || key == SIGQUIT)
+	int key = look_at_producers();
+	if (key == 0)
+		key = _stage_key;
+	_stage_key = 0;
+	if (key == SIGINT || key == SIGQUIT)
 		(void)::kill(pid, key);
 	look_later();
 }
@@ -340,12 +356,15 @@ void tree_walking_executor::leave_stages_in_child() noexcept {
 	_stage_terminal_taken = _stage_stop_owed = _stage_look_owed = false;
 	g_stage_watch = 0;
 	g_stage_news = 0;
+	g_stage_beside = 0;
 }
 
 // What became of the other stages, and what that means for the shell's own.
 void tree_walking_executor::look_at_stages() {
+	g_stage_beside = 0;
 	g_stage_news = 0;
 	_stage_look_owed = false;
+	_stage_key = 0;
 	(void)look_at_producers();
 	if (_stage_job == nullptr || _stage_job->in_child || _stage_job->cut_by != 0)
 		return;
@@ -377,7 +396,7 @@ void tree_walking_executor::look_at_stages() {
 		return;
 	}
 	const bool key = take_key_stop();
-	if (group != 0 && (running || key)) {
+	if (group != 0 && running) {
 		// The shell had the terminal, and the key: they stop first.
 		if (key)
 			(void)::kill(-group, SIGTSTP);
@@ -439,8 +458,11 @@ pid_t tree_walking_executor::reap_in_stage(std::span<const pid_t> pids, int flag
 	bool first = true;
 	for (;;) {
 		g_stage_news = 0;
-		if (const int key = look_at_producers(); key != 0 && foreground &&
-		                                        (first || tl::steady_clock::now() - joined < kDying))
+		int key = look_at_producers();
+		if (first && key == 0)
+			key = _stage_key;
+		_stage_key = 0;
+		if (key != 0 && foreground && (first || tl::steady_clock::now() - joined < kDying))
 			for (const pid_t pid : pids)
 				(void)::kill(pid, key);
 		first = false;
@@ -560,7 +582,7 @@ int tree_walking_executor::stopped_with_stages(job_table& table, job& one) {
 	return status;
 }
 
-// Between two commands of the stage, or in one that waits: the shell forks, and
+// Between two commands of the stage, or in one that waits or reads: the shell forks, and
 // the child, which goes on from here, stops as the last process of the job.
 void tree_walking_executor::suspend_stage() {
 	uint32_t offset = 0;
@@ -650,6 +672,19 @@ int tree_walking_executor::suspend_stage_in_program(const tree& t, node_index n,
 		return status;  // the child, told to go on
 	cut_stages();
 	return stopped_with_stages(table, one);
+}
+
+// In the middle of a reader of leshnici's. False when it reads on.
+bool tree_walking_executor::stop_reader_in_stage() {
+	if (!stage_can_stop() || nested_in_extension() || std::fflush(nullptr) != 0)
+		return false;
+	(void)take_key_stop();
+	suspend_stage();
+	if (_stage_job->in_child)
+		goes_on_in_a_stage();
+	else if (_stage_job->cut_by == SIGTSTP)
+		reader_went_to_a_job();
+	return true;
 }
 
 bool tree_walking_executor::stage_input_ended() {

@@ -8304,7 +8304,8 @@ bool tree_walking_executor::reader_may_be_a_job() const noexcept {
 
 void tree_walking_executor::offer_stop_to_reader(const tree& t, node_index n, const char* name) {
 	withdraw_stop();
-	if (!reader_may_be_a_job() || !extension_is_reader(_state, name))
+	const bool in_stage = _stage_job != nullptr && !_stage_job->in_child;
+	if (!(in_stage ? stage_can_stop() : reader_may_be_a_job()) || !extension_is_reader(_state, name))
 		return;
 	_reader.offer = {this, [](void* self) { static_cast<tree_walking_executor*>(self)->stop_reader(); },
 	                 [](void* self, int status) {
@@ -8317,6 +8318,10 @@ void tree_walking_executor::offer_stop_to_reader(const tree& t, node_index n, co
 }
 
 void tree_walking_executor::stop_reader() {
+	if (_stage_job != nullptr && !_stage_job->in_child) {
+		(void)stop_reader_in_stage();
+		return;
+	}
 	// What is written so far is written once. An output that fails is for the
 	// builtin's next write to find.
 	if (!reader_may_be_a_job() || std::fflush(nullptr) != 0)
@@ -8881,7 +8886,8 @@ bool tree_walking_executor::spawn_lane_fits(bool found, const spawn_context& ctx
 	// A TERMINAL to hand over. A background job and a `$( )` dropped it at
 	// `enter_subshell`; a foreground `( )` keeps it.
 	const bool terminal = _state.tty_fd() >= 0;
-	if (terminal && !(ctx.foreground && ctx.group == 0 && spawns_with_terminal()))
+	// In a last stage's group (#523) the terminal is there already.
+	if (terminal && !(ctx.foreground && (ctx.group != 0 || spawns_with_terminal())))
 		return false;
 	// Fds moved before the redirections are applied. No caller asks for this
 	// today - `run_simple_command` takes the defaults - but the order between
@@ -9392,20 +9398,23 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	sigset_t defaults;
 	_state.signals().command_defaults(defaults);
 	// The terminal's own three as well (reset_job_control_signals).
-	const int tty = ctx.foreground ? _state.tty_fd() : -1;
-#if defined(__APPLE__)
+	int tty = ctx.foreground ? _state.tty_fd() : -1;
 	if (tty >= 0) {
 		for (const int signo : {SIGTTOU, SIGTTIN, SIGTSTP})
 			sigaddset(&defaults, signo);
-		flags |= POSIX_SPAWN_START_SUSPENDED;
-	}
+		if (ctx.group != 0)
+			tty = -1;  // that group has it
+#if defined(__APPLE__)
+		else
+			flags |= POSIX_SPAWN_START_SUSPENDED;
 #endif
+	}
 	::posix_spawnattr_setsigdefault(&attr, &defaults);
 	sigset_t mask;
 	(void)::sigprocmask(SIG_BLOCK, nullptr, &mask);
 	::posix_spawnattr_setsigmask(&attr, &mask);
 	// In the last stage of a pipeline at a prompt a `$( )`'s is the producers' (#523).
-	const pid_t group = !ctx.in_shells_group ? ctx.group : _stage_job != nullptr ? stage_group() : 0;
+	const pid_t group = ctx.in_shells_group ? join_stage() : ctx.group;
 	if ((_state.forms_process_groups() && !ctx.in_shells_group) || group != 0) {
 		::posix_spawnattr_setpgroup(&attr, group);
 		flags |= POSIX_SPAWN_SETPGROUP;
@@ -11432,6 +11441,13 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	// Nothing after this point runs on success: execve replaces the image. Flush
 	// first or anything still buffered dies with it.
 	std::fflush(nullptr);
+	// In a last stage the terminal is the other stages', and nobody gives it to this
+	// process once it is the command (#523).
+	const bool in_stage = _stage_job != nullptr && !_stage_job->in_child;
+	if (in_stage) [[unlikely]] {
+		_stage_terminal_taken = true;
+		reclaim_terminal();
+	}
 	// Same reason as in become_command, and here it matters even more: there is no
 	// fork, so this process IS the one being replaced. `exec "$TESTEE"` from an
 	// interactive shell must hand over a killable SIGTERM (#52).
@@ -11458,6 +11474,8 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 	// The exec did not happen, and an interactive shell reports and carries on - so
 	// the dispositions dropped for an image that never arrived have to come back.
 	_state.signals().restore_interactive_defaults();
+	if (in_stage) [[unlikely]]
+		give_stage_terminal_back();
 	if (leaves)
 		_state.step_shell_level(1);
 	if (pipe_dropped)
@@ -12341,7 +12359,9 @@ int exit_descriptor(std::span<const pid_t> pids) noexcept {
 	} const held{*this};
 	if (pid <= 0 || (!sigs.any_signal_handler() && !sigs.interrupts_command(SIGINT)))
 		return 0;
-	const auto arrival = [&sigs]() {
+	const auto arrival = [&sigs, this]() {
+		if (g_stage_news != 0) [[unlikely]]
+			look_while_waiting();
 		if (sigs.any_pending())
 			for (int s = 1; s < kMaxSignal; ++s)
 				if (s != SIGCHLD && sigs.pending(s) &&
@@ -12997,9 +13017,11 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 	// nothing in the shell, so a child does what it would have done.
 	if (builtin.extension && hands_over_terminal()) [[unlikely]] {
 		const waits_for what = extension_waits(_state, argv.data());
+		// And in the last stage of a pipeline while the stages before it run, whose
+		// group has the terminal and its keys (#523).
 		if (what == waits_for::time ||
-		    (what == waits_for::standard_input &&
-		     !redirects_input(t, n) && ::isatty(STDIN_FILENO) != 0))
+		    (what == waits_for::standard_input && !redirects_input(t, n) &&
+		     (::isatty(STDIN_FILENO) != 0 || live_stage() != nullptr)))
 			return run_in_foreground_child(t, n, [&] {
 				if (!apply_redirections(t, n, nullptr))
 					return redirection_error_status();
@@ -13138,6 +13160,8 @@ int tree_walking_executor::run_found_command(const tree& t, node_index n, tl::ar
 		if (result.flow == control_flow::normal) [[likely]]
 			return result.status;
 		if (result.flow == control_flow::went_to_a_job) {
+			if (_stage_job != nullptr && _stage_job->cut_by == SIGTSTP) [[unlikely]]
+				return _stage_job->status;
 			note_interrupt_after_handoff(_reader.wait_status);
 			return foreground_result(t, n, _reader.pid, _reader.wait_status);
 		}

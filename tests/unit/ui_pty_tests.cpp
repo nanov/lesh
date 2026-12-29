@@ -5153,6 +5153,75 @@ TEST_P(UiPtyJobs, TheLastStageTakesWordsThatLookLikeCode) {
 	EXPECT_TRUE(shell->wait_for("five:a:")) << seen();
 }
 
+TEST_P(UiPtyJobs, TheLastStageRunsFunctionsAndShellCode) {
+	// A function named as a program, an autoloaded one, an alias, `eval`, `.`, a hook.
+	ASSERT_TRUE(run("cat() { read x; y=fun }; /bin/echo a | cat; echo one:$x:$y:; unset -f cat")) << seen();
+	EXPECT_TRUE(shell->wait_for("one:a:fun:")) << seen();
+	ASSERT_TRUE(run("mkdir ~/fn; echo 'read x; y=auto' >~/fn/af; fpath=(~/fn); autoload af; /bin/echo b | af; "
+	                "echo two:$x:$y:")) << seen();
+	EXPECT_TRUE(shell->wait_for("two:b:auto:")) << seen();
+	ASSERT_TRUE(run("alias rd='read x'")) << seen();
+	ASSERT_TRUE(run("/bin/echo c | rd; echo three:$x:")) << seen();
+	EXPECT_TRUE(shell->wait_for("three:c:")) << seen();
+	ASSERT_TRUE(run("echo 'read y' >~/code; /bin/echo d | eval 'read x'; /bin/echo e | . ~/code; echo four:$x$y:"))
+		<< seen();
+	EXPECT_TRUE(shell->wait_for("four:de:")) << seen();
+	ASSERT_TRUE(run("chpwd() { z=$(/bin/echo hook) }; /bin/echo f | { read x; cd / }; unset -f chpwd; echo five:$x$z:"))
+		<< seen();
+	EXPECT_TRUE(shell->wait_for("five:fhook:")) << seen();
+	// `exit` in a function is the shell's. A job it starts is, too.
+	ASSERT_TRUE(run("/bin/echo g | { read x; /bin/sleep 0.2 & wait; z=waited }; echo six:$x:$z:")) << seen();
+	EXPECT_TRUE(shell->wait_for("six:g:waited:")) << seen();
+	ASSERT_TRUE(run("ff() { sleep 1000 & wait; echo wr$((1 + 1))ong }")) << seen();
+	shell->type("/bin/sh -c 'echo up-$((1 + 1)); exec sleep 1000' | { read x; echo $x; ff }\r");
+	ASSERT_TRUE(shell->wait_until_up() && shell->wait_until_running("sleep", 2)) << seen();
+	shell->type("\x03");
+	ASSERT_TRUE(run("echo \"st:$?:\"")) << seen();
+	EXPECT_TRUE(shell->wait_for("st:130:")) << seen();
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+	// `exec` has the terminal.
+	ASSERT_TRUE(run("gg() { read x; exec /bin/sh -c 'echo ex-$((1 + 1)); read q </dev/tty; echo q:$q:' }")) << seen();
+	shell->type("/bin/sh -c 'echo h; exec sleep 1000' | gg\r");
+	ASSERT_TRUE(shell->wait_for("ex-2")) << seen();
+	shell->type("l\r");
+	EXPECT_TRUE(shell->wait_for("q:l:")) << seen();
+}
+
+TEST_P(UiPtyJobs, LeshnicisBuiltinsInTheLastStage) {
+	ASSERT_TRUE(run("set -o leshnici; mkfifo ~/fifo; echo a >~/ff")) << seen();
+	ASSERT_TRUE(run("print -l ff ff | while read f; do x=$x$(head -1 ~/$f); head -1 ~/$f; done; echo one:$x:")) << seen();
+	EXPECT_TRUE(shell->wait_for("one:aa:")) << seen();
+	// Reading the pipe, and waiting for a file, with the producer alive and over.
+	for (const std::string producer : {"sleep 1000", "/bin/echo a"}) {
+		for (const std::string stage : {"cat", "cat ~/fifo", "tail -f ~/ff"}) {
+			if (producer != "sleep 1000" && stage == "cat")
+				continue;
+			const std::string line =
+				producer + " | { echo up-$((1 + 1)); " + stage + "; echo wr$((1 + 1))ong }; echo wr$((1 + 1))ong\r";
+			std::size_t up = shell->count_of("up-2") + 1;
+			const std::size_t ended = shell->count_of("st:130:") + 1;
+			shell->type(line);
+			// Darwin drops a stop signal for a process that is in the middle of an exec.
+			const auto runs = [&] { return producer != "sleep 1000" || shell->wait_until_running("sleep"); };
+			ASSERT_TRUE(shell->wait_until_up(up) && runs()) << line << seen();
+			shell->type("\x03");
+			ASSERT_TRUE(run("echo \"st:$?:\"")) << line << seen();
+			ASSERT_TRUE(shell->wait_for("st:130:", ended)) << line << seen();
+			const std::size_t stopped = shell->count_of("lesh: suspended") + 1;
+			shell->type(line);
+			ASSERT_TRUE(shell->wait_until_up(up + 1) && runs()) << line << seen();
+			shell->type("\x1a");
+			ASSERT_TRUE(shell->wait_for("lesh: suspended", stopped) && prompt()) << line << seen();
+			shell->type("fg\r");
+			ASSERT_TRUE(shell->wait_until_none_stopped()) << line << seen();
+			shell->type("\x03");
+			ASSERT_TRUE(run("echo \"left:$(jobs | wc -l | tr -d ' '):\"")) << line << seen();
+			ASSERT_TRUE(shell->wait_for("left:0:", up / 2 + 1)) << line << seen();
+		}
+	}
+	EXPECT_EQ(shell->count_of("wr2ong"), 0u) << seen();
+}
+
 TEST_P(UiPtyJobs, WhatTheLastStageReadsAndWritesByTheWay) {
 	ASSERT_TRUE(run("/bin/echo a | read x </dev/null; echo one:$x:")) << seen();
 	EXPECT_TRUE(shell->wait_for("one:a:")) << seen();
@@ -5370,8 +5439,9 @@ TEST_P(UiPtyJobs, ControlZInAHooksLastStageAfterItsProducers) {
 	EXPECT_TRUE(shell->wait_for("end:h:") && prompt()) << seen();
 }
 
-TEST_P(UiPtyJobs, TheLastStageStaysAProcessWhereItIsNotPlain) {
-	// `exec cmd`, unlike zsh: nobody means to close the terminal with a pipeline.
+TEST_P(UiPtyJobs, TheLastStageThatStaysAProcess) {
+	// `exec cmd` as the whole stage, unlike zsh: nobody means to close the terminal
+	// with a pipeline.
 	ASSERT_TRUE(run("/bin/echo a | exec cat; echo one-$((1 + 1))")) << seen();
 	EXPECT_TRUE(shell->wait_for("one-2")) << seen();
 	ASSERT_TRUE(run("x=0; /bin/echo a | (read x); echo two:$x:")) << seen();
