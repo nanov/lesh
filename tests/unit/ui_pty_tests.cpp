@@ -543,6 +543,11 @@ public:
 		                  std::chrono::seconds{10});
 	}
 
+	[[nodiscard]] bool wait_until_stopped(std::ptrdiff_t count) {
+		return read_until([&] { return std::ranges::count_if(session_members(_session), is_stopped) == count; },
+		                  std::chrono::seconds{10});
+	}
+
 	// `times` processes of the session run `program`: they are through exec, where
 	// macOS loses a SIGTSTP (see `announced_to_stop`).
 	[[nodiscard]] bool wait_until_running(std::string_view program, std::ptrdiff_t times = 1) {
@@ -5974,25 +5979,48 @@ TEST_P(UiPtyJobs, MonitorIsOnAtAPromptAndTurnsOffWhereItMay) {
 		"say() { /bin/sleep 1000 & set -o > \"$HOME/o\"; [ $(ps -o pgid= -p $!) = $! ]; group=$?; "
 		"case $- in *m*) flag=m;; *) flag=no;; esac; "
 		"echo row-$1:$flag:$(grep monitor \"$HOME/o\" | tr -d ' \\t'):$group-; kill -9 $!; }";
-	const auto row = [&](std::string_view name, bool on) {
-		return shell->wait_for("row-" + std::string{name} + (on ? ":m:monitoron:0-" : ":no:monitoroff:1-"));
+	const auto row = [&](std::string_view name, bool on, bool leads) {
+		return shell->wait_for("row-" + std::string{name} + (on ? ":m:monitoron:" : ":no:monitoroff:") +
+		                       (leads ? "0-" : "1-"));
 	};
 	ASSERT_TRUE(run(say)) << seen();
 	ASSERT_TRUE(run("say a; set +m; say b; set +o monitor; say c; (case $- in *m*) echo sub-\"m\";; *i*) echo sub-\"i\";; esac)")) << seen();
-	// The editor's job control is not a line's to end (ADR-0015). A subshell has
-	// none, and zsh says so.
-	EXPECT_TRUE(row("a", true) && row("b", true) && row("c", true)) << seen();
+	// The editor's job control is not a line's to end (ADR-0015), but a job begins
+	// without it (#541). A subshell has none, and zsh says so.
+	EXPECT_TRUE(row("a", true, true) && row("b", true, false) && row("c", true, false)) << seen();
 	EXPECT_TRUE(shell->wait_for("sub-i")) << seen();
 	for (const char* preset : {"bash", "sh"}) {
 		SCOPED_TRACE(preset);
 		start(preset);
 		ASSERT_TRUE(run(say)) << seen();
 		ASSERT_TRUE(run("say a; set +m; say b; set -m; say c; (set +e; say d)")) << seen();
-		EXPECT_TRUE(row("a", true) && row("b", false) && row("c", true)) << seen();
+		EXPECT_TRUE(row("a", true, true) && row("b", false, false) && row("c", true, true)) << seen();
 		// Told from its parent, whose job control it does not have.
 		EXPECT_TRUE(shell->wait_for("row-d:m:monitoron:1-")) << seen();
 		ASSERT_TRUE(run("(set -m; say e)")) << seen();
-		EXPECT_TRUE(row("e", true)) << seen();
+		EXPECT_TRUE(row("e", true, true)) << seen();
+	}
+}
+
+// #541: SIGINT and SIGQUIT are ignored in a job that begins without job control, and the
+// stop signals are not. The job is asked, because it would not stop here: it is in the
+// group of a session leader, where the kernel drops SIGTSTP, SIGTTIN and SIGTTOU.
+TEST_P(UiPtyJobs, AJobWithoutJobControlIgnoresTheInterruptsAlone) {
+	const std::string interrupts = std::to_string(SIGINT) + ',' + std::to_string(SIGQUIT) + ',';
+	const std::string all = std::to_string(SIGINT) + ' ' + std::to_string(SIGQUIT) + ' ' +
+	                        std::to_string(SIGTSTP) + ' ' + std::to_string(SIGTTIN) + ' ' +
+	                        std::to_string(SIGTTOU);
+	const std::string probe =
+		"/usr/bin/perl -MPOSIX -e 'print shift, \":\", (map { my $o = POSIX::SigAction->new; "
+		"sigaction($_, undef, $o); $o->handler eq \"IGNORE\" ? \"$_,\" : () } @ARGV), \"-\\n\"' ";
+	for (const char* preset : {"", "bash", "sh"}) {
+		SCOPED_TRACE(preset);
+		start(preset);
+		ASSERT_TRUE(run("set +m; " + probe + "row-one " + all + " &")) << seen();
+		EXPECT_TRUE(shell->wait_for("row-one:" + interrupts + "-")) << seen();
+		// One that the user ignores stays ignored.
+		ASSERT_TRUE(run("trap '' TSTP; " + probe + "row-two " + all + " &")) << seen();
+		EXPECT_TRUE(shell->wait_for("row-two:" + interrupts + std::to_string(SIGTSTP) + ",-")) << seen();
 	}
 }
 

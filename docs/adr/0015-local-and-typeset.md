@@ -177,7 +177,9 @@ is "neither `-c` nor a script operand", zle is an interactive shell that took
 a terminal, monitor is the session's job control (`forms_process_groups`),
 and singlecommand is never on, as lesh has no `-t`. Turning zle or monitor off
 is accepted as zsh accepts it and changes nothing, since a script cannot turn
-lesh's editor or job control off; the listing still shows them on. `set -m` and
+lesh's editor or job control off; the listing still shows them on. Two things do
+follow `set +m` at a prompt there: job notices stop, and a `&` job begins without
+job control, in the shell's group with SIGINT and SIGQUIT ignored (#541). `set -m` and
 `set -o monitor` are POSIX's: in the bash and sh presets they turn job control
 on and off, in a script too (#275), as bash and dash do. At a prompt it starts
 on, in `$-` and in `set -o` as well, so `set +m` there works at once. A subshell

@@ -8216,6 +8216,15 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 	if (!_disowned.empty()) [[unlikely]]
 		reap_disowned();
 	const bool disown = t[n].aux != 0;  // kAsyncDisown
+	// zsh's `set +m` at a prompt: lesh's job control stays on (ADR-0015), but this job
+	// begins without it, in the shell's group and out of Ctrl-C's reach (#541).
+	struct uncontrolled {
+		shell_state& state;
+		const bool was;
+		~uncontrolled() { state.set_forms_process_groups(was); }
+	} const job_control{_state, _state.forms_process_groups()};
+	if (_state.like_zsh() && !_state.opts().job_notices)
+		_state.set_forms_process_groups(false);
 	// `%1 &` is `bg %1`.
 	if (t.text_of(t[t.child_of(t[n], 0)]).starts_with('%') &&
 	    _state.current_emulation().shell != emulation::sh) [[unlikely]]
@@ -8250,7 +8259,7 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 		join_job(0, /*foreground=*/false, 0);
 		_state.enter_subshell();
 		if (!controlled) {
-			_state.signals().ignore_interrupts_for_async();
+			begin_without_job_control();
 			stdin_from_dev_null();
 		}
 		_exit_trap_ran = false;
@@ -9726,6 +9735,22 @@ void tree_walking_executor::quit_after_handoff() {
 		sigs.note_pending(SIGQUIT);
 	else if (sigs.interactive_defaults())
 		abandon_line(128 + SIGQUIT);
+}
+
+// A `&` job without job control ignores SIGINT and SIGQUIT (POSIX XCU 2.11), and at a
+// prompt not the stop signals that the shell ignores for itself alone (#541).
+void tree_walking_executor::begin_without_job_control() noexcept {
+	const signal_state& sigs = _state.signals();
+	_state.signals().ignore_interrupts_for_async();
+	// bash and dash leave them ignored in a `$( )` under job control.
+	if (!_state.interactive() || (!_state.like_zsh() && _state.opts().monitor))
+		return;
+	struct sigaction dfl{};
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	for (const int signo : {SIGTTOU, SIGTTIN, SIGTSTP})
+		if (!sigs.ignore_reaches_command(signo))
+			(void)sigaction(signo, &dfl, nullptr);
 }
 
 // SIGPIPE TO THE DEFAULT FOR A COMMAND ABOUT TO EXEC, unless the shell's own
@@ -14662,7 +14687,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			// stage of `a | b &` the same, stage by stage.
 			_state.enter_subshell(!background);
 			if (background && !controlled) {
-				_state.signals().ignore_interrupts_for_async();
+				begin_without_job_control();
 				if (i == 0)
 					stdin_from_dev_null();
 			}

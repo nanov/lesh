@@ -2082,6 +2082,7 @@ private:
 	// reason the conformance corpus cannot see any of this.
 	void note_interrupt_after_handoff(int wait_status);
 	[[gnu::cold]] void quit_after_handoff();
+	void begin_without_job_control() noexcept;
 	// Whether a foreground job of this shell gets the terminal, in a group of
 	// its own: the jobs a keyboard_relay is for.
 	[[nodiscard]] bool hands_over_terminal() const noexcept {
