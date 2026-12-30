@@ -657,6 +657,7 @@ private:
 	                     source_kind kind, int status);
 	void echo_if_verbose(std::string_view unit, bool enabled);
 	int run_node(const syntax::tree& t, syntax::node_index n);
+	[[gnu::cold, gnu::noinline]] void empty_last_argument();  // `$_`
 	// run_node's cases, each a tail call (#485).
 	// Out of line, or the largest of them is a part of run_node again.
 	template <auto Body, bool Construct = false>

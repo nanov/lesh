@@ -70,3 +70,10 @@ a=A; echo {$a,b}_{c,d} $a{_x,b} {01..003}; HOME=/h; echo ~{/src,}
 
 --- $! before any job
 echo "[$!]"; wait $! 2>/dev/null; echo $?
+
+--- $_ is empty in a compound command and after it (#471)
+: foo; ( echo "[$_]" ); echo "[$_]"; : foo; ( : a ); echo "[$_]"; : foo; { echo "[$_]"; : b; }; echo "[$_]"
+: foo; for x in 1 2; do echo "[$_]"; done; : foo; case x in x) echo "[$_]";; esac; : foo; if [[ a = a ]]; then echo "[$_]"; fi
+: foo; repeat 1 echo "[$_]"; : foo; { echo "[$_]"; } | cat; : foo; case $_ in foo) echo y;; *) echo n;; esac
+: foo; [[ a = a ]]; echo "[$_]"; : foo; (( 1 )); echo "[$_]"; : foo; echo $(echo "[$_]")
+: foo; () { echo "[$_]"; } a b; : foo; () { echo "[$_]"; }

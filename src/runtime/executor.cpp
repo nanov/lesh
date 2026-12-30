@@ -5557,13 +5557,25 @@ bool tree_walking_executor::run_exit_action(int& status) {
 #define LESH_TAIL
 #endif
 
+void tree_walking_executor::empty_last_argument() {
+	std::ignore = _state.set("_", "");
+}
+
 // One kind of command, and its status in $pipestatus after it.
 template <auto Body, bool Construct>
 int tree_walking_executor::run_noted(const tree& t, node_index n) {
 	// zsh's short forms nest with no list between them: `repeat 1 repeat 1 f`.
-	if constexpr (Body != &tree_walking_executor::run_simple_command)
+	using self = tree_walking_executor;
+	if constexpr (Body != &self::run_simple_command) {
 		if (stack_room::low()) [[unlikely]]
 			return out_of_stack();
+		// `$_` is empty in a compound command and after it, until a command in it has a
+		// word (#471). bash leaves it.
+		if constexpr (Body != &self::run_arith_command && Body != &self::run_conditional &&
+		              Body != &self::run_function_definition)
+			if (_keeps_last_argument && _state.like_zsh()) [[unlikely]]
+				empty_last_argument();
+	}
 	const int status = (this->*Body)(t, n);
 	return noted(t, n, Construct ? construct_status(status) : status);
 }
@@ -7751,11 +7763,16 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		trace_command(no_prefix, argv.data());
 	}
 	int status = 0;
-	(void)try_run_function(t, argv, status, nullptr);
-	if (_keeps_last_argument) [[unlikely]] {
+	const auto note_words = [&] {
+		if (!_keeps_last_argument)
+			return;
 		argv[0] = nullptr;  // with no argument `$_` is empty
 		note_last_argument(argv);
-	}
+		argv[0] = name;
+	};
+	note_words();
+	(void)try_run_function(t, argv, status, nullptr);
+	note_words();
 	if (redirected) {
 		flush_command_streams();
 		restore_fds(saved);
