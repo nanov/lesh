@@ -247,8 +247,16 @@ uintmax_t unsigned_of(engine& e, const char* text) {
 		return 0;
 	if (quoted_character(text))
 		return character_code(e, text + 1);
-	if (e.zsh)
+	if (e.zsh) {
+		// All 64 bits, which an expression's integers do not have (#471).
+		const bool hex = text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+		const std::string_view digits{text + (hex ? 2 : 0)};
+		const digit_run run = scan_digits(digits, hex ? 16 : 10, UINT64_MAX);
+		if (run.consumed != 0 && run.consumed == digits.size() && !run.overflowed &&
+		    (hex || digits[0] != '0'))
+			return run.value;
 		return static_cast<uintmax_t>(zsh_integer(e, text));
+	}
 	const c_integer n = scan_c_integer(text, numeric_site::printf_argument);
 	uintmax_t value = 0;
 	if (n.overflowed)

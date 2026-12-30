@@ -121,3 +121,8 @@ done
 
 --- print -P's operands are one text for the attributes (#486)
 TERM=xterm-256color; print -P '%F{yellow}a' '%Bb%bc%f' | od -An -c | tr -d ' \n'
+
+--- the unsigned conversions take 64 bits (#471)
+printf '%u\n' 18446744073709551615 9223372036854775808 0xffffffffffffffff -1 010 1+1 0; echo $?
+printf '%x %o %X|%22u|%-22u|%022u\n' 18446744073709551615 18446744073709551615 9223372036854775808 18446744073709551615 18446744073709551615 9223372036854775808
+print -f '%u\n' 18446744073709551615
