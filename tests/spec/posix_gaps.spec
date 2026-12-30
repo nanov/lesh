@@ -428,16 +428,16 @@ PPID=42; echo "$PPID"
 outer=$PPID; inner=$( echo "$PPID" ); [ "$outer" = "$inner" ] && echo same
 
 --- an async command inside a brace group runs in the background
-F=/tmp/lesh_spec_fifo_brace; rm -f $F; mkfifo $F; { echo foo >$F & }; cat $F; rm -f $F
+F=/tmp/lesh_spec_bg.$$ i=0; rm -f $F; { (until [ -e $F ] || [ $i = 500 ]; do sleep 0.02; i=$((i+1)); done; echo bg) & }; echo fg; : >$F; wait; rm -f $F
 
 --- an async command inside a subshell runs in the background
-F=/tmp/lesh_spec_fifo_sub; rm -f $F; mkfifo $F; (echo foo >$F &); cat $F; rm -f $F
+F=/tmp/lesh_spec_bg.$$ i=0; rm -f $F $F.done; ({ until [ -e $F ] || [ $i = 500 ]; do sleep 0.02; i=$((i+1)); done; echo bg; : >$F.done; } &); echo fg; : >$F; until [ -e $F.done ] || [ $i = 500 ]; do sleep 0.02; i=$((i+1)); done; rm -f $F $F.done
 
 --- an async command inside a loop body runs in the background
-F=/tmp/lesh_spec_fifo_loop; rm -f $F; mkfifo $F; for i in 1; do echo foo >$F & done; cat $F; rm -f $F
+F=/tmp/lesh_spec_bg.$$ i=0; rm -f $F; for j in 1; do (until [ -e $F ] || [ $i = 500 ]; do sleep 0.02; i=$((i+1)); done; echo bg) & done; echo fg; : >$F; wait; rm -f $F
 
 --- a redirection to a FIFO is opened once, not speculatively
-F=/tmp/lesh_spec_fifo_once; rm -f $F; mkfifo $F; cat $F & echo foo >$F; wait; rm -f $F
+F=/tmp/lesh_spec_fifo.$$; rm -f $F $F.out; mkfifo $F; cat $F >$F.out & sh -c 'echo foo; i=0; until [ -s "$1" ] || [ $i = 500 ]; do sleep 0.02; i=$((i+1)); done' sh $F.out >$F; wait; cat $F.out; rm -f $F $F.out
 
 --- ! negates a command's status
 ! false; echo $?; ! true; echo $?
