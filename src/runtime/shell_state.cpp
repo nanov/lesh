@@ -4562,6 +4562,8 @@ template <bool Whole>
 				return Whole ? lookup_value(end, out) : peek_value(end, out);
 			out.is_array = false;
 			out.shape = array_shape::dense;
+			if constexpr (!Whole)
+				return peek_reference(name, out);
 			return lookup_reference(name, out.scalar);
 		}
 		if (name != "LINENO") {

@@ -1655,6 +1655,39 @@ private:
 		_tree.set_token(_index, t);
 	}
 
+	// bash's `let x=( 1 + 2 )` (#471): what stands in the parentheses right after
+	// the `=` belongs to the word, blanks and quotes too, for `let` to evaluate.
+	// The word at `at`, with the `(` as the current token.
+	[[gnu::noinline, gnu::cold, clang::minsize]] node_index let_operand(uint32_t at) noexcept {
+		const std::string_view text = text_of_token(at);
+		const uint32_t start = _tree.token_at(at).offset;
+		if ((peek().flags & flag_preceded_by_blank) != 0 || !_alias_stack.empty() ||
+		    text.size() < 2 || !shell_name::starts(text) || text.back() != '=')
+			return word_node(at, node_kind::word);
+		uint32_t end = 0;
+		for (int depth = 0;;) {
+			const token& t = peek();
+			if (t.kind == token_kind::lparen)
+				++depth;
+			else if (t.kind == token_kind::rparen)
+				--depth;
+			else if (t.kind == token_kind::end)
+				mark_incomplete();
+			if (t.kind != token_kind::rparen && t.kind != token_kind::newline && ends_command(t.kind))
+				return error_node(at, parse_error::unexpected_operator);
+			end = t.end_offset();
+			advance();
+			if (depth == 0)
+				break;
+		}
+		// In place: a token of its own would stand behind the one already looked at.
+		token whole = _tree.token_at(at);
+		whole.length = end - start;
+		whole.flags &= flag_preceded_by_blank;
+		_tree.set_token(at, whole);
+		return word_node(at, node_kind::word);
+	}
+
 	node_index parse_brace_group() noexcept {
 		const uint32_t first = _index;
 		const uint32_t mark = mark_scratch();
@@ -3298,6 +3331,8 @@ private:
 					} else {
 						seen_command_name = true;
 						declaring = declares_arrays(text_of_token(at));
+						if (_bash_grammar) [[unlikely]]
+							letting = text_of_token(at) == "let";
 						if (!declaring && _posix_declarations &&
 						    posix_declaration(text_of_token(at))) [[unlikely]] {
 							declaring = true;
@@ -3332,6 +3367,9 @@ private:
 						                                               extended_operand)));
 						continue;
 					}
+				} else if (letting && peek().kind == token_kind::lparen) [[unlikely]] {
+					_scratch.push(let_operand(at));
+					continue;
 				}
 				_scratch.push(word_node(at, kind, role));
 				continue;

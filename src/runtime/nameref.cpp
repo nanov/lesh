@@ -88,6 +88,13 @@ bool shell_state::resolve_reference(std::string_view name, tl::string& out) cons
 	return true;
 }
 
+[[clang::minsize]] bool shell_state::peek_reference(std::string_view name, parameter_value& out) const {
+	const bool found = lookup_reference(name, out.scalar);
+	std::string_view target;
+	out.is_array = reference_target(name, target) && target.ends_with("[@]");
+	return found || out.is_array;
+}
+
 bool shell_state::lookup_reference(std::string_view name, std::string_view& value) const {
 	const std::string_view end = followed(name);
 	if (end != name)

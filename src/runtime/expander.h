@@ -1099,6 +1099,10 @@ private:
 		bool no_content = false;
 		bool found = false;
 	};
+	// A nameref to `a[@]`, which is joined but in bash's `"$r"`: a field an element (#471).
+	[[gnu::cold, gnu::noinline]] bool expand_listed_reference(array_step& step, std::string_view body,
+	                                                          expand_context ctx,
+	                                                          tl::arena_array<std::string_view>& out) noexcept;
 	// `end` is where the parameter's segment ends in `text`, which an unbraced
 	// `$f[...]` or `$#f` reads past.
 	[[nodiscard, gnu::noinline]] array_step expand_array_parameter(

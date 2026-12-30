@@ -32,3 +32,9 @@ declare -n a=b b=a; echo "[$a]"
 
 --- for gives the nameref a new target
 x=1 y=2; declare -n r; for r in x y; do echo $r; r=9; done; echo $x$y
+
+--- a nameref to a[@] is a field an element in double quotes (#471)
+a=('A B' '' C); declare -n r='a[@]' r2=r; printf '<%s>' "$r" "x$r2-y" "$r$r"; echo; for i in "$r"; do echo "[$i]"; done
+b=("$r" d); echo ${#b[@]}; x="$r"; echo "$x"; f() { local -n l=$1; echo $# $l; set -- "$l"; echo $#; }; f 'a[@]'
+a=('A B' C); echo "x${r}y"; case "$r" in "A B C") echo same;; esac; set -- "${r}"; echo $#; a=(); set -- "$r"; echo $#; unset a; set -- "$r"; echo $#; a=x; set -- "$r"; echo $# $1; declare -n s='a[*]'; a=(1 2); set -- "$s"; echo $# "$1"
+unset a; declare -n t='a[@]'; echo "${t-no}" ${t+set}; a=('A B' C); printf '<%s>' "$t:$t" "${t%C}" "${t:-no}"; echo

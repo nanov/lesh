@@ -33,3 +33,8 @@ b=('b[0]+b[0]'); (echo $((b[0])); echo no) 2>/dev/null; echo $?
 
 --- a chain of names is 1,022 deep and no deeper
 for ((i = 0; i < 1022; i++)); do printf -v "x$i" %s "x$((i + 1))"; done; x1022=5; echo $((x0)); x1022=x1023 x1023=5; (echo $((x0))) 2>/dev/null; echo $?
+
+--- let with parentheses behind the = (#471)
+let x=( 1 ); echo $? $x; let y=( x + 2 ) z=( y * 3 ); echo $y $z; let x+=(3) a[1]=("4"+$y); echo $x ${a[1]}
+let x=( 0 ); echo $?; let x=(1 y=2) 2>/dev/null; echo $?; let x=( 1,
+ 5 ); echo $x; let x=( 2*3 ) && echo $x

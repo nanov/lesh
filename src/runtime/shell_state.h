@@ -3256,6 +3256,9 @@ private:
 	[[nodiscard, gnu::noinline, gnu::cold]] std::string_view before_write(std::string_view name);
 	[[nodiscard, gnu::noinline, gnu::cold]] bool lookup_reference(std::string_view name,
 	                                                              std::string_view& value) const;
+	// The same for peek_value, where `a[@]` is an Array: no short lane takes it (#471).
+	[[nodiscard, gnu::noinline, gnu::cold]] bool peek_reference(std::string_view name,
+	                                                            parameter_value& out) const;
 	// The refusal was reported where it happened.
 	static void refusal_was_reported() noexcept;
 

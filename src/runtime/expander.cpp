@@ -2912,6 +2912,8 @@ expander::array_step expander::expand_array_parameter(
 		step.found = lookup_parameter(name, step.value, is_array);
 		if (!is_array)
 			return step;
+		if (_options.on(zsh_opt::opt::basharrays) && expand_listed_reference(step, body, ctx, out))
+			return step;
 		step.found = false;
 		step.value = {};
 		// Under ksharrays (#345) an Array without a subscript is its first
@@ -8312,6 +8314,27 @@ bool expander::expand_indirect(std::string_view spec, expand_context ctx,
 	return true;
 }
 
+[[clang::minsize]] bool expander::expand_listed_reference(array_step& step, std::string_view body, expand_context ctx,
+                                       tl::arena_array<std::string_view>& out) noexcept {
+	std::string_view target;
+	if (!_params.reference_target(step.name, target))
+		return false;
+	std::string_view next;
+	for (int depth = 0; depth < 8 && _params.reference_target(target, next); ++depth)
+		target = next;
+	if (!target.ends_with("[@]"))
+		return false;
+	if (step.op == param_op::none && body.size() > 1 && body[1] != '{' && ctx.double_quoted &&
+	    ctx.fields) {
+		step.status = expand_rebuilt({}, pin(target), {}, ctx, out);
+		step.no_content = _saw_empty_at;
+		step.handled = true;
+	} else {
+		step.found = _params.lookup(step.name, step.value);
+	}
+	return true;
+}
+
 // `${!a[@]}` and `${!a[*]}` (#348): an Array's indices, 0-based as ksharrays
 // counts them, laid out as the elements of `${a[@]}` and `${a[*]}` would be. A
 // set scalar is element 0, and an unset name has none - bash's answers. False
@@ -10587,6 +10610,7 @@ bool expander::expand_bare_variable(std::string_view text, bool one_value,
 			out.push(own_field(v.scalar));
 		return true;
 	}
+	// bash's nameref to `a[@]` is a list there (expand_listed_reference).
 	// Quoted, or in a role that takes one value: the value, and an empty one
 	// when unset - `"$unset"` is one empty field where `$unset` above is none.
 	out.push(own_field(found ? v.scalar : std::string_view{}));
