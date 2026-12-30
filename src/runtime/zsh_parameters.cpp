@@ -72,7 +72,8 @@ shell_state::zsh_array shell_state::find_zsh_array(std::string_view name) const 
 		if (row.name == name)
 			return like_zsh() && (row.what < zsh_array::epochtime || module_parameter_on(name)) &&
 			               // Nor behind a local that was unset.
-			               !(row.what == zsh_array::signals && (_computed.signals_unset || is_local(name)))
+			               !(row.what != zsh_array::argv && is_local(name)) &&
+			               !(row.what == zsh_array::signals && _computed.signals_unset)
 			           ? row.what
 			           : zsh_array::none;
 	return zsh_array::none;

@@ -59,6 +59,11 @@ g() { signals[1]=ZERO; }; g; print $signals[1,2] ${#signals}; signals+=(more); p
 f() { local signals=x; unset signals; echo ${+signals} "$signals" ${(t)signals}; g; set | grep -c '^signals='; signals=y; echo $signals ${(t)signals}; }; g() { echo ${+signals}; }; f; echo $signals[1] ${(t)signals}
 f() { typeset -h +g -m 'sig*'; unset -m 'sig*'; typeset + | grep signals; echo ${+signals}; }; f; echo ${#signals}; unset signals; f() { local signals; echo ${+signals}; }; f; echo ${+signals}
 
+--- a local dirstack, funcstack and the like that is unset is gone until the return (#550)
+f() { local dirstack; unset dirstack; echo ${+dirstack}; g; dirstack=(/a /b); echo $dirstack; }; g() { echo ${+dirstack} ${+funcstack}; }; f; g
+f() { local -a funcstack functrace historywords; unset funcstack functrace historywords; echo ${+funcstack} "[$funcstack]" ${+functrace} ${+historywords}; }; f; echo ${+historywords}
+f() { local -h reswords; echo ${+reswords} "[$reswords]"; unset reswords; echo ${+reswords}; }; f; echo ${+reswords}
+
 --- a local array signals, unset, read from a call within, and written with -g (#534)
 f() { local -a signals=(a); unset signals; echo ${+signals} ${#signals}; g; }; g() { echo ${+signals} ${#signals} "[$signals[1]]"; }; f; g; echo ${#signals}
 f() { local signals=1; typeset -g signals=(x); echo $signals ${(t)signals}; unset signals; echo ${+signals}; typeset -g signals=(y z); echo $signals ${(t)signals}; }; f; echo ${#signals} $signals[1] ${(t)signals}
