@@ -122,6 +122,27 @@ void decorations::drop_texts() noexcept {
 	_texts.clear();
 }
 
+void decorations::replaced(std::size_t from, std::size_t to, std::size_t length) {
+	const std::size_t was = to - from;
+	for (layer& one : _layers) {
+		(void)tl::erase_if(one.spans, [&](decoration_span& span) {
+			if (span.end <= from)
+				return false;
+			const bool behind = span.start >= to;
+			const bool around = span.start <= from && span.end >= to && span.end - span.start > was;
+			if (behind)
+				span.start = span.start - was + length;
+			if (behind || around)
+				span.end = span.end - was + length;
+			return !behind && !around;
+		});
+		for (virtual_text& text : one.texts)
+			if (text.at >= to)
+				text.at = text.at - was + length;
+	}
+	rebuild();
+}
+
 void decorations::clear() noexcept {
 	// `clear()` and not assignment, on all three: the capacity a steady state of
 	// keystrokes grew to is the whole reason a warm line does not allocate, and

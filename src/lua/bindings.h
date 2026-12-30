@@ -31,7 +31,7 @@ class runtime;
 // built in C, and those the prelude defines. The types' drift test reads both
 // (#287).
 inline constexpr std::string_view kNativeNames[] = {
-	"cmd", "source", "reload", "in_subshell", "plugins", "term", "sound", "version",
+	"cmd", "source", "reload", "in_subshell", "plugins", "abbr", "term", "sound", "version",
 };
 inline constexpr std::string_view kPreludeNames[] = {
 	"api", "opt", "var", "env", "alias", "keys", "actions", "keymaps", "keymap", "action", "theme",

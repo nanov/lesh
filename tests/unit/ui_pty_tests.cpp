@@ -15462,3 +15462,209 @@ TEST(UiPty, AConfigsOwnSudoWidgetWins) {
 	shell.type("word\x1b\x1b\r");
 	ASSERT_TRUE(shell.wait_for("own word")) << shell.seen();
 }
+
+// --- abbreviations (#383) -----------------------------------------------------------
+
+// Asks for the line after some keys, and empties it.
+class line_probe {
+public:
+	static constexpr const char* rc =
+		"seen() { print -rn -- \"$LBUFFER@$RBUFFER\"$'\\x02' >$HOME/line; BUFFER=''; }\n"
+		"zle -N seen; for m in emacs viins; do bindkey -M $m '^G' seen; done\n";
+
+	line_probe(const scratch_home& home, shell_on_a_pty& shell) : _file(home.path() + "/line"), _shell(shell) {}
+
+	[[nodiscard]] std::string after(std::string_view keys) {
+		std::filesystem::remove(_file);
+		_shell.type(keys);
+		_shell.type("\x07");
+		for (int i = 0; i < 1000; ++i) {
+			std::ifstream in{_file, std::ios::binary};
+			const std::string line{std::istreambuf_iterator<char>{in}, {}};
+			if (line.ends_with('\x02'))
+				return line.substr(0, line.size() - 1);
+			_shell.drain_for(std::chrono::milliseconds{5});
+		}
+		return "<nothing>";
+	}
+
+private:
+	std::string _file;
+	shell_on_a_pty& _shell;
+};
+
+[[nodiscard]] std::string unescaped(std::string_view text) {
+	std::string out;
+	for (std::size_t i = 0; i < text.size(); ++i) {
+		if (text[i] != '\\' || i + 1 == text.size()) {
+			out += text[i];
+			continue;
+		}
+		const char c = text[++i];
+		if (c == 'x' && i + 2 < text.size()) {
+			out += static_cast<char>(std::stoi(std::string{text.substr(i + 1, 2)}, nullptr, 16));
+			i += 2;
+		} else {
+			out += c == 'r' ? '\r' : c == 'n' ? '\n' : c == 't' ? '\t' : c;
+		}
+	}
+	return out;
+}
+
+// The cases are fish 4.9.3's own answers; tools/fish_abbreviations.py asks it again.
+TEST(UiPtyExecution, AnAbbreviationExpandsWhereFishsDoes) {
+	std::ifstream file{LESH_FIXTURE_DIR "/abbreviations/cases.txt"};
+	std::string defined;
+	std::vector<std::pair<std::string, std::string>> cases;
+	bool head = true;
+	for (std::string line; std::getline(file, line);) {
+		if (head && line != "-----")
+			defined += line + "\n";
+		else if (!head)
+			cases.emplace_back(line.substr(0, line.find('\t')), line.substr(line.find('\t') + 1));
+		head = head && line != "-----";
+	}
+	ASSERT_GT(cases.size(), 40u);
+	for (const auto& one : std::initializer_list<std::pair<std::string, std::string>>{
+			 // And where lesh's grammar is another one than fish's.
+			 {"(gco)", "(git checkout)@"},
+			 {"echo \"$(gco\\x20", "echo \"$(git checkout @"},
+			 {"echo `gco\\x20", "echo `gco @"},
+			 {"! gco\\x20", "! git checkout @"},
+			 {"{ gco\\x20", "{ git checkout @"},
+			 {"noglob - gco\\x20", "noglob - git checkout @"},
+			 // What was typed at one go is one step to undo.
+			 {"gco\\x20\\x1f\\x1f", "@"},
+			 {"while :; do gco\\x20", "while :; do git checkout @"},
+			 {"A=gco\\x20", "A=gco @"},
+			 {"for x in L\\x20", "for x in L @"},
+			 {"case L\\x20", "case L @"},
+			 {"echo ${L\\x20", "echo ${L @"},
+			 {"echo $(( L\\x20", "echo $(( L @"},
+			 {"a=(L\\x20", "a=(L @"},
+			 {"ls 2>L\\x20", "ls 2>@ | less "},
+			 {"gco\\\\ x\\x20", "gco\\\\ x @"},
+			 {"nl\\x20", "a\\nb @"},
+			 {"nl;x", "a\\nb;x@"},
+			 {"cb\\x20", "x\\x1b[Ay\\x7f @"}})
+		cases.push_back(one);
+	defined += "abbr nl $'a\\nb'; abbr cb $'x\\e[Ay\\x7f'\n";
+	for (const char* execution : kExecutionModes) {
+		for (const bool vi : {false, true}) {
+			const std::string where = std::string{mode_name(execution)} + (vi ? " vi " : " emacs ");
+			const scratch_home home{std::string{kRc} + "PATH=/bin\n" + line_probe::rc + defined + (vi ? "set -o vi\n" : "")};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+			line_probe line{home, shell};
+			for (const auto& [keys, becomes] : cases) {
+				// Keys of emacs.
+				if (vi && (keys.contains("\\x1f") || keys.contains("\\x01") || keys.contains("\\x02")))
+					continue;
+				EXPECT_EQ(line.after(unescaped(keys)), unescaped(becomes)) << where << keys;
+			}
+		}
+	}
+}
+
+// Enter takes the whole word at the cursor. The command, `preexec` and the history get
+// the long form, and a text of two lines is one line to Enter.
+TEST(UiPtyExecution, EnterExpandsAnAbbreviationAndRunsAllOfIt) {
+	for (const char* execution : kExecutionModes) {
+		for (const bool vi : {false, true}) {
+			const std::string where = std::string{mode_name(execution)} + (vi ? " vi" : " emacs");
+			const scratch_home home{std::string{kRc} + (vi ? "set -o vi\n" : "") +
+			                        "say() { print -r -- \"said$((1 + 1)) $*:\"; }\n"
+			                        "preexec() { print -r -- \"pre$((1 + 1)) $1:\"; }\n"
+			                        "abbr sy say long; abbr -p anywhere AL all; abbr nl $'say one\\nsay two'\n"};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+			shell.type("sy\r");
+			ASSERT_TRUE(shell.wait_for("said2 long:")) << where << shell.seen();
+			EXPECT_EQ(shell.count_of("pre2 say long:"), 1u) << where << shell.seen();
+			// A blank behind the word: it is typed, and nothing is at the cursor.
+			shell.type("say x AL\x1b[D\r");
+			ASSERT_TRUE(shell.wait_for("said2 x all:")) << where << shell.seen();
+			shell.type("nl\r");
+			ASSERT_TRUE(shell.wait_for("said2 two:")) << where << shell.seen();
+			EXPECT_EQ(shell.count_of("said2 one:"), 1u) << where << shell.seen();
+			EXPECT_EQ(shell.count_of("pre2 say one\r\nsay two:"), 1u) << where << shell.seen();
+			shell.type("fc -ln -3\r");
+			ASSERT_TRUE(shell.wait_for("say x all\r\nsay one")) << where << shell.seen();
+			// Out of `vared` it stays out, and one that was taken away is a word again.
+			shell.type("v=; vared v; say \"$v\"\r");
+			shell.drain_for(std::chrono::milliseconds{300});
+			shell.type("sy AL\r");
+			ASSERT_TRUE(shell.wait_for("said2 sy AL:")) << where << shell.seen();
+			shell.type("abbr -e 'AL' sy nl; echo off-$((1 + 1))\r");
+			ASSERT_TRUE(shell.wait_for("off-2")) << where << shell.seen();
+			shell.type("say AL x\r");
+			ASSERT_TRUE(shell.wait_for("said2 AL x:")) << where << shell.seen();
+		}
+	}
+}
+
+// The user's keys go before: his Ctrl-Space, and a Space of his own, whose widget can
+// expand by name.
+TEST(UiPty, AnAbbreviationLeavesTheUsersKeysAlone) {
+	const std::string head = std::string{kRc} + line_probe::rc;
+	const std::string own = "mine() { zle expand_abbreviation; LBUFFER+=_; }; zle -N mine\n"
+	                        "none() { LBUFFER+=+; }; zle -N none\n";
+	for (const std::string& rc : {own + "bindkey ' ' mine; bindkey '^@' none\nabbr gco git checkout\n",
+	                              own + "abbr gco git checkout\nbindkey ' ' mine; bindkey '^@' none\n",
+	                              own + "abbr gco git checkout; abbr -e gco; bindkey '^@' none; bindkey ' ' mine\n"
+	                                    "abbr gco git checkout\n"}) {
+		const scratch_home home{head + rc};
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		line_probe line{home, shell};
+		EXPECT_EQ(line.after("gco "), "git checkout_@") << rc;
+		EXPECT_EQ(line.after(std::string_view{"gco\0", 4}), "gco+@") << rc;
+		EXPECT_EQ(line.after("gco;"), "git checkout;@") << rc;
+	}
+}
+
+// No frame has the text in the colour that the short word had: `zz` is a command here
+// and `nosuch` is none.
+TEST(UiPtyExecution, AnExpansionIsNeverInTheShortWordsColour) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{std::string{kRc} + "zz() { :; }\nabbr zz nosuch --flag\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		shell.type("zz");
+		ASSERT_TRUE(shell.wait_for("\x1b[38;5;2mzz")) << shell.seen();
+		const std::size_t from = shell.seen().size();
+		shell.type(" ");
+		ASSERT_TRUE(shell.wait_for("\x1b[38;5;1mnosuch")) << shell.seen();
+		EXPECT_EQ(shell.seen().substr(from).find("\x1b[38;5;2m"), std::string::npos) << shell.seen().substr(from);
+	}
+}
+
+// The popup is on and a suggestion stands behind the word, and both would take it
+// elsewhere. The blank takes the abbreviation; nothing painted after it has either.
+TEST(UiPtyExecution, AnAbbreviationGoesBeforeThePopupAndTheSuggestion) {
+	for (const char* execution : kExecutionModes) {
+		const std::string where = mode_name(execution);
+		const scratch_home home{std::string{kRc} + line_probe::rc + "gconfirm() { :; }; gcolumn() { :; }\n"};
+		home.write_config("init.lua", "lesh.complete{ menu = 'popup', auto = true }\n"
+		                              "lesh.abbr{ gco = 'git checkout', zqab = 'git status' }\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+		shell.type("gconfirm suggested-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << where << shell.seen();
+		shell.type("gco");
+		ASSERT_TRUE(shell.wait_for("lumn")) << where << shell.seen();
+		shell.drain_for(std::chrono::milliseconds{300});
+		const std::size_t from = shell.seen().size();
+		shell.type(" ");
+		shell.drain_for(std::chrono::milliseconds{500});
+		const std::string painted = shell.seen().substr(from);
+		EXPECT_NE(painted.find("checkout"), std::string::npos) << where << painted;
+		EXPECT_EQ(painted.find("suggested"), std::string::npos) << where << painted;
+		EXPECT_EQ(painted.find("lumn"), std::string::npos) << where << painted;
+		line_probe line{home, shell};
+		EXPECT_EQ(line.after(""), "git checkout @") << where;
+		// The row that is the abbreviation is taken as it is, and the blank expands it.
+		EXPECT_EQ(line.after("zqa\t"), "zqab@") << where;
+		EXPECT_EQ(line.after("zqa\t "), "git status @") << where;
+	}
+}

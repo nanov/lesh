@@ -316,6 +316,43 @@ public:
 
 // --- the shell's tables: parameters, aliases, functions, options ---------------
 
+// `abbr` (#383): its options, and the names behind one that takes them.
+tl::unique<spec::command_spec> build_abbr() {
+	spec::builder b{"abbr", "words that become longer ones as you type"};
+	const auto option = [&](std::string_view letter, std::string_view name, std::string_view what,
+	                        spec::index value = spec::kNone) {
+		const std::string_view spelled[] = {name, letter};
+		b.option(spec::builder::root, std::span{spelled, letter.empty() ? 1u : 2u}, what, value);
+	};
+	option("-a", "--add", "add an abbreviation");
+	option("-e", "--erase", "take abbreviations away");
+	option("-l", "--list", "print the names");
+	option("-q", "--query", "whether one of the names is there");
+	option("-s", "--show", "print all as commands");
+	option("", "--rename", "give one another name");
+	const spec::index where = b.value(0, "WHERE");
+	b.choice(where, "command");
+	b.choice(where, "anywhere");
+	option("-p", "--position", "where it expands", where);
+	option("-c", "--command", "only as an argument of this command", b.value(spec::command, "COMMAND"));
+	option("", "--set-cursor", "put the cursor at the % of the text");
+	return b.finish();
+}
+const spec_provider kAbbrOptions{&build_abbr};
+
+class abbr_provider final : public completion_provider {
+public:
+	bool complete(const provider_request& request, provider_sink& sink) const override {
+		if (!is_option(request.prefix))
+			for (const std::string_view word : request.words.first(request.current))
+				if (word == "--erase" || word == "--query" || word == "--rename" || word == "-e" || word == "-q") {
+					offer_domain(request, sink, name_domain::abbreviation, pager_origin::alias);
+					return true;
+				}
+		return kAbbrOptions.complete(request, sink);
+	}
+};
+
 class table_provider final : public completion_provider {
 public:
 	constexpr table_provider(name_domain which, pager_origin origin) noexcept
@@ -551,6 +588,7 @@ const files_provider kFiles;
 const spec_provider kKill{&build_kill};
 const leshper_provider kLeshper;
 const spec_provider kPath{&build_path};
+const abbr_provider kAbbr;
 const jobs_provider kJobs;
 const table_provider kParameters{name_domain::variable, pager_origin::variable};
 const table_provider kAliases{name_domain::alias, pager_origin::alias};
@@ -617,6 +655,7 @@ void register_core_providers(provider_registry& into) {
 	into.set_core("kill", &kKill);
 	into.set_core("leshper", &kLeshper);
 	into.set_core("path", &kPath);
+	into.set_core("abbr", &kAbbr);
 	for (const std::string_view name : {"fg", "bg", "wait", "disown", "jobs"})
 		into.set_core(name, &kJobs);
 	for (const std::string_view name : {"unset", "export", "typeset", "local", "declare",

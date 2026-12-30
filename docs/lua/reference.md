@@ -39,9 +39,10 @@ digits and underscores.
 |---|---|---|---|---|
 | `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`, and inside a prompt module. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
 | `lesh.source` | `lesh.source(path) -> true` or `false, reason` | command | raises on a non-string `path`, and inside a prompt module or a reactor. A file that is missing or cannot be read prints one line and answers `false` with the reason. So does a file an error stopped, such as a syntax error. The code after the call still runs. | available (since `api = 10`) |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277, `9` since #316, `10` since #486, `11` since #519) |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277, `9` since #316, `10` since #486, `11` since #519, `12` since #383) |
 | `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
 | `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config; each trigger costs what one binding, builtin or hook of its kind costs until it fires | raises on a bad spec (no trigger, a bad key, an unknown event with did-you-mean, a core builtin's name as a command), or when called after config time; an unknown field warns | available |
+| `lesh.abbr` | `lesh.abbr{ gco = "git checkout" }` | config; the table is read twice, and nothing stays in Lua | raises on a bad name, field or value before anything applies | available. See [`lesh.abbr`](#leshabbr-abbreviations) |
 | `lesh.plugins` | `lesh.plugins{ "git", docker = { except = { "dr" } } }` | config, one crossing; no alias is made | raises on an unknown pack, an unknown alias in `except` (both with did-you-mean, else with what there is) and a value of the wrong type, before anything applies | available (since `api = 11`). See [alias packs](#leshplugins-alias-packs). |
 | `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` (`"init.lua:12: msg"`) when the file raised or is missing; every table is then as it was before the reload. Raises while a config is loading, in a prompt module and in a reactor. | available |
 | `lesh.banner` | `lesh.banner()` prints the banner; `lesh.banner.text() -> string` returns the same bytes | one write to stdout; `text()` builds one Lua string | none | available. The function `lesh --banner` calls: truecolor where `COLORTERM` says so, the nearest 256 colours otherwise, plain under `NO_COLOR`, a dumb or unset `TERM`, or when stdout is not a terminal. Call `lesh.banner()` in init.lua to show it at startup. |
@@ -1453,6 +1454,75 @@ Every write from `lesh.opt`, `lesh.var`, `lesh.env` and `lesh.alias` records the
 file:line of the statement that made it, on the option, variable or alias it
 wrote. #277 lists them.
 
+## `lesh.abbr`: abbreviations
+
+```lua
+lesh.abbr{
+  gco = "git checkout",
+  L = { "% | less", position = "anywhere", cursor = "%" },
+  co = { "checkout", command = "git" },
+}
+```
+
+An abbreviation is replaced by its text in the line while you type, so you see and can
+edit the long form before it runs; an alias stays as you typed it and is replaced when
+the command runs. The history holds the long form, so `git checkout` is found there and
+`gco` is not.
+
+| Name | Signature | Cost | Errors | Status |
+|---|---|---|---|---|
+| read | `lesh.abbr.NAME -> string`, a table, or `nil` | config | raises on a non-string key | available |
+| write | `lesh.abbr.NAME = string \| table \| false \| nil` | config | raises for a bad name, field or value. `false` or nil removes every abbreviation of the name | available |
+| table form | `lesh.abbr{ NAME = string \| table \| false, ... }` | config | as the write; a mistake anywhere applies nothing | available |
+
+| Field | Meaning |
+|---|---|
+| `[1]` | the text |
+| `position` | `"command"`, which is the default: only as a command's name. `"anywhere"`: as an argument and as the file of a redirection too |
+| `command` | a command or a list of them, at least one and none empty: only as an argument of these |
+| `cursor` | a marker in the text. It is taken out and the cursor goes there |
+
+**The keys.** Space, `;`, `|`, `&`, `<`, `>`, `)` and Enter expand the word before the
+cursor. Enter takes the whole word the cursor touches. Ctrl-Space types a space and
+expands nothing, unless you bound that key yourself. Undo takes the text back and leaves
+the abbreviation with its space; a second undo takes the typed word too, where fish takes
+only the space. Pasted text is not expanded.
+
+**Where a word is no abbreviation.** In quotes, inside backquotes, with a backslash before it, in a
+comment or a here-document, in the list of a `for`, and as an argument, unless the abbreviation
+is for arguments. `sudo gco` is an argument of `sudo`. After `command`, `builtin`,
+`exec`, `noglob` and `nocorrect` a command begins, and it expands there. The text of an
+abbreviation is not expanded again.
+
+A name is one word and cannot hold a blank. One name can stand for several texts if their
+`command` differs. Where more than one fits, the last one defined is used, and all of them
+go before an alias of that name.
+
+**A Space of your own.** If you bind Space or replace the `self-insert` widget, the word is
+expanded only when your function asks: `zle expand_abbreviation`, or the action of that
+name.
+
+**In a shell file** the builtin `abbr` does the same, with fish's options:
+
+```sh
+abbr gco git checkout
+abbr --position anywhere --set-cursor L '% | less'
+abbr --command git co checkout
+```
+
+`abbr` alone prints them so that a file can hold the output. `abbr --list` prints the
+names, `abbr --query NAME` says by its status whether one is there, `abbr --erase NAME`
+removes the one with the same `--command`s, and `abbr --rename OLD NEW` renames it.
+At the prompt an `anywhere` name expands there too, so quote it: `abbr --erase 'L'`.
+fish's `--regex` and `--function` are not there yet ([#549]). The builtin is part of the
+lesh preset only, and a function named `abbr`, such as zsh-abbr's, goes before it.
+
+**Cost.** A shell without abbreviations has no table, and these keys test one pointer.
+With some, the word is compared with the names, and the line is looked at only when one
+matches.
+
+[#549]: https://github.com/nanov/lesh/issues/549
+
 ## `lesh.plugins`: alias packs
 
 ```lua
@@ -2101,6 +2171,9 @@ lesh.keymap.set("emacs", "escape escape", "toggle_sudo")
 
 `bindkey '\e\e' sudo-command-line` does the same, and oh-my-zsh's plugin of that
 name is used instead when it is loaded.
+
+`expand_abbreviation` replaces the word at the cursor if it is an abbreviation, and
+`insert_space` types a space that expands nothing ([`lesh.abbr`](#leshabbr-abbreviations)).
 
 `action` is an action id (`lesh.actions.x`), an action name, or a Lua function.
 A keymap is an id or a name. What crosses into the editor is integers only: key

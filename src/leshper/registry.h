@@ -348,6 +348,18 @@ struct lesh_registry {
 	                      lesh::tl::small_string& into) = nullptr;
 	void* rewrite_paste_data = nullptr;
 
+	// What the word that ends at `end` becomes when a key has ended it (#383), or null:
+	// the host has no abbreviations. False leaves the line alone.
+	struct word_expansion {
+		std::size_t from = 0;
+		std::size_t to = 0;
+		lesh::tl::small_string text;
+		std::size_t cursor = no_word;  // in `text`, where it says so
+	};
+	bool (*expand_word)(void* userdata, std::string_view text, std::size_t end,
+	                    word_expansion& into) = nullptr;
+	void* expand_word_data = nullptr;
+
 	// Who else a bound key's action is for (#488), or null: zsh's `zle -N
 	// self-insert f`, which the host answers. Given the action the key is bound
 	// to, it says which one runs. A paste is `bracketed_paste`, an action no

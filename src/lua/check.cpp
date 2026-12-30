@@ -18,6 +18,7 @@ tl::small_string check_counts::summary() const {
 		{env, "env", "env"},
 		{theme, "theme slot", "theme slots"},
 		{aliases, "alias", "aliases"},
+		{abbreviations, "abbreviation", "abbreviations"},
 		{packs, "plugin", "plugins"},
 		{keymaps, "keymap", "keymaps"},
 		{keys, "key", "keys"},

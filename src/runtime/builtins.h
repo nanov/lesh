@@ -289,7 +289,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-inline constexpr std::array<builtin_descriptor, 116> kBuiltinTable = {{
+inline constexpr std::array<builtin_descriptor, 117> kBuiltinTable = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -488,7 +488,11 @@ inline constexpr std::array<builtin_descriptor, 116> kBuiltinTable = {{
 	 "source file [arg...]"},
 	// ONLY IN SOME PRESETS, and last for it: find_core tells such a row by its
 	// place, so every other name is found at the cost of one compare.
-	// Only in the lesh preset: PATH's entries, and paths as text (#502).
+	// Only in the lesh preset: fish's abbreviations (#383), and PATH's entries, and
+	// paths as text (#502).
+	{"abbr", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "abbr [-a] [-p command|anywhere] [-c command]... [--set-cursor[=marker]] name text... | "
+	 "abbr -e [-c command]... name... | abbr --rename [-c command]... old new | abbr -q name... | abbr [-l|-s]"},
 	{"path", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "path prepend|append|remove|has [-v name] dir... | "
 	 "path basename|dirname|extension|normalize|resolve|mtime|sort [option...] [path...] | "
@@ -603,7 +607,7 @@ inline constexpr std::array<builtin_descriptor, 116> kBuiltinTable = {{
 }};
 // The rows only some presets have: the lesh preset's own, zsh's alone, then
 // `enable` and `history`, zsh's and bash's, then bash's alone.
-inline constexpr size_t kLeshBuiltins = 1;
+inline constexpr size_t kLeshBuiltins = 2;
 inline constexpr size_t kZshBuiltins = 38;
 inline constexpr size_t kModuleBuiltins = 23;  // the last of them
 inline constexpr size_t kSharedBuiltins = 2;
@@ -1203,6 +1207,8 @@ builtin_result builtin_sound(shell_state& state, char** argv);
 
 // `path` (#502), defined in builtin_path.cpp.
 builtin_result builtin_path(shell_state& state, char** argv);
+// `abbr` (#383), defined in builtin_abbr.cpp.
+builtin_result builtin_abbr(shell_state& state, char** argv);
 // What a call of it does besides writing standard output, from its words alone:
 // what decides whether a `$( )` may run it in the shell.
 enum class path_effect : std::uint8_t {

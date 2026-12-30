@@ -80,6 +80,10 @@ public:
 	// and the token walks `$PATH` next.
 	[[nodiscard]] command_kind classify(std::string_view name) const override {
 		assert_readable();
+		// Before the rest: it is gone from the line before any of them is looked up.
+		if (const auto* const table = _state->abbreviations();
+		    table != nullptr && table->match(name, true, {}) != nullptr) [[unlikely]]
+			return command_kind::alias;
 		std::string_view ignored;
 		if (_state->lookup_alias(name, ignored))
 			return command_kind::alias;
@@ -198,7 +202,8 @@ public:
 				break;
 			case name_domain::job:
 			case name_domain::option:
-			case name_domain::directory_stack: {
+			case name_domain::directory_stack:
+			case name_domain::abbreviation: {
 				tl::vector<tl::small_string> details;
 				enumerate_described(which, into, details);
 				break;
@@ -249,6 +254,13 @@ public:
 					put(std::string_view{dir.data(), dir.size()}, {});
 				return;
 			}
+			case name_domain::abbreviation:
+				if (const auto* const table = _state->abbreviations(); table != nullptr)
+					for (const runtime::abbreviation& one : table->rows())
+						if (const auto* const first = table->match(one.name, true, {});
+						    first == nullptr || first == &one)
+							put(one.name, one.text);
+				return;
 			default:
 				break;
 		}

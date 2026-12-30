@@ -1,0 +1,70 @@
+# Abbreviations as fish 4.9.3 expands them (#383), for UiPty.AnAbbreviationExpandsWhereFishsDoes
+# and for tools/fish_abbreviations.py, which types the same keys into a fish.
+#
+# First the commands that define them, which both shells read. After the line of dashes a
+# case each: the keys, a tab, and the line with an @ at the cursor. In the keys
+# \x20 is a blank that ends a word, \x1f undoes, \x02 goes left, \x00 is Ctrl-Space.
+abbr -a gco git checkout
+abbr -a L --position anywhere --set-cursor "% | less"
+abbr -a co --command git checkout
+abbr -a co --command hg commit
+abbr -a two --set-cursor "echo % a"
+abbr -a mk --set-cursor=X aXb
+abbr -a ec echo gco
+abbr -a em ""
+abbr -a -p anywhere -- -C --color
+abbr -a dup first
+abbr -a dup second
+-----
+gco\x20	git checkout @
+gco\x20\x1f	gco @
+gco\x20\x1f\x20	gco  @
+gco;	git checkout;@
+gco|	git checkout|@
+gco>	git checkout>@
+gco&	git checkout&@
+"gco\x20	"gco @
+'L\x20	'L @
+"L"\x20	"L" @
+\\gco\x20	\\gco @
+sudo gco\x20	sudo gco @
+command gco\x20	command git checkout @
+builtin gco\x20	builtin git checkout @
+exec gco\x20	exec git checkout @
+command -v gco\x20	command -v gco @
+A=1 gco\x20	A=1 git checkout @
+true; gco\x20	true; git checkout @
+ls | gco\x20	ls | git checkout @
+if gco\x20	if git checkout @
+time gco\x20	time git checkout @
+echo gco\x20	echo gco @
+# gco\x20	# gco @
+gcox\x20	gcox @
+gco\x00\x20	gco  @
+\x1b[200~gco \x1b[201~	gco @
+\x1b[200~gco\x1b[201~\x20	git checkout @
+gcox\x02\x20	git checkout @x
+ b\x01gco\x20	git checkout @ b
+gco\t	gco@
+ls L\x20	ls @ | less 
+L\x20	@ | less 
+ls L;	ls @ | less;
+echo > L\x20	echo > @ | less 
+ls -C\x20	ls --color @
+git co\x20	git checkout @
+git x co\x20	git x checkout @
+/usr/bin/git co\x20	/usr/bin/git co @
+command git co\x20	command git checkout @
+A=1 git co\x20	A=1 git checkout @
+sudo git co\x20	sudo git co @
+hg co\x20	hg commit @
+git x; co\x20	git x; co @
+git co | x\x02\x02\x02\x02\x20	git checkout @ | x
+two\x20	echo @ a 
+mk;	a@b;
+ec\x20	echo gco @
+em\x20	 @
+dup\x20	second @
+gco "\r	git checkout "\n@
+{ gco\r	{ git checkout\n@
+{ gco x\x02\x02\r	{ git checkout\n@ x

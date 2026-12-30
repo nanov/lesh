@@ -287,6 +287,62 @@ zstyle ':completion:*' menu select
 PROMPT='%F{cyan}%~%f %# '
 )rc";
 
+// #383: a line that loads zsh-abbr becomes `lesh.abbr` with what the plugin's file has.
+TEST_F(UiConvert, ZshAbbrIsReadFromItsFile) {
+	const auto convert_of = [&](std::string_view source) {
+		EXPECT_TRUE(convert(source)) << error;
+		return file("init.lua");
+	};
+	const std::string_view kept = "abbr \"gco\"=\"git checkout\"\nabbr -g \"L\"=\"| less -R \\\"\\$X\\\"\"\n"
+	                              "abbr \"git p\"=\"git push\"\nabbr git \"co\"=\"checkout\"\n";
+	const std::string there = home + "/.config/zsh-abbr/user-abbreviations";
+	write_all(there, kept);
+	const std::string_view table = "lesh.abbr{\n  gco = \"git checkout\",\n"
+	                               "  L = { '| less -R \"$X\"', position = \"anywhere\" },\n"
+	                               "  co = \"git checkout\",\n";
+	for (const char* const line :
+	     {"source ~/plugins/zsh-abbr/zsh-abbr.zsh", "zinit light olets/zsh-abbr", "antigen bundle olets/zsh-abbr",
+	      "zplug \"olets/zsh-abbr\"", "source $(brew --prefix)/share/zsh-abbr/zsh-abbr.zsh"}) {
+		const std::string lua = convert_of(std::string{line} + "\nabbr -S x=\"echo x\"\n");
+		EXPECT_NE(lua.find(table), std::string::npos) << line << "\n" << files();
+		EXPECT_NE(lua.find("  x = \"echo x\",\n}\n"), std::string::npos) << files();
+		EXPECT_EQ(lua.find("lesh.source"), std::string::npos) << files();
+		EXPECT_NE(report.view().find("zsh-abbr, whose work lesh.abbr does; the abbreviations of "
+		                             "~/.config/zsh-abbr/user-abbreviations, but for \"git p\", \"git co\": a name is one word\n"),
+		          std::string_view::npos) << report;
+	}
+	EXPECT_EQ(read_all(there), kept);
+
+	// Nothing loads it, so the file is not looked at.
+	EXPECT_EQ(convert_of("A=1\n").find("lesh.abbr"), std::string::npos);
+	EXPECT_EQ(report.view().find("abbr"), std::string_view::npos) << report;
+
+	// It is loaded by a line that does more, or by oh-my-zsh: a comment there.
+	for (const char* const line : {"[[ -f ~/x/zsh-abbr.zsh ]] && source ~/x/zsh-abbr.zsh", "zinit for olets/zsh-abbr a/b",
+	                               "plugins=(git zsh-abbr)\nsource $ZSH/oh-my-zsh.sh"}) {
+		const std::string lua = convert_of(std::string{line} + "\n");
+		EXPECT_NE(lua.find(" loads zsh-abbr. Without it, lesh does the work itself:\n-- lesh.abbr{\n--   gco = \"git checkout\",\n"),
+		          std::string::npos) << line << "\n" << files();
+		EXPECT_EQ(lua.find("\nlesh.abbr"), std::string::npos) << files();
+		EXPECT_NE(report.view().find("lesh.abbr: not used, because line "), std::string_view::npos) << report;
+	}
+
+	// The variable names another file; and one that is worked out is not read.
+	write_all(home + "/mine", "abbr a=b\n");
+	EXPECT_NE(convert_of("ABBR_USER_ABBREVIATIONS_FILE=~/mine\nzinit light olets/zsh-abbr\n").find("lesh.abbr.a = \"b\""),
+	          std::string::npos) << files();
+	EXPECT_NE(report.view().find("the abbreviations of ~/mine\n"), std::string_view::npos) << report;
+	EXPECT_EQ(convert_of("export ABBR_USER_ABBREVIATIONS_FILE=$(echo x)\nzinit light olets/zsh-abbr\n").find("lesh.abbr"),
+	          std::string::npos) << files();
+	EXPECT_NE(report.view().find("a line above names its file"), std::string_view::npos) << report;
+	std::filesystem::remove(there);
+	(void)convert_of("zinit light olets/zsh-abbr\n");
+	EXPECT_NE(report.view().find("there is no ~/.config/zsh-abbr/user-abbreviations\n"), std::string_view::npos) << report;
+	// The place it had before.
+	write_all(home + "/.config/zsh/abbreviations", "abbr old=one\n");
+	EXPECT_NE(convert_of("zinit light olets/zsh-abbr\n").find("lesh.abbr.old = \"one\""), std::string::npos) << files();
+}
+
 } // namespace
 
 // --- what it writes -------------------------------------------------------------------
@@ -884,6 +940,39 @@ TEST_F(UiConvert, TheCommandTakesAFileADirectoryAndStdout) {
 	EXPECT_NE(run("leshper convert a b", 2).find("too many"), std::string::npos);
 	EXPECT_NE(run("leshper convert ~/none", 1).find("No such file"), std::string::npos);
 	w.shell.set_lua_console(nullptr);
+}
+
+// The same for abbreviations (#383), in .zshrc and in zsh-abbr's file: they end where an
+// alias does, in files that only the owner reads, and the report has names alone.
+TEST_F(UiConvert, NoTextOfAnAbbreviationIsEverPrinted) {
+	constexpr std::string_view secret = "skliveSECRETvalue";
+	const std::string curl = "curl -H 'Authorization: Bearer skliveSECRETvalue=='";
+	const std::string there = home + "/.config/zsh-abbr/user-abbreviations";
+	const mode_t mask = ::umask(0);
+	for (const std::string& line :
+	     {"abbr \"x\"=\"" + curl + "\"", "abbr -g \"x\"=\"" + curl + "\"", "abbr git \"x\"=\"" + curl + "\"",
+	      "abbr \"a b\"=\"" + curl + "\"", "abbr \"x=" + curl + "\"", "abbr \"" + curl + "\"",
+	      "abbr git \"" + curl + "\"", "abbr x " + curl, "abbr x=$(" + curl + ")", "abbr \"x\"=\"" + curl, curl})
+		for (const char* const load : {"zinit light olets/zsh-abbr\n", "plugins=(zsh-abbr)\nsource $ZSH/oh-my-zsh.sh\n",
+		                               "[[ -f x ]] && source ~/x/zsh-abbr.zsh\n", ""})
+			for (const bool in_rc : {false, true}) {
+				write_all(there, in_rc ? "" : line + "\n");
+				(void)convert(load + (in_rc ? line + "\n" : std::string{}) + "A=1\n");
+				EXPECT_EQ(report.view().find(secret), std::string_view::npos) << load << line << "\n" << report;
+				EXPECT_EQ(error.view().find(secret), std::string_view::npos) << load << line << "\n" << error;
+				if (error.empty())
+					for (const auto& one : std::filesystem::directory_iterator{config}) {
+						struct stat st{};
+						ASSERT_EQ(::stat(one.path().c_str(), &st), 0);
+						EXPECT_EQ(st.st_mode & 0777, 0600U) << one.path();
+					}
+			}
+	::umask(mask);
+	// The usual one is converted, wherever it was.
+	write_all(there, "abbr \"x\"=\"" + curl + "\"\nabbr \"a b\"=\"c\"\n");
+	ASSERT_TRUE(convert("zinit light olets/zsh-abbr\nabbr -S y=\"" + curl + "\"\n")) << error;
+	EXPECT_NE(file("init.lua").find("  x = \"" + curl + "\",  -- In place of zsh-abbr.\n  y = \"" + curl + "\",\n"), std::string::npos) << files();
+	EXPECT_NE(report.view().find("but for \"a b\""), std::string_view::npos) << report;
 }
 
 // A secret in every kind of line: in the files, never in what is printed.

@@ -208,6 +208,11 @@ of lesh's is turned on beside it. If lesh has [packs](#alias-packs) for some of 
 plugins, a comment before that line shows the `lesh.plugins{ ... }` that can take its
 place, and the report says which other plugins lesh has built in.
 
+A line that only loads zsh-abbr becomes `lesh.abbr{ ... }`. The abbreviations come from the
+file zsh-abbr keeps them in, which is read and not changed, and the report names it. If
+the line does more, they stand before it in a comment. A name of several words, such as
+`git co`, is left out, and the report lists it.
+
 The report has a line for each command of the original: converted, passed
 through or dropped, and why. It names variables, aliases and options and never
 prints a value. The new files are readable by you alone.
@@ -539,6 +544,20 @@ $ leshper lua check
 init.lua: 4 options, 2 env, 2 aliases, 2 keys, 1 action, 2 hooks, 1 builtin, 1 lesh.cmd (not run)
 init.lua:9: unknown option 'noclober' (did you mean 'noclobber'?)
 ```
+
+## Abbreviations
+
+```lua
+lesh.abbr{
+  gco = "git checkout",
+  L = { "| less", position = "anywhere" },
+}
+```
+
+Type `gco` and a space, and the line says `git checkout `. An alias would stay `gco` in the
+line and in the history; an abbreviation is the long form in both. Ctrl-Space types the
+space without expanding. The [reference](reference.md#leshabbr-abbreviations) has the
+rules, and the `abbr` builtin for shell files.
 
 ## Alias packs
 

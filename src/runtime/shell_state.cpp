@@ -868,6 +868,19 @@ void shell_state::set_packs(uint16_t on) noexcept {
 		_pack_host->changed(_pack_host->self, was);
 }
 
+abbreviation_table& shell_state::change_abbreviations() {
+	if (_abbreviations == nullptr)
+		_abbreviations = tl::make_unique<abbreviation_table>();
+	return *_abbreviations;
+}
+
+void shell_state::abbreviations_changed() noexcept {
+	if (_abbreviations != nullptr && _abbreviations->empty())
+		_abbreviations.reset();
+	if (_pack_host != nullptr)
+		_pack_host->abbreviated(_pack_host->self);
+}
+
 bool shell_state::pack_row_hidden(size_t row) const noexcept {
 	return std::find(_packs_hidden.begin(), _packs_hidden.end(), row) != _packs_hidden.end();
 }

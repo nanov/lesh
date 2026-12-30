@@ -302,6 +302,19 @@ lesh.env = {}
 ---@overload fun(aliases: table<string, string|false>)
 lesh.alias = {}
 
+---@class lesh.AbbreviationOptions
+---@field [1] string What it becomes.
+---@field position? "command"|"anywhere" As a command's name, which is the default, or as any word.
+---@field command? string|string[] Only as an argument of these commands.
+---@field cursor? string Where the cursor goes: this is taken out of the text.
+
+---Abbreviations: a word that becomes its text when you type Space, `;`, `|`, `&`,
+---`<`, `>`, `)` or Enter behind it. `false` or nil removes one.
+---@class lesh.Abbr
+---@field [string] string|lesh.AbbreviationOptions|false|nil
+---@overload fun(abbreviations: table<string, string|lesh.AbbreviationOptions|false>)
+lesh.abbr = {}
+
 ---A plugin lesh ships: an alias pack, or `sudo`, `copybuffer`, `dirhistory` and
 ---`colored-man-pages`. `leshper plugins` lists them, `leshper plugins git`
 ---what one holds.

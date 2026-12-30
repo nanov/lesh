@@ -5,7 +5,8 @@
 //
 // THE RULE: the shell ends in the state the original leaves. A line becomes Lua
 // only when the Lua does exactly the same; every other line stays shell code,
-// byte for byte. Nothing is run and only the one file is read.
+// byte for byte. Nothing is run and only the one file is read, and where that loads
+// zsh-abbr the one with its abbreviations (#383).
 //
 // THE ORDER IS THE FILE'S. Nothing moves: init.lua goes from top to bottom as the
 // file did, and each run of lines that stay shell code is a companion file of
@@ -55,10 +56,12 @@ struct conversion {
 
 // Converts `source`. `shown` is the original's name for people, `base` the
 // files' name without its ending (`init`), `directory` where init.lua will look
-// for the companions, as `lesh.source` takes it. False with a reason that names
+// for the companions, as `lesh.source` takes it. `home` and `config_home` (empty for
+// `~/.config`) say where zsh-abbr keeps its file. False with a reason that names
 // the line: the text does not parse, or asks for its own file's name.
 [[nodiscard]] bool convert_config(std::string_view source, std::string_view shown,
                                   std::string_view base, std::string_view directory,
+                                  std::string_view home, std::string_view config_home,
                                   conversion& into, tl::small_string& error);
 
 // The command: reads `file` (`~/.zshrc` when empty) and writes the files into

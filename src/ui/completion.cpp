@@ -979,6 +979,8 @@ public:
 		if (_want_commands) {
 			tl::vector<tl::small_string> names;
 			o.gather_commands(pass, _into.candidates, names, _only_programs);
+			if (!_only_programs)
+				o.gather_abbreviations(pass, _into);
 		}
 		if (!_ordered && _suits.empty())
 			return;
@@ -1561,6 +1563,7 @@ void shell_completer::complete(const completion_query& query, completion_result&
 		switch (found.source) {
 			case completion_source::command:
 				gather_commands(pass, into.candidates, names);
+				gather_abbreviations(pass, into);
 				break;
 			case completion_source::variable:
 				// A variable is a WORD: no `ls -F` marker exists for one, and what
@@ -1690,6 +1693,28 @@ void shell_completer::gather_names(name_domain which, leshper::pager_kind kind,
 	for (const tl::small_string& name : scratch) {
 		if (pass.match(name))
 			add_candidate(name, kind, out, pass.braceccl, group, domain_origin(which));
+	}
+}
+
+// What each stands for is its description. NOTHING GOES BEHIND ONE, as in fish: the
+// blank, or the Enter, that expands it is still to be typed.
+void shell_completer::gather_abbreviations(const gather_pass& pass, completion_result& into) const {
+	if (_knowledge == nullptr)
+		return;
+	tl::vector<tl::small_string> names;
+	tl::vector<tl::small_string> texts;
+	_knowledge->enumerate_described(name_domain::abbreviation, names, texts);
+	for (std::size_t i = 0; i < names.size(); ++i) {
+		if (!pass.match(names[i]) || _knowledge->classify(names[i]) != command_kind::alias)
+			continue;
+		add_candidate(names[i], leshper::pager_kind::plain, into.candidates, pass.braceccl,
+		              pass.groups ? domain_group(name_domain::alias) : std::uint8_t{0},
+		              leshper::pager_origin::alias);
+		tl::small_string clean;
+		append_clean(texts[i], clean);
+		std::size_t length = clean.size();
+		if (into.candidates.back().set_description(into.descriptions.size(), length))
+			into.descriptions.append(clean.view().substr(0, length));
 	}
 }
 

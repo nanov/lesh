@@ -7534,7 +7534,7 @@ constexpr entry kBuiltins[] = {
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
 	{"where", builtin_whence},
-	{"sound", builtin_sound}, {"path", builtin_path},
+	{"sound", builtin_sound}, {"path", builtin_path}, {"abbr", builtin_abbr},
 };
 
 constexpr bool has_handler(std::string_view name) {
@@ -7783,8 +7783,8 @@ static_assert(index_finds_every_name(), "the name index lost a kBuiltinTable row
 // where zsh's grammar is: under the sh and bash presets the names are not
 // found, as dash and bash have it. `enable` is zsh's and bash's, each with its
 // own letters, and bash's own (#469), `shopt` first, are builtins in its
-// preset alone. `builtin` stays in every preset; bash has it. `path` (#502) is
-// the lesh preset's: elsewhere the name is a program's, or no command.
+// preset alone. `builtin` stays in every preset; bash has it. `path` (#502) and
+// `abbr` (#383) are the lesh preset's: elsewhere the name is a program's, or no command.
 constexpr const builtin_descriptor* kFirstOfSome =
 	kBuiltinTable.data() + kBuiltinTable.size() - kBashBuiltins - kSharedBuiltins - kZshBuiltins -
 	kLeshBuiltins;
@@ -7792,7 +7792,8 @@ constexpr const builtin_descriptor* kFirstOfZsh = kFirstOfSome + kLeshBuiltins;
 constexpr const builtin_descriptor* kEnable = kFirstOfZsh + kZshBuiltins;
 constexpr const builtin_descriptor* kFirstOfModules = kEnable - kModuleBuiltins;
 static_assert(find_core("zstyle") == kFirstOfModules);
-static_assert(find_core("path") == kFirstOfSome && find_core("unfunction") == kFirstOfZsh &&
+static_assert(find_core("abbr") == kFirstOfSome && find_core("path") == kFirstOfSome + 1 &&
+              find_core("unfunction") == kFirstOfZsh &&
               find_core("enable") == kEnable && find_core("history") == kEnable + 1 && find_core("shopt") == kEnable + kSharedBuiltins);
 
 [[nodiscard, gnu::cold, gnu::noinline]] bool gate_opens(const shell_state& state,

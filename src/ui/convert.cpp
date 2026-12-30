@@ -539,7 +539,7 @@ constexpr std::string_view kNoList =
 // Names a report may print: a word that is none of these could be anything, a
 // key pasted on a line of its own included.
 constexpr std::string_view kShownCommands =
-	" . add-zsh-hook alias antibody antidote antigen autoload bashcompinit bindkey builtin cd "
+	" . abbr add-zsh-hook alias antibody antidote antigen autoload bashcompinit bindkey builtin cd "
 	"command compdef compinit complete declare disable echo emulate enable eval exec exit export "
 	"fastfetch float fpath functions hash integer limit local neofetch noglob omz print printf "
 	"promptinit prompt readonly return set setopt shift source stty test trap true typeset ulimit "
@@ -575,6 +575,7 @@ fzf:Ctrl-R only
 history-substring-search
 vi-mode:lesh.opt.vi = true
 z
+zsh-abbr:lesh.abbr
 zsh-autosuggestions
 zsh-history-substring-search
 zsh-syntax-highlighting
@@ -592,14 +593,58 @@ zsh-syntax-highlighting
 	return {};
 }
 
+[[nodiscard]] text failure(std::string_view path, int error) {
+	text out{path};
+	return out.append(": ").append(std::strerror(error));
+}
+
+[[nodiscard]] bool read_file(const text& path, text& into, text& error) {
+	const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	struct stat st{};
+	if (fd < 0 || ::fstat(fd, &st) != 0) {
+		error = failure(path, errno);
+		if (fd >= 0)
+			::close(fd);
+		return false;
+	}
+	constexpr off_t largest = off_t{64} << 20;
+	if (!S_ISREG(st.st_mode) || st.st_size > largest) {
+		::close(fd);
+		error = path + (S_ISREG(st.st_mode) ? ": too large for a config" : ": not a file");
+		return false;
+	}
+	char block[16384];
+	for (;;) {
+		const ssize_t got = ::read(fd, block, sizeof block);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got < 0) {
+			error = failure(path, errno);
+			::close(fd);
+			return false;
+		}
+		if (got == 0)
+			break;
+		into.append(block, static_cast<std::size_t>(got));
+	}
+	::close(fd);
+	return true;
+}
+
+[[nodiscard]] bool exists(const text& path) noexcept {
+	struct stat st{};
+	return ::lstat(path.c_str(), &st) == 0;
+}
+
 // ---------------------------------------------------------------------------
 // The converter
 // ---------------------------------------------------------------------------
 
-enum class setter : uint8_t { alias, env, keys, option, variable };
+enum class setter : uint8_t { abbreviation, alias, env, keys, option, variable };
 
 [[nodiscard]] constexpr std::string_view setter_name(setter s) noexcept {
 	switch (s) {
+	case setter::abbreviation: return "lesh.abbr";
 	case setter::alias: return "lesh.alias";
 	case setter::env: return "lesh.env";
 	case setter::keys: return "lesh.keymap";
@@ -617,6 +662,7 @@ struct entry {
 	text shown;    // the key's or the name's Lua spelling
 	value is;
 	text raw;      // the value as Lua, when it is no string
+	bool anywhere = false;  // an abbreviation that is no command alone
 	bool alone = false;  // may fail, so no table hides what came before it
 	tl::vector<text> reads_plain;  // variables of `is` that are known to be set
 };
@@ -632,6 +678,7 @@ struct unit {
 	fate what = fate::passed;
 	text name;               // for the report
 	const char* why = nullptr;
+	text note;               // of a converted one, behind its name
 	tl::vector<entry> entries;
 	text comment;            // at the end of its line
 	bool uses_main = false;
@@ -646,8 +693,10 @@ struct unit {
 class converter {
 public:
 	converter(std::string_view source, std::string_view shown, std::string_view base,
-	          std::string_view directory, conversion& into) noexcept
-		: _source(source), _shown(shown), _base(base), _directory(directory), _into(into) {}
+	          std::string_view directory, std::string_view home, std::string_view config_home,
+	          conversion& into) noexcept
+		: _source(source), _shown(shown), _base(base), _directory(directory), _home(home),
+		  _config_home(config_home), _into(into) {}
 
 	[[nodiscard]] bool run(text& error) {
 		_globs_values = names_globsubst(_source);
@@ -774,6 +823,7 @@ private:
 		name_unit(t, program, one);
 		if (!_reads_differently && !_loads_omz)
 			note_plugins(t, program);
+		note_abbr(t, program);
 		const node& last = t[t.child_of(program, program.children_count - 1)];
 		one.calm = !_rest && is_calm(t, t.root());
 		one.leaves_word = last.kind == node_kind::simple_command && last.children_count != 0 &&
@@ -949,6 +999,198 @@ private:
 		if (!none.empty())
 			out.append(have.empty() ? "" : "; ").append("nothing in lesh for: ").append(none);
 		out += ".\n";
+	}
+
+	// --- zsh-abbr (#383) ---------------------------------------------------------------
+
+	// The first line that loads zsh-abbr. One that does nothing else is converted into
+	// what the plugin would have read from its file; where it does more, or oh-my-zsh
+	// loads the plugin, that stands in a comment before it. The file is not read when no
+	// line loads the plugin.
+	void note_abbr(const syntax::tree& t, const node& program) {
+		if (_abbr_loaded)
+			return;
+		for (node_index i = 0; i < t.node_count(); ++i) {
+			const node& n = t[i];
+			if (n.kind != node_kind::simple_command || in_function(t, i))
+				continue;
+			bool found = false;
+			std::size_t plugins = 0;
+			for (uint32_t k = 0; k < n.children_count; ++k) {
+				std::string_view word = word_text(t, n, k);
+				if (constexpr std::string_view file = "ABBR_USER_ABBREVIATIONS_FILE="; word.starts_with(file))
+					note_abbr_file(word.substr(file.size()));
+				while (word.ends_with('"') || word.ends_with('\''))
+					word.remove_suffix(1);
+				plugins += word.find('/') != std::string_view::npos ? 1 : 0;
+				found = found || word.ends_with("/zsh-abbr") || word.ends_with("/zsh-abbr.zsh") ||
+				        word.ends_with("/zsh-abbr.plugin.zsh");
+			}
+			if (!found || !one_of(word_text(t, n, 0), " . antidote antigen source zgen zgenom zi zinit zplug "))
+				continue;
+			_abbr_alone = !_rest && plugins == 1 && program.children_count == 1 && t.child_of(program, 0) == i;
+			load_abbreviations(_units.size() - 1);
+			return;
+		}
+		if (_loads_omz && _omz_unit == _units.size() - 1 && has(_plugins, "zsh-abbr"))
+			load_abbreviations(_omz_unit);
+	}
+
+	// A plain word, and `~` or `$HOME` before it.
+	void note_abbr_file(std::string_view word) {
+		value is;
+		_abbr_file.clear();
+		_abbr_file_known = word_reader{is, true}.read(word) == nullptr;
+		for (std::size_t i = 0; _abbr_file_known && i < is.pieces.size(); ++i) {
+			_abbr_file_known = !is.pieces[i].variable || (i == 0 && is.pieces[i].what == "HOME");
+			_abbr_file += is.pieces[i].variable ? _home : is.pieces[i].what.view();
+		}
+	}
+
+	void load_abbreviations(std::size_t unit_at) {
+		_abbr_loaded = true;
+		_abbr_unit = unit_at;
+		if (!_abbr_file_known) {
+			_abbr_note = "a line above names its file in a way that is not read here";
+			return;
+		}
+		if (_abbr_file.empty()) {
+			// zsh-abbr's own choice: the place it had before version 5, if there is one.
+			const text config = _config_home.empty() ? text{_home} + "/.config" : text{_config_home};
+			_abbr_file = config + "/zsh/abbreviations";
+			if (!exists(_abbr_file))
+				_abbr_file = config + "/zsh-abbr/user-abbreviations";
+		}
+		text shown = !_home.empty() && _abbr_file.starts_with(_home) && _abbr_file.size() > _home.size() &&
+		                     _abbr_file[_home.size()] == '/'
+		                 ? text{"~"} + _abbr_file.substr(_home.size())
+		                 : _abbr_file;
+		for (std::size_t i = 0; i < shown.size(); ++i)
+			if (static_cast<unsigned char>(shown[i]) < 0x20)
+				shown[i] = '?';
+		text lines;
+		text error;
+		if (!exists(_abbr_file)) {
+			_abbr_note.append("there is no ").append(shown);
+			return;
+		}
+		if (!read_file(_abbr_file, lines, error)) {
+			_abbr_note.append("cannot read ").append(shown);
+			return;
+		}
+		text left_out;
+		bool all = true;
+		for (std::size_t at = 0; at < lines.size();) {
+			tl::buffer_pool pool{1024 * 16};
+			const std::size_t from = at;
+			const syntax::tree t = syntax::parse_next_command(pool, lines, at, &_grammar);
+			if (t.has_errors() || t.too_deep() || at <= from) {
+				all = false;
+				break;
+			}
+			if (t.holds_no_command())
+				continue;
+			const node& program = t[t.root()];
+			for (uint32_t i = 0; i < program.children_count; ++i) {
+				const node& n = t[t.child_of(program, i)];
+				all = n.kind == node_kind::simple_command && word_text(t, n, 0) == "abbr" &&
+				      convert_abbreviation(t, words_of(t, n), _abbreviations, left_out) == nullptr && all;
+			}
+		}
+		_abbr_note.append("the abbreviations of ").append(shown);
+		if (!left_out.empty())
+			_abbr_note.append(", but for ").append(left_out).append(": a name is one word");
+		if (!all)
+			_abbr_note += ", but for lines that could not be read";
+	}
+
+	[[nodiscard]] static tl::vector<node_index> words_of(const syntax::tree& t, const node& n) {
+		tl::vector<node_index> words;
+		for (uint32_t i = 0; i < n.children_count; ++i)
+			words.push_back(t.child_of(n, i));
+		return words;
+	}
+
+	// `abbr [-g] [git] "name"="text"`, as zsh-abbr writes it. `left_out` gets a name that
+	// lesh has no place for. Of `abbr git co=checkout` that is `git co`; `co` alone is
+	// `git checkout`.
+	[[nodiscard]] const char* convert_abbreviation(const syntax::tree& t, const tl::vector<node_index>& words,
+	                                               tl::vector<entry>& into, text& left_out) {
+		entry set;
+		set.kind = setter::abbreviation;
+		std::size_t at = 1;
+		for (; at < words.size(); ++at) {
+			const std::string_view word = t.text_of(t[words[at]]);
+			if (word == "-g" || word == "--global")
+				set.anywhere = true;
+			else if (!one_of(word, " -S -U -a -f -r --add --force --quiet --quieter --regular --session --user a add "))
+				break;
+		}
+		const bool git = at < words.size() && t.text_of(t[words[at]]) == "git";
+		at += git ? 1 : 0;
+		if (at + 1 != words.size())
+			return "defines no single abbreviation";
+		if (const char* why = word_reader{set.is, false}.read(t.text_of(t[words[at]])))
+			return why;
+		const std::string_view whole = set.is.literal();
+		const std::size_t eq = whole.find('=');
+		if (!set.is.plain() || eq == std::string_view::npos || eq == 0)
+			return kExpansion;
+		set.name.assign(whole.substr(0, eq));
+		// A report says it only where the name is quoted by itself: `"a b=c"` could be a
+		// command with a key in it.
+		const std::string_view spelled = t.text_of(t[words[at]]);
+		const std::string_view head = spelled.substr(0, spelled.find('='));
+		const bool by_itself = head.find_first_of("\"'") == std::string_view::npos ||
+		                       (head.size() > 2 && head.front() == head.back() &&
+		                        head.find(head.front(), 1) == head.size() - 1);
+		const auto leave_out = [&](std::string_view name) {
+			left_out += left_out.empty() ? "" : ", ";
+			if (by_itself)
+				append_string(left_out, name);
+			else
+				left_out += "one more";
+		};
+		if (git)
+			leave_out(text{"git "} + set.name);
+		if (set.name.view().find_first_of(" \t\n") != std::string_view::npos) {
+			leave_out(set.name);
+			return nullptr;
+		}
+		const text becomes = text{git ? "git " : ""} + whole.substr(eq + 1);
+		set.is.pieces.clear();
+		set.is.add(becomes);
+		set.shown = lua_key(set.name);
+		into.push_back(std::move(set));
+		return nullptr;
+	}
+
+	[[nodiscard]] bool abbr_replaced() const noexcept {
+		return _abbr_loaded && _units[_abbr_unit].what == fate::converted;
+	}
+
+	// Before the run of shell lines that loads zsh-abbr.
+	void write_abbr_hint(std::size_t first, std::size_t end) {
+		if (!_abbr_loaded || _abbr_unit < first || _abbr_unit >= end || _abbreviations.empty())
+			return;
+		text& out = lua();
+		out.append("-- Line ").append(tl::decimal{_units[_abbr_unit].first_line})
+			.append(" loads zsh-abbr. Without it, lesh does the work itself:\n-- lesh.abbr{\n");
+		for (const entry& one : _abbreviations) {
+			out.append("--   ").append(one.shown).append(" = ");
+			append_value(out, one);
+			out += ",\n";
+		}
+		out += "-- }\n";
+	}
+
+	void report_abbr() {
+		if (!_abbr_loaded || abbr_replaced())
+			return;
+		text& out = _into.report;
+		out.append("lesh.abbr: not used, because line ").append(tl::decimal{_units[_abbr_unit].first_line})
+			.append(" still loads zsh-abbr");
+		out.append(_abbreviations.empty() ? "; " : ". In a comment there: ").append(_abbr_note).append(".\n");
 	}
 
 	// Whether a line above that stays shell code may have to do with the name.
@@ -1598,6 +1840,17 @@ private:
 		if (!assignments.empty())
 			return "runs a command";
 		const std::string_view command = t.text_of(t[words[0]]);
+		if (_abbr_alone && _abbr_unit == _units.size() - 1) {
+			one.entries = _abbreviations;
+			one.note.append("zsh-abbr, whose work lesh.abbr does; ").append(_abbr_note);
+			append_comment(one.comment, "# In place of zsh-abbr.");
+			return nullptr;
+		}
+		if (command == "abbr" && abbr_replaced()) {
+			text left_out;
+			const char* const why = convert_abbreviation(t, words, one.entries, left_out);
+			return why != nullptr || left_out.empty() ? why : "a name of more than one word";
+		}
 		if (command == "alias")
 			return convert_alias(t, words, one);
 		if (command == "export" || command == "typeset" || command == "declare")
@@ -2079,6 +2332,14 @@ private:
 	}
 
 	void append_value(text& out, const entry& set) const {
+		if (set.anywhere)
+			out += "{ ";
+		append_plain_value(out, set);
+		if (set.anywhere)
+			out += ", position = \"anywhere\" }";
+	}
+
+	void append_plain_value(text& out, const entry& set) const {
 		if (!set.raw.empty()) {
 			out += set.raw;
 			return;
@@ -2298,6 +2559,7 @@ private:
 				write_trivia(trivia, i == 0);
 				flush();
 				write_pack_hint(i, end);
+				write_abbr_hint(i, end);
 				write_inline(i, end);
 				i = end;
 				continue;
@@ -2305,6 +2567,7 @@ private:
 			flush();
 			blank_line();
 			write_pack_hint(i, end);
+			write_abbr_hint(i, end);
 			_main_written = false;
 			const unit& last = _units[end - 1];
 			const std::size_t to = end == _units.size() ? _source.size() : last.end;
@@ -2386,6 +2649,8 @@ private:
 					.append(one.part == 0 ? text{_base} + ".lua" : part_name(one.part, parts));
 			if (one.why != nullptr)
 				out.append(": ").append(one.why);
+			else if (!one.note.empty())
+				out.append(": ").append(one.note);
 			else if (std::any_of(one.entries.begin(), one.entries.end(), [](const entry& e) {
 				         return e.kind != setter::option && e.kind != setter::keys;
 			         }))
@@ -2395,6 +2660,7 @@ private:
 		}
 		report_comments(_tail, _source.size());
 		report_plugins();
+		report_abbr();
 	}
 
 	void report_lines(uint32_t first, uint32_t last, std::string_view what) {
@@ -2438,6 +2704,8 @@ private:
 	std::string_view _shown;
 	std::string_view _base;
 	std::string_view _directory;
+	std::string_view _home;
+	std::string_view _config_home;
 	conversion& _into;
 	typed_grammar _grammar;
 
@@ -2465,6 +2733,13 @@ private:
 	tl::vector<text> _plugins;  // oh-my-zsh's, as far as its line
 	bool _loads_omz = false;
 	std::size_t _omz_unit = 0;
+	bool _abbr_loaded = false;  // by the line `_abbr_unit`
+	bool _abbr_alone = false;   // which does nothing else
+	std::size_t _abbr_unit = 0;
+	text _abbr_file;            // zsh-abbr's, where the config names it
+	bool _abbr_file_known = true;
+	tl::vector<entry> _abbreviations;
+	text _abbr_note;            // where they come from, or why there are none
 	bool _rest = false;               // every line from here stays shell code
 	bool _reads_differently = false;  // and lesh's own reading of it proves nothing
 	const char* _rest_why = nullptr;
@@ -2478,44 +2753,6 @@ private:
 // ---------------------------------------------------------------------------
 // Files
 // ---------------------------------------------------------------------------
-
-[[nodiscard]] text failure(std::string_view path, int error) {
-	text out{path};
-	return out.append(": ").append(std::strerror(error));
-}
-
-[[nodiscard]] bool read_file(const text& path, text& into, text& error) {
-	const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-	struct stat st{};
-	if (fd < 0 || ::fstat(fd, &st) != 0) {
-		error = failure(path, errno);
-		if (fd >= 0)
-			::close(fd);
-		return false;
-	}
-	constexpr off_t largest = off_t{64} << 20;
-	if (!S_ISREG(st.st_mode) || st.st_size > largest) {
-		::close(fd);
-		error = path + (S_ISREG(st.st_mode) ? ": too large for a config" : ": not a file");
-		return false;
-	}
-	char block[16384];
-	for (;;) {
-		const ssize_t got = ::read(fd, block, sizeof block);
-		if (got < 0 && errno == EINTR)
-			continue;
-		if (got < 0) {
-			error = failure(path, errno);
-			::close(fd);
-			return false;
-		}
-		if (got == 0)
-			break;
-		into.append(block, static_cast<std::size_t>(got));
-	}
-	::close(fd);
-	return true;
-}
 
 [[nodiscard]] bool make_directories(const text& path, text& error) {
 	for (std::size_t at = 1; at <= path.size(); ++at) {
@@ -2553,11 +2790,6 @@ private:
 	return false;
 }
 
-[[nodiscard]] bool exists(const text& path) noexcept {
-	struct stat st{};
-	return ::lstat(path.c_str(), &st) == 0;
-}
-
 // Whether a file of that family is there: `init.lua`, `init.zsh` or `init.1.zsh`.
 [[nodiscard]] bool taken(std::string_view directory, std::string_view base) {
 	const text stem = text{directory} + "/" + base;
@@ -2567,8 +2799,9 @@ private:
 } // namespace
 
 bool convert_config(std::string_view source, std::string_view shown, std::string_view base,
-                    std::string_view directory, conversion& into, tl::small_string& error) {
-	return converter{source, shown, base, directory, into}.run(error);
+                    std::string_view directory, std::string_view home, std::string_view config_home,
+                    conversion& into, tl::small_string& error) {
+	return converter{source, shown, base, directory, home, config_home, into}.run(error);
 }
 
 bool convert_config_file(const runtime::shell_state& shell, std::string_view file,
@@ -2633,7 +2866,9 @@ bool convert_config_file(const runtime::shell_state& shell, std::string_view fil
 	                        (has_word(source, "unset") && has_word(source, "HOME"));
 	const text named = moves_home ? where : short_form(where);
 	conversion made;
-	if (!convert_config(source, shown, base, named, made, error)) {
+	std::string_view config_home;
+	(void)shell.lookup("XDG_CONFIG_HOME", config_home);
+	if (!convert_config(source, shown, base, named, home, config_home, made, error)) {
 		error = shown + ": " + error;
 		return false;
 	}

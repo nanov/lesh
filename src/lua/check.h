@@ -24,6 +24,7 @@ struct check_counts {
 	std::size_t env = 0;
 	std::size_t theme = 0;      // `LESH_COLOR_*`, which `lesh.theme.set` writes
 	std::size_t aliases = 0;
+	std::size_t abbreviations = 0;
 	std::size_t packs = 0;      // of aliases, `lesh.plugins`
 	std::size_t keymaps = 0;
 	std::size_t keys = 0;

@@ -409,6 +409,8 @@ private:
 	// `programs` leaves the tables out.
 	void gather_commands(const gather_pass& pass, tl::vector<candidate>& out,
 	                     tl::vector<tl::small_string>& scratch, bool programs = false) const;
+	// The abbreviations (#383) that are commands.
+	void gather_abbreviations(const gather_pass& pass, completion_result& into) const;
 	// `dirs_only` keeps the directories (#308's `cd`); a non-empty `base` is
 	// where a relative `directory` is read from instead of the working
 	// directory (CDPATH).

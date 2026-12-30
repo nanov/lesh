@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/abbreviations.h"
 #include "runtime/abi.h"
 #include "runtime/builtin_context.h"
 #include "substrate/unwind_canary.h"
@@ -2010,11 +2011,18 @@ public:
 		void* self = nullptr;
 		void (*changed)(void* self, uint16_t was) = nullptr;
 		void (*man_colors)(void* self, lesh::tl::vector<lesh::tl::string>& into) = nullptr;
+		void (*abbreviated)(void* self) = nullptr;  // see `abbreviations_changed`
 	};
 	void set_pack_host(const pack_host* host) noexcept { _pack_host = host; }
 	[[nodiscard]] const pack_host* host_of_packs() const noexcept { return _pack_host; }
 	void turn_packs_on(uint16_t packs) { set_packs(static_cast<uint16_t>(_packs_on | packs)); }
 	void hide_pack_row(size_t row);
+
+	// The abbreviations (#383), null for none. Whoever writes says `abbreviations_changed`
+	// after it: the session looks at them only while there are some.
+	[[nodiscard]] const abbreviation_table* abbreviations() const noexcept { return _abbreviations.get(); }
+	[[nodiscard]] abbreviation_table& change_abbreviations();
+	void abbreviations_changed() noexcept;
 	[[nodiscard]] bool pack_is_on(size_t pack) const noexcept { return (_packs_on >> pack & 1) != 0; }
 	// Whether row `row` of the packs' table stands for its alias right now.
 	[[nodiscard]] bool pack_row_shows(size_t row) const noexcept;
@@ -3788,6 +3796,7 @@ private:
 	uint16_t _packs_on = 0;
 	uint16_t _packs_hidden_by_rc = 0;
 	const pack_host* _pack_host = nullptr;
+	lesh::tl::unique<abbreviation_table> _abbreviations;
 	// Rows taken away by `unalias` or `except`. It only grows, so a layer goes back
 	// to its length.
 	lesh::tl::vector<uint16_t> _packs_hidden;

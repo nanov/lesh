@@ -242,6 +242,27 @@ TEST(LeshperDecorationNormalize, ApplyHandsTheCallersVectorsBackWithTheirCapacit
 	EXPECT_EQ(next.front(), span(0, 4, 1));
 }
 
+// #383: `x; gco | "a"` became `x; git checkout | "a"`.
+TEST(LeshperDecorationNormalize, ReplacedTextLosesItsSpansAndWhatIsBehindMoves) {
+	decorations marks = one_layer("highlighter", {span(0, 1, 1), span(3, 6, 2), span(4, 8, 3), span(9, 12, 4)});
+	lesh::tl::vector<decoration_span> whole{span(0, 12, 5)};
+	lesh::tl::vector<virtual_text> texts(2);
+	texts[0].at = 3;
+	texts[1].at = 12;
+	texts[0].bytes.assign("t");
+	texts[1].bytes.assign("t");
+	marks.apply("a", whole, texts);
+	marks.replaced(3, 6, 12);
+	const lesh::tl::vector<decoration_span> kept{span(0, 1, 1), span(18, 21, 4)};
+	EXPECT_EQ(marks.layers()[0].spans, kept);
+	EXPECT_EQ(marks.layers()[1].spans.front(), span(0, 21, 5));
+	ASSERT_EQ(marks.texts().size(), 2u);
+	EXPECT_EQ(marks.texts()[0].at, 3u);
+	EXPECT_EQ(marks.texts()[1].at, 21u);
+	ASSERT_EQ(marks.spans().size(), 1u);
+	EXPECT_EQ(marks.spans().front(), span(0, 21, 5));
+}
+
 TEST(LeshperDecorationNormalize, ForgetDropsOneLayerAndClearDropsThemAll) {
 	decorations marks;
 	lesh::tl::vector<virtual_text> none;

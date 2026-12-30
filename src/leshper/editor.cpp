@@ -450,6 +450,43 @@ lone_escape lone_escape_of(editing_context& context, const state& current, std::
 	return visible_overlay(current) != nullptr ? lone_escape::closes : lone_escape::runs;
 }
 
+// A word that a key has just ended may stand for something else (#383). The key is in
+// the line, so what it typed and what the word became are two steps to undo, and the
+// key's own word is still in the line after the first: `gco `.
+void expand_ended_word(state& current, std::string_view action, const key_event& key, effects& out) {
+	if (key.named || key.modifiers.ctrl || key.modifiers.alt
+	    || std::string_view{" ;|&<>)"}.find(static_cast<char>(key.codepoint)) == std::string_view::npos
+	    || key.codepoint >= 0x80 || (action != "self_insert" && action != "pager_self_insert"))
+		return;
+	const std::string_view text = current.buffer.text();
+	const std::size_t at = current.cursor.byte_offset();
+	if (at < 2 || text[at - 1] != static_cast<char>(key.codepoint))
+		return;
+	const registry& host = context_of(current).actions();
+	registry::word_expansion found;
+	if (!host.expand_word(host.expand_word_data, text, at - 1, found))
+		return;
+	const position after = position::from_byte_offset(
+		found.cursor == registry::no_word ? at - (found.to - found.from) + found.text.size()
+		                                  : found.from + found.cursor);
+	current.undo.break_coalescing();
+	apply_edit(current, position::from_byte_offset(found.from), position::from_byte_offset(found.to),
+	           found.text, &after);
+	current.undo.break_coalescing();
+	// What was suggested for the word is nothing this line begins with, and the next
+	// frame would draw it in the middle of the text.
+	(void)current.proposals.dismiss(LESH_PROPOSAL_AUTOSUGGESTION, current.marks);
+	// The colours are those from before the key, so the key is new to them too.
+	current.marks.replaced(found.from, found.to, found.text.size() + 1);
+	// What the text joined may be one character with it.
+	const std::string_view line = current.buffer.text();
+	if (const std::size_t to = after.byte_offset();
+	    to != 0 && to < line.size() && grapheme::next_boundary(line, grapheme::prev_boundary(line, to)) != to)
+		current.cursor = position::from_byte_offset(grapheme::prev_boundary(line, to));
+	out.push_back(render_request{});
+	out.push_back(worker_request{current.gen});
+}
+
 // The key after such an Esc. True when it was the second.
 bool second_escape(state& current, const key_event& key, effects& out) {
 	const tl::small_string held = current.keymaps.pending;
@@ -566,7 +603,10 @@ void handle_key(state& current, const key_event& key,
 	const leaving_the_list left{current, what.leaves, out};
 	if (what.what == resolution::kind::dispatch) {
 		context.actions().running_keys = candidate;
+		const generation before = current.gen;
 		run_binding(current, what.action, candidate, out);
+		if (context.actions().expand_word != nullptr && !(current.gen == before)) [[unlikely]]
+			expand_ended_word(current, what.action, key, out);
 		stay_on_a_character(current);
 	}
 }

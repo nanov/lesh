@@ -567,7 +567,8 @@ TEST(UiCompleteCommands, EachDomainIsAskedExactlyOncePerTab) {
 	(void)fixture.run("c");
 	EXPECT_EQ(fixture.names.asked,
 	          (std::vector<name_domain>{name_domain::builtin, name_domain::function,
-	                                    name_domain::alias, name_domain::path_directory}));
+	                                    name_domain::alias, name_domain::path_directory,
+	                                    name_domain::abbreviation}));
 }
 
 TEST(UiCompleteCommands, WithNoShellAttachedThereAreNoCommandNames) {

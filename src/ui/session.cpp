@@ -589,6 +589,20 @@ private:
 	static void bind_plugin_keys(leshper::keymap& into, std::string_view name, std::uint16_t on,
 	                             std::uint16_t was);
 	void plugins_changed(std::uint16_t was);
+
+	// Abbreviations (#383). The editor asks about every word that a key ends, but only
+	// while there are some.
+	void abbreviations_changed();
+	static void bind_abbreviation_keys(leshper::keymap& into, bool on);
+	static bool expand_word(void* self, std::string_view text, std::size_t end,
+	                        leshper::registry::word_expansion& into);
+	[[nodiscard]] bool expand_abbreviation(std::string_view text, std::size_t from, std::size_t to,
+	                                       leshper::registry::word_expansion& into);
+	// The word at the cursor of `_accept_scratch`, there and in the line.
+	std::int32_t expand_at_cursor(lesh_editor* editor);
+	static std::int32_t expand_abbreviation_here(lesh_editor* editor, const lesh_invocation* how,
+	                                             void* self);
+	static std::int32_t insert_space(lesh_editor* editor, const lesh_invocation* how, void* self);
 	void read_option_arrows();
 	void color_man(tl::vector<tl::string>& into);
 	template <int Way>
@@ -1042,8 +1056,11 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	              [](void* self, std::uint16_t was) { static_cast<session*>(self)->plugins_changed(was); },
 	              [](void* self, tl::vector<tl::string>& into) {
 		              static_cast<session*>(self)->color_man(into);
-	              }};
+	              },
+	              [](void* self) { static_cast<session*>(self)->abbreviations_changed(); }};
 	_state.set_pack_host(&_pack_host);
+	if (_state.abbreviations() != nullptr)
+		abbreviations_changed();
 	// THE HOST, LENT TO THE REGISTRY (#135, #139, re-seated by #168 Phase B).
 	// `knowledge` and `completion` were two borrowed pointers here; they are one
 	// now, on the same terms - null would be "no host attached", the owner
@@ -1307,6 +1324,8 @@ void session::register_line_actions() {
 		{".directory_forward", &session::move_directory<1>},
 		{".directory_parent", &session::move_directory<2>},
 		{".directory_child", &session::move_directory<3>},
+		{".expand_abbreviation", &session::expand_abbreviation_here},
+		{".insert_space", &session::insert_space},
 	};
 	static_assert(std::ranges::equal(bodies, session_action_names, [](const leshper::default_action& one, const char* name) {
 		              return std::string_view{one.name()} == name;
@@ -1381,6 +1400,129 @@ void session::plugins_changed(std::uint16_t was) {
 		_trail.reset();
 	else if (_trail == nullptr)
 		_trail = tl::make_unique<directory_trail>();
+}
+
+// --- Abbreviations (#383) ----------------------------------------------------
+
+// Ctrl-Space puts a space in and expands nothing, as in fish. The user's own binding
+// of it stays.
+void session::bind_abbreviation_keys(leshper::keymap& into, bool on) {
+	using leshper::keymap;
+	tl::small_string keys;
+	if (!leshper::parse_key_notation("<C-Space>", keys))
+		return;
+	const keymap::entry* const row = into.row_of(keys);
+	if (on && row == nullptr)
+		into.bind(keys, "insert_space", keymap::by_plugin);
+	else if (!on && row != nullptr && row->origin == keymap::by_plugin)
+		(void)into.unbind(keys);
+}
+
+void session::abbreviations_changed() {
+	const bool on = _state.abbreviations() != nullptr;
+	leshper::editing_context& context = context_of(_loop.editor());
+	if (on == (context.actions().expand_word != nullptr))
+		return;
+	context.actions().expand_word = on ? &expand_word : nullptr;
+	context.actions().expand_word_data = this;
+	for (const std::string_view name : {leshper::keymap_registry::emacs, leshper::keymap_registry::vi_insert})
+		if (leshper::keymap* const map = context.keymaps().filled(name); map != nullptr)
+			bind_abbreviation_keys(*map, on);
+}
+
+// THE TABLE IS ASKED FIRST, with the bytes as typed: only a word that is a name in it
+// costs a parse, and the highlighter reads that one when nothing comes of it.
+//
+// WHERE IT EXPANDS is fish 4.9's, by lesh's grammar: as a command's name, also behind
+// what only runs the next word (`command gco`, but not `sudo gco`), and with
+// `anywhere` as an argument and as a redirection's file. A name the user quoted in part
+// is a word that is spelled differently, and so is none.
+bool session::expand_abbreviation(std::string_view text, std::size_t from, std::size_t to,
+                                  leshper::registry::word_expansion& into) {
+	const runtime::abbreviation_table* const table = _state.abbreviations();
+	const std::string_view word = text.substr(from, to - from);
+	if (table == nullptr || !table->has(word) || _loop.editing_value())
+		return false;
+	const line_context::place at = _lines.at(text, to);
+	if (at.facts.word.offset != from || at.facts.word.length != word.size())
+		return false;
+	bool names_command = at.facts.role == syntax::cursor_role::command_name;
+	word_list words;
+	std::string_view command;
+	if (at.facts.role == syntax::cursor_role::argument) {
+		line_context::words_before(at.tree, at.facts, words);
+		constexpr std::string_view kRunTheNext[] = {"command", "builtin", "exec", "noglob", "nocorrect", "-"};
+		std::size_t name = 0;
+		while (name < words.size() && std::ranges::find(kRunTheNext, words[name]) != std::end(kRunTheNext))
+			++name;
+		names_command = name == words.size();
+		if (!names_command)
+			command = words[name];
+	} else if (!names_command && at.facts.role != syntax::cursor_role::redirect_target) {
+		return false;
+	}
+	const runtime::abbreviation* const one = table->match(word, names_command, command);
+	if (one == nullptr)
+		return false;
+	into.from = from;
+	into.to = to;
+	into.text.assign(one->text);
+	if (!one->marker.empty())
+		if (const std::size_t mark = one->text.view().find(one->marker); mark != std::string_view::npos) {
+			into.text.assign(one->text.view().substr(0, mark));
+			into.text.append(one->text.view().substr(mark + one->marker.size()));
+			into.cursor = mark;
+		}
+	return true;
+}
+
+bool session::expand_word(void* self, std::string_view text, std::size_t end,
+                          leshper::registry::word_expansion& into) {
+	const std::size_t start = leshper::typed_word_start(text, end);
+	return start < end && static_cast<session*>(self)->expand_abbreviation(text, start, end, into);
+}
+
+// Enter's, and that of a key of the user's own: the whole word the cursor touches, as
+// fish takes it.
+std::int32_t session::expand_at_cursor(lesh_editor* editor) {
+	std::size_t cursor = 0;
+	if (lesh_cursor_get(editor, &cursor) != LESH_OK)
+		return LESH_ERR_INVAL;
+	const std::string_view text = _accept_scratch;
+	const std::size_t from = leshper::typed_word_start(text, cursor);
+	const std::size_t to = std::min(text.find_first_of(" \t\n;|&<>()", cursor), text.size());
+	leshper::registry::word_expansion found;
+	if (from == to || !expand_abbreviation(text, from, to, found))
+		return LESH_OK;
+	const std::int32_t status = lesh_buffer_replace(editor, from, to, found.text.data(), found.text.size());
+	if (status != LESH_OK)
+		return status;
+	(void)lesh_proposal_dismiss(editor, LESH_PROPOSAL_AUTOSUGGESTION);
+	_loop.editor().marks.replaced(from, to, found.text.size());
+	tl::small_string line{text.substr(0, from)};
+	line.append(found.text);
+	line.append(text.substr(to));
+	_accept_scratch = std::move(line);
+	return lesh_cursor_set(editor, from + (found.cursor == leshper::registry::no_word ? found.text.size()
+	                                                                                  : found.cursor));
+}
+
+std::int32_t session::expand_abbreviation_here(lesh_editor* editor, const lesh_invocation*, void* self) {
+	session& me = *static_cast<session*>(self);
+	std::size_t length = 0;
+	if (me._state.abbreviations() == nullptr || lesh_buffer_length(editor, &length) != LESH_OK)
+		return LESH_OK;
+	me._accept_scratch.resize(length);
+	if (lesh_buffer_get(editor, me._accept_scratch.data(), length, &length) != LESH_OK)
+		return LESH_ERR_INVAL;
+	return me.expand_at_cursor(editor);
+}
+
+std::int32_t session::insert_space(lesh_editor* editor, const lesh_invocation*, void*) {
+	std::size_t cursor = 0;
+	if (lesh_cursor_get(editor, &cursor) != LESH_OK)
+		return LESH_ERR_INVAL;
+	return lesh_buffer_replace(editor, cursor, cursor, " ", 1);
 }
 
 // THE TERMINALS WHOSE OPTION-ARROWS ARE `ESC b` AND `ESC f` (#539), by TERM_PROGRAM as
@@ -1555,6 +1697,8 @@ void session::bind_line_keys(void* self, std::string_view name, leshper::keymap&
 	}
 	if (!emacs && !insert)
 		return;
+	if (static_cast<session*>(self)->_state.abbreviations() != nullptr) [[unlikely]]
+		bind_abbreviation_keys(into, true);
 	// Ctrl-D is zsh's `delete-char-or-list` (owner, 2026-12-20): the character
 	// under the cursor, the list at the end of the line, and `end_of_file` - with
 	// its ignoreeof rule - on an empty one.
@@ -2763,6 +2907,9 @@ std::int32_t session::accept_line(lesh_editor* editor, const lesh_invocation*, v
 	if (lesh_buffer_get(editor, me._accept_scratch.data(), length, &copied) != LESH_OK)
 		return LESH_ERR_INVAL;
 	me._accept_scratch.resize(copied);
+	if (me._state.abbreviations() != nullptr) [[unlikely]]
+		if (const std::int32_t status = me.expand_at_cursor(editor); status != LESH_OK)
+			return status;
 
 	// F-35, and the whole of what the syntax layer is asked at a prompt. An
 	// incomplete line does not accept: it grows a newline and the continuation
