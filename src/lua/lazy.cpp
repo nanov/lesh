@@ -248,8 +248,7 @@ void report(runtime& owner, key_bindings& tasks, std::string_view text) {
 	}
 	if (journal* const j = tasks.attached_journal(); j != nullptr && j->reload() != nullptr)
 		++j->reload()->warnings;
-	if (binding_host* const host = tasks.host(); host != nullptr)
-		host->before_report();
+	tasks.before_report();
 	(void)lesh_report(shell_handle(owner), text.data(), text.size());
 }
 

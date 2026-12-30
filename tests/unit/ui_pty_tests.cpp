@@ -15481,6 +15481,52 @@ TEST(UiPty, AConfigsOwnSudoWidgetWins) {
 	ASSERT_TRUE(shell.wait_for("own word")) << shell.seen();
 }
 
+// An error of Lua's at the prompt stands on a line of its own, and the prompt and what is
+// typed are drawn again below it. It was written over them.
+TEST(UiPtyExecution, AnErrorOfLuasStandsAboveTheLineBeingTyped) {
+	struct one {
+		const char* what;
+		const char* init;
+		const char* key;
+	};
+	for (const one& each : {
+	         one{"a key", "lesh.keymap.set('emacs', 'ctrl+g', function() error('kaput') end)", "\x07"},
+	         one{"a key's task", "lesh.keymap.set('emacs', 'ctrl+g', function() lesh.sleep(1) error('kaput') end)", "\x07"},
+	         one{"a slow key",
+	             "lesh.var.LESH_KEY_BLOCK_WARN_MS = '1'\nlesh.keymap.set('emacs', 'ctrl+g', function()\n"
+	             "  local until_then = lesh.now() + 20 while lesh.now() < until_then do end end)",
+	             "\x07"},
+	         one{"a completion", "lesh.complete.provider('echo', function() error('kaput') end)", " a\t"},
+	         one{"a reactor",
+	             "lesh.reactor{ name = 'r', events = { 'buffer_changed' },\n"
+	             "  run = function(req) if req:text():find('Z') then error('kaput') end end }",
+	             "Z"},
+	     })
+		for (const char* execution : kExecutionModes) {
+			SCOPED_TRACE(std::string{each.what} + " " + mode_name(execution));
+			const scratch_home home{kRc};
+			home.write_config("init.lua", std::string{each.init} + "\n");
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive());
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+			shell.type("echo $((20 + 3))");
+			ASSERT_TRUE(shell.wait_for("$((20 + 3))")) << shell.seen();
+			shell.type(each.key);
+			const char* const said = std::string_view{each.what} == "a slow key" ? "blocked the line" : "kaput\r\n";
+			ASSERT_TRUE(shell.wait_for(said)) << shell.seen();
+			ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+			const std::string seen = shell.seen();
+			const std::size_t report = seen.rfind("lesh: ", seen.find(said));
+			ASSERT_NE(report, std::string::npos) << seen;
+			// The frame was erased right before it.
+			EXPECT_LT(seen.rfind("\x1b[J", report), report) << seen;
+			EXPECT_LT(report - seen.rfind("\x1b[J", report), 16u) << seen;
+			EXPECT_GT(seen.rfind(kPrompt), report) << seen;
+			shell.type(" | /usr/bin/tr 2 x\r");
+			EXPECT_TRUE(shell.wait_for("x3")) << shell.seen();
+		}
+}
+
 // --- the user's own plugins (#540) ---------------------------------------------------
 
 // A key, a command and an event whose file is broken, then corrected: the prompt always

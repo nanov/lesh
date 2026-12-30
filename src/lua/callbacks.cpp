@@ -90,6 +90,7 @@ callbacks::~callbacks() {
 
 void callbacks::report(std::string_view message) {
 	++_reports;
+	_tasks->before_report();
 	std::fprintf(stderr, "lesh: %.*s\n", static_cast<int>(message.size()), message.data());
 	std::fflush(stderr);
 }

@@ -369,6 +369,7 @@ void completion_providers::report(record& one, const char* message) {
 	if (one.reported)
 		return;
 	one.reported = true;
+	_tasks->before_report();
 	std::fprintf(stderr, "lesh: %s %s (%s:%u): %s\n", one.builtin ? "builtin spec" : "completion provider",
 	             one.name.c_str(), one.file.c_str(), one.line,
 	             message != nullptr ? message : "(error object is not a string)");

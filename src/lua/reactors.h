@@ -62,6 +62,8 @@ public:
 	std::int32_t remove(std::string_view name, std::uint32_t generation) noexcept;
 	// Takes off what `file` or a file below `folder` made (#540).
 	void remove_from(std::string_view file, std::string_view folder);
+	// The line being typed makes room for a report (`key_bindings::before_report`).
+	void before_report() const;
 	// A reactor handle's `alive`.
 	[[nodiscard]] bool live(std::string_view name, std::uint32_t generation) const noexcept;
 

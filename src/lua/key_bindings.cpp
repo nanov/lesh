@@ -876,6 +876,7 @@ void key_bindings::report(task_origin& action, std::string_view message) {
 	if (action.reported_error)
 		return;
 	action.reported_error = true;
+	before_report();
 	std::fprintf(stderr, "lesh: %.*s\n", static_cast<int>(message.size()), message.data());
 	std::fflush(stderr);
 }
@@ -917,6 +918,7 @@ void key_bindings::time_slice(task_origin& action, std::chrono::steady_clock::du
 		return;
 	action.warned_slow = true;
 	++_warnings;
+	before_report();
 	std::fprintf(stderr, "lesh: %s (%s:%u) blocked the line for %lld ms; use lesh.run (it doesn't block)\n",
 	             action.label.c_str(), action.file.c_str(), action.line, static_cast<long long>(ms));
 	std::fflush(stderr);

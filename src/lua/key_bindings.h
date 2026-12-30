@@ -191,6 +191,11 @@ public:
 
 	void set_host(binding_host* host) noexcept { _host = host; }
 	[[nodiscard]] binding_host* host() const noexcept { return _host; }
+	// Before anything is written to stderr for the user: the line being typed makes room.
+	void before_report() const {
+		if (_host != nullptr)
+			_host->before_report();
+	}
 	// The main state, which outlives every thread a reference was taken on.
 	[[nodiscard]] lua_State* main_state() const noexcept { return _L; }
 	[[nodiscard]] lesh_registry* registry() const noexcept { return _registry; }

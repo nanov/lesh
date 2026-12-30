@@ -332,6 +332,7 @@ std::int32_t compute(lesh_request* request, void* userdata) {
 		if (!r.reported) {
 			r.reported = true;
 			const char* const message = lua_tostring(T, -1);
+			r.owner->before_report();
 			std::fprintf(stderr, "lesh: reactor %s: %s\n", r.name.c_str(),
 			             message != nullptr ? message : "(error object is not a string)");
 			std::fflush(stderr);
@@ -349,6 +350,8 @@ reactors::reactors(key_bindings& tasks) noexcept : _tasks(tasks) {}
 // when the loop is torn down leaves its thread mid-pcall; the thread is never
 // entered again, and `lua_close` frees it without walking its C frames.
 reactors::~reactors() = default;
+
+void reactors::before_report() const { _tasks.before_report(); }
 
 // A NAME IS RESOLVED ONCE (#309). The first emit with a name interns it and
 // keeps the id in a table keyed by the Lua string; every later emit with an
