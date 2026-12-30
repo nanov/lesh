@@ -160,6 +160,9 @@ inline constexpr uint32_t kCasePatternMask = (1u << 30) - 1;
 // up to the last `noglob`.
 inline constexpr uint32_t kSimpleNoglob = 1u << 0;
 inline constexpr uint32_t kSimpleNoglobShift = 1;
+// Alone in the `aux`: a declaration written as one, `typeset x=$(cmd) 2>f`, with a
+// redirection, which zsh applies before it expands the first assignment (#471).
+inline constexpr uint32_t kSimpleRedirectsFirst = 1u << 31;
 
 // A function_definition's `aux` is its name's token; this bit says zsh's
 // several names follow it (`function a b { }`, `a b () { }`).

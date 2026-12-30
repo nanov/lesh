@@ -3197,6 +3197,8 @@ private:
 		bool seen_command_name = false;
 		bool declaring = false;
 		bool elements = true;  // and `name[i]=value` is one of its operands
+		bool letting = false;  // bash's `let x=( 1 )`
+		bool redirected = false;
 
 		while (!ends_command(peek().kind)) {
 			// A reserved word is only a keyword in COMMAND position. `echo done`
@@ -3210,6 +3212,7 @@ private:
 
 			if (is_redirect_operator(t.kind) || is_io_prefix(t.kind)) {
 				_scratch.push(parse_redirect());
+				redirected = true;
 				continue;
 			}
 
@@ -3366,6 +3369,8 @@ private:
 			const node& head = _tree[_scratch[mark]];
 			if (head.kind != node_kind::word || may_be_modifier(text_of_token(head.first_token)))
 				n.aux = noglob_modifier(mark);
+			if (declaring && redirected)
+				n.aux = kSimpleRedirectsFirst;
 		}
 		commit_children(n, mark);
 		return _tree.add_node(n);

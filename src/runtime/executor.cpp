@@ -1948,6 +1948,9 @@ bool tree_walking_executor::apply_redirections(const tree& t, node_index command
 	}
 	if (first == self.children_count)
 		return true;
+	// Applied before the operands were expanded (run_redirected_declaration).
+	if (_early != nullptr && _early->applied && _early->command == command && _early->tree == &t) [[unlikely]]
+		return true;
 	// A copy of fd 1, or a path to it, reached the capture pipe from a forked
 	// body; in a layer it would reach the shell's own stdout (#331 phase 4).
 	if (lazy_layer() && _state.captured_output() != nullptr &&
@@ -5586,7 +5589,10 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 	// pay for the largest command as well.
 	using self = tree_walking_executor;
 	switch (t[n].kind) {
-		case node_kind::simple_command: LESH_TAIL return run_noted<&self::run_simple_command>(t, n);
+		case node_kind::simple_command:
+			if ((t[n].aux & syntax::kSimpleRedirectsFirst) != 0) [[unlikely]]
+				LESH_TAIL return run_redirected_declaration(t, n);
+			LESH_TAIL return run_noted<&self::run_simple_command>(t, n);
 		case node_kind::pipeline:       LESH_TAIL return run_foreground_pipeline(t, n);
 		case node_kind::negation:       LESH_TAIL return run_negation(t, n);
 		case node_kind::and_or:         LESH_TAIL return run_and_or(t, n);
@@ -8657,6 +8663,8 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 		if (t[child].kind == node_kind::extended_assignment) {
 			// `local f=(a b)` (#285): expanded now, assigned by the builtin.
 			if ((t[child].aux & syntax::extended_operand) != 0) [[unlikely]] {
+				if ((self.aux & syntax::kSimpleRedirectsFirst) != 0 && !redirect_early(t, n))
+					return false;
 				if (!expand_declaration_operand(t, child, ex, fields, operands))
 					return false;
 				fields[fields.size() - 1] = terminated(fields[fields.size() - 1]);
@@ -8684,6 +8692,8 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			continue;
 		const std::string_view word = t.text_of(t[child]);
 		if (declaration.operand_is_assignment(word)) {
+			if ((self.aux & syntax::kSimpleRedirectsFirst) != 0 && !redirect_early(t, n)) [[unlikely]]
+				return false;
 			// The same entry point a plain `A=$a` takes, which is the whole of the
 			// fix: one value, no field splitting, no pathname expansion, and a tilde
 			// eligible after an unquoted colon. Going through expand_word instead
@@ -8784,6 +8794,48 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	if (!operands.empty() || nul_in_values) [[unlikely]]
 		publish_operands(operands, argv, {fields.data(), fields.size()});
 	return true;
+}
+
+// A declaration with a redirection. build_argv applies it at the first assignment, and
+// here it is taken back, however the command ended.
+[[clang::minsize]] int tree_walking_executor::run_redirected_declaration(const tree& t, node_index n) {
+	early_redirections here{&t, n, _early, false, tl::arena_array<saved_fd>{_pool, 4}, _xtrace_fd};
+	_early = &here;
+	const int status = run_noted<&tree_walking_executor::run_simple_command>(t, n);
+	_early = here.outer;
+	if (here.applied) {
+		flush_command_streams();
+		restore_fds(here.saved);
+		if (_xtrace_fd != here.xtrace_fd)
+			::close(std::exchange(_xtrace_fd, here.xtrace_fd));
+	}
+	return status;
+}
+
+[[clang::minsize]] bool tree_walking_executor::redirect_early(const tree& t, node_index n) {
+	// Null for a pipeline's stage and other lanes that do not come by the way above.
+	if (_early == nullptr || _early->tree != &t || _early->command != n || _early->applied)
+		return true;
+	flush_command_streams();
+	// The command itself is traced where the shell traces.
+	if (_state.opts().trace)
+		if (const int own = fcntl(_xtrace_fd, F_DUPFD_CLOEXEC, 10); own >= 0)
+			_xtrace_fd = own;
+	const opener outer = std::exchange(_opens_for, opener::shell);
+	const bool ok = apply_redirections(t, n, &_early->saved);
+	_opens_for = outer;
+	_early->applied = true;
+	if (ok)
+		return true;
+	// Nothing runs and the line goes on, as after a pattern without a match.
+	_expansion_error = _no_match = true;
+	uint32_t name = 0;
+	while (t[t.child_of(t[n], name)].kind != node_kind::word)
+		++name;
+	if (!_state.interactive() && special_builtins_fatal() &&
+	    find_builtin(_state, t.text_of(t[t.child_of(t[n], name)])).kind == builtin_kind::special)
+		_exit_requested = true;
+	return false;
 }
 
 void tree_walking_executor::publish_operands(tl::vector<shell_state::declaration_operand>& operands,

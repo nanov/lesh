@@ -1643,6 +1643,19 @@ private:
 	bool build_argv(const syntax::tree& t, syntax::node_index n,
 	                tl::arena_array<char*>& argv, tl::arena_blocks& blocks,
 	                tl::arena_array<std::string_view>* assignments = nullptr);
+	// zsh expands `x=$(cmd)` of `typeset` and its kin, and the words after it, with the
+	// command's redirections in place (#471): kSimpleRedirectsFirst, of the parser.
+	struct early_redirections {
+		const syntax::tree* tree;
+		syntax::node_index command;
+		early_redirections* outer;  // of a command whose operand runs this one
+		bool applied;
+		tl::arena_array<saved_fd> saved;
+		int xtrace_fd;
+	};
+	[[gnu::cold, gnu::noinline]] int run_redirected_declaration(const syntax::tree& t,
+	                                                            syntax::node_index n);
+	[[gnu::cold, gnu::noinline]] bool redirect_early(const syntax::tree& t, syntax::node_index n);
 	// build_argv's words with a NUL in them, and a call's way of taking them.
 	[[gnu::cold, gnu::noinline]] void publish_operands(
 		tl::vector<shell_state::declaration_operand>& operands, const tl::arena_array<char*>& argv,
@@ -2507,6 +2520,7 @@ private:
 	// Where `set -x` writes: stderr, or the stderr an `eval` or `.` was handed
 	// before its own redirections moved fd 2 (#395).
 	int _xtrace_fd = STDERR_FILENO;
+	early_redirections* _early = nullptr;
 	// The trace on is `functions -T`'s, which a named function's call turns off.
 	bool _local_trace = false;
 	static constexpr uint8_t kTested = 1;
