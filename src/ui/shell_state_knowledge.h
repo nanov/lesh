@@ -203,6 +203,7 @@ public:
 			case name_domain::job:
 			case name_domain::option:
 			case name_domain::directory_stack:
+			case name_domain::plugin:
 			case name_domain::abbreviation: {
 				tl::vector<tl::small_string> details;
 				enumerate_described(which, into, details);
@@ -254,6 +255,10 @@ public:
 					put(std::string_view{dir.data(), dir.size()}, {});
 				return;
 			}
+			case name_domain::plugin:
+				if (runtime::lua_console* const lua = _state->lua(); lua != nullptr)
+					lua->own_plugin_names(names, details);
+				return;
 			case name_domain::abbreviation:
 				if (const auto* const table = _state->abbreviations(); table != nullptr)
 					for (const runtime::abbreviation& one : table->rows())

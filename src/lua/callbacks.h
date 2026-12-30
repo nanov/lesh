@@ -100,6 +100,18 @@ public:
 	// one of the same event and file:line - the same line run again.
 	void begin_reload() noexcept { _reload_mark = _next_seq; }
 	void replace_by_origin();
+	// A LOAD (#540) parks what it takes off as well. Answers the mark to put back.
+	[[nodiscard]] std::size_t begin_load() noexcept {
+		const std::size_t was = _reload_mark;
+		_reload_mark = _next_seq;
+		return was;
+	}
+	void end_load(std::size_t was) noexcept {
+		_reload_mark = was;
+		compact_hooks();
+	}
+	// Takes off the hooks and builtins that `file` or a file below `folder` made (#540).
+	void remove_from(std::string_view file, std::string_view folder);
 	void replace_by_origin_cancel() {
 		_reload_mark = 0;
 		compact_hooks();

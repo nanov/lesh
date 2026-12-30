@@ -1313,6 +1313,7 @@ private:
 		bool write_progress(std::uint8_t state, int percent) override {
 			return _loop->write_progress(state, percent);
 		}
+		void before_report() override { _loop->make_room(); }
 
 	private:
 		event_loop* _loop;
@@ -1599,6 +1600,9 @@ private:
 	// a pick (#251) do before and after they draw over where the prompt was.
 	void erase_frame();
 	void append_frame_erase(tl::small_string& out);
+	// The frame gone, when the editor has one on screen, and owed again: what is
+	// written now stands above the line being typed (#540).
+	void make_room();
 	// A job's `[1]  + done  make` above the line being typed (#275).
 	void tell_of_jobs();
 	// THE TERMINAL INTEGRATION (#405). `begin_prompt_integration` stages what

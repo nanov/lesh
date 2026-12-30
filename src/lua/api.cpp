@@ -82,7 +82,7 @@ check_counts* check_of(lua_State* L) {
 	return static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(3)))->check();
 }
 
-// A reload's journal (#277, reload.h), or null outside `lesh.reload`.
+// The journal of a reload (#277) or of a plugin's load (#540, reload.h), or null.
 journal* journal_of(lua_State* L) {
 	return static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(3)))->reload_journal();
 }
@@ -278,41 +278,52 @@ void remember_options(journal& j, lesh_shell* shell, const batch& b, size_t n) {
 	struct was {
 		tl::small_string name;
 		int32_t on;
+		bool wrote;
 	};
 	tl::vector<was> saved;
 	saved.reserve(n);
 	for (size_t i = 0; i < n; ++i) {
 		int32_t on = 0;
 		if (lesh_option_get(shell, b.names[i], b.name_lens[i], &on) == LESH_OK)
-			saved.push_back(was{tl::small_string{b.names[i], b.name_lens[i]}, on});
+			saved.push_back(was{tl::small_string{b.names[i], b.name_lens[i]}, on, b.enables[i] != 0});
 	}
-	j.undo([shell, saved = std::move(saved)] {
-		for (const was& one : saved) {
+	j.add([shell, saved = std::move(saved)](bool guarded) {
+		bool all = true;
+		for (std::size_t i = saved.size(); i-- != 0;) {
+			const was& one = saved[i];
 			const char* name = one.name.data();
 			const size_t length = one.name.size();
+			int32_t now = 0;
+			if (guarded && (lesh_option_get(shell, name, length, &now) != LESH_OK || (now != 0) != one.wrote)) {
+				all = false;
+				continue;
+			}
 			int32_t status = LESH_OK;
 			(void)lesh_option_set(shell, &name, &length, &one.on, 1, nullptr, &status);
 		}
+		return all;
 	});
 }
 
-void remember_texts(journal& j, lesh_shell* shell, ::lesh::runtime::shell_state& state, const batch& b,
-                    size_t n, text_setter verb) {
-	struct was {
-		tl::small_string name;
-		tl::small_string value;
-		bool had = false;
-		bool exported = false;
-		// An Array (#283, #312): the verbs read it as its joined text, so it
-		// is put aside whole and put back as an Array.
-		std::optional<::lesh::runtime::shell_state::saved_value> array;
-	};
-	const bool aliases = verb == &lesh_alias_set;
-	const bool env = verb == &lesh_env_set;
-	tl::vector<was> saved;
+struct text_before {
+	tl::small_string name;
+	tl::small_string value;
+	bool had = false;
+	bool exported = false;
+	// An Array (#283, #312): the verbs read it as its joined text, so it
+	// is put aside whole and put back as an Array.
+	std::optional<::lesh::runtime::shell_state::saved_value> array;
+	// What the write made of it (#540), as its getter answers it.
+	tl::small_string wrote;
+	bool has = false;
+};
+
+tl::vector<text_before> texts_now(lesh_shell* shell, ::lesh::runtime::shell_state& state,
+                                  const batch& b, size_t n, bool aliases) {
+	tl::vector<text_before> saved;
 	saved.resize(n);
 	for (size_t i = 0; i < n; ++i) {
-		was& one = saved[i];
+		text_before& one = saved[i];
 		one.name.assign(b.names[i], b.name_lens[i]);
 		if (!aliases && state.is_array(one.name)) {
 			one.array = state.save_value(one.name);
@@ -328,10 +339,31 @@ void remember_texts(journal& j, lesh_shell* shell, ::lesh::runtime::shell_state&
 		one.exported = !aliases && one.had
 		               && read_text(&lesh_env_get, shell, b.names[i], b.name_lens[i], ignored);
 	}
-	j.undo([shell, &state, saved = std::move(saved), aliases, env] {
-		for (const was& one : saved) {
+	return saved;
+}
+
+// Recorded once they are written: `INTEGER = "007"` reads back as 7.
+void remember_texts(journal& j, lesh_shell* shell, ::lesh::runtime::shell_state& state,
+                    tl::vector<text_before> saved, text_setter verb) {
+	const bool aliases = verb == &lesh_alias_set;
+	const bool env = verb == &lesh_env_set;
+	const auto read = aliases ? &lesh_alias_get : &lesh_var_get;
+	for (text_before& one : saved)
+		one.has = read_text(read, shell, one.name.data(), one.name.size(), one.wrote);
+	j.add([shell, &state, saved = std::move(saved), aliases, env, read](bool guarded) {
+		bool all = true;
+		for (std::size_t i = saved.size(); i-- != 0;) {
+			const text_before& one = saved[i];
 			const char* name = one.name.data();
 			const size_t name_len = one.name.size();
+			if (guarded) {
+				tl::small_string now;
+				const bool there = read_text(read, shell, name, name_len, now);
+				if (there != one.has || (there && now != one.wrote)) {
+					all = false;
+					continue;
+				}
+			}
 			const char* value = one.had ? one.value.data() : nullptr;
 			const size_t value_len = one.value.size();
 			const char* none = nullptr;
@@ -353,6 +385,7 @@ void remember_texts(journal& j, lesh_shell* shell, ::lesh::runtime::shell_state&
 				(void)lesh_var_set(shell, &name, &name_len, &value, &value_len, 1, nullptr, &status);
 			}
 		}
+		return all;
 	});
 }
 
@@ -363,13 +396,18 @@ int text_batch(lua_State* L, const char* who, kind k, text_setter verb) {
 	lua_rawgeti(L, lua_upvalueindex(2), kAnchors);
 	const int anchors = lua_gettop(L);
 	const int anchored = fill(L, b, k, anchors);
-	if (journal* const j = journal_of(L); j != nullptr)
-		remember_texts(*j, shell_of(L),
-		               static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(3)))->shell(), b,
-		               n, verb);
 	lesh_origin where{};
-	const int32_t failed = verb(shell_of(L), b.names, b.name_lens, b.values, b.value_lens, n,
-	                            origin_of(L, where), b.status);
+	const lesh_origin* const origin = origin_of(L, where);
+	::lesh::runtime::shell_state& state =
+		static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(3)))->shell();
+	journal* const j = journal_of(L);
+	tl::vector<text_before> before;
+	if (j != nullptr)
+		before = texts_now(shell_of(L), state, b, n, verb == &lesh_alias_set);
+	const int32_t failed = verb(shell_of(L), b.names, b.name_lens, b.values, b.value_lens, n, origin,
+	                            b.status);
+	if (j != nullptr)
+		remember_texts(*j, shell_of(L), state, std::move(before), verb);
 	if (check_counts* const counts = check_of(L); counts != nullptr) {
 		for (size_t i = 0; i < n; ++i) {
 			const std::string_view name{b.names[i], b.name_lens[i]};
@@ -560,7 +598,8 @@ int api_report(lua_State* L) {
 		return 0;
 	}
 	if (journal* const j = journal_of(L); j != nullptr)
-		++j->warnings;
+		if (journal* const reload = j->reload(); reload != nullptr)
+			++reload->warnings;
 	(void)lesh_report(shell_of(L), text, length);
 	return 0;
 }
@@ -653,6 +692,22 @@ int id_lookup(lua_State* L, const char* who, id_of verb) {
 int api_action_id(lua_State* L) { return id_lookup(L, "action_id", &lesh_action_id); }
 int api_keymap_id(lua_State* L) { return id_lookup(L, "keymap_id", &lesh_keymap_id); }
 
+// A key bound in a keymap that a load may have made, by somebody else (#540).
+void touch_keymap(key_bindings& kb, lesh_registry* reg, uint32_t map, const journal* j) {
+	char name[128];
+	size_t length = 0;
+	for (size_t i = 0;; ++i) {
+		const int32_t rc = lesh_keymap_name(reg, i, name, sizeof name, &length);
+		if (rc == LESH_ERR_NOTFOUND || rc == LESH_ERR_INVAL)
+			return;
+		uint32_t id = 0;
+		if (rc == LESH_OK && lesh_keymap_id(reg, name, length, &id) == LESH_OK && id == map) {
+			kb.keymap_used(std::string_view{name, length}, j);
+			return;
+		}
+	}
+}
+
 int api_keymap_create(lua_State* L) {
 	size_t n = 0;
 	const char* const name = check_name(L, "keymap_create", n);
@@ -664,7 +719,9 @@ int api_keymap_create(lua_State* L) {
 	if (check_counts* const counts = check_of(L); counts != nullptr)
 		++counts->keymaps;
 	if (journal* const j = journal_of(L); j != nullptr)
-		remember_keymap(*j, reg, std::string_view{name, n});
+		remember_keymap(*j, bindings_of(L), std::string_view{name, n});
+	else if (bindings_of(L).attached_journal() != nullptr)
+		(void)bindings_of(L).touched(key_bindings::touch::keymap, std::string_view{name, n});
 	return push_id(L, lesh_keymap_create(reg, name, n, copy_of, &id), id, "keymap_create");
 }
 
@@ -777,9 +834,16 @@ int api_keymap_bind(lua_State* L) {
 		if (where.file != 0)
 			origin = (std::uint64_t{where.file} << 32) | where.line;
 	}
-	if (journal* const j = journal_of(L); j != nullptr)
-		for (size_t i = 0, from = 0; i < entries; from += b.counts[i], ++i)
-			remember_key(*j, reg, b.keymaps[i], b.keys + from, b.counts[i]);
+	if (key_bindings& kb = bindings_of(L); kb.attached_journal() != nullptr) {
+		journal* const j = kb.reload_journal();
+		for (size_t i = 0, from = 0; i < entries; from += b.counts[i], ++i) {
+			kb.log_key(b.keymaps[i], b.keys + from, b.counts[i]);
+			if (j != nullptr)
+				remember_key(*j, reg, b.keymaps[i], b.keys + from, b.counts[i], b.actions[i]);
+			if (kb.has_touches())
+				touch_keymap(kb, reg, b.keymaps[i], j);
+		}
+	}
 	const int32_t failed = lesh_keymap_bind_from(reg, b.keymaps, b.keys, b.counts, b.actions,
 	                                             entries, origin, b.status);
 	if (failed == LESH_ERR_INVAL)
@@ -938,7 +1002,7 @@ constexpr const char* kCompletionSettingNames[completion_snapshot::kSettings] = 
 	"popup.doc.enabled", "popup.doc.max_width", "popup.doc.max_height",
 };
 
-void remember_completion(journal& j, lesh_registry* reg) {
+completion_snapshot completion_now(lesh_registry* reg) {
 	completion_snapshot was;
 	for (size_t i = 0; i < completion_snapshot::kSettings; ++i) {
 		const char* const name = kCompletionSettingNames[i];
@@ -947,13 +1011,26 @@ void remember_completion(journal& j, lesh_registry* reg) {
 		    != LESH_OK)
 			was.lengths[i] = 0;
 	}
-	j.undo([reg, was] {
+	return was;
+}
+
+// Recorded once the settings are written, so that a guarded undo knows what they were
+// set to.
+void remember_completion(journal& j, lesh_registry* reg, const completion_snapshot& was) {
+	j.add([reg, was, wrote = completion_now(reg)](bool guarded) {
+		const completion_snapshot now = guarded ? completion_now(reg) : wrote;
+		bool all = true;
 		for (size_t i = 0; i < completion_snapshot::kSettings; ++i) {
 			const char* const name = kCompletionSettingNames[i];
+			if (guarded && std::strncmp(now.values[i], wrote.values[i], completion_snapshot::kLongest) != 0) {
+				all = false;
+				continue;
+			}
 			if (was.lengths[i] != 0 && was.lengths[i] <= completion_snapshot::kLongest)
 				(void)lesh_complete_setting_set(reg, name, std::strlen(name), was.values[i],
 				                                was.lengths[i]);
 		}
+		return all;
 	});
 }
 
@@ -995,8 +1072,10 @@ int api_complete_set(lua_State* L) {
 	// Phase 2: apply. Nothing below raises.
 	lesh_registry* const reg = registry_of(L);
 	if (reg != nullptr) {
-		if (journal* const j = journal_of(L); j != nullptr)
-			remember_completion(*j, reg);
+		journal* const j = journal_of(L);
+		completion_snapshot was;
+		if (j != nullptr)
+			was = completion_now(reg);
 		lua_pushnil(L);
 		while (lua_next(L, 1) != 0) {
 			size_t name_len = 0;
@@ -1007,6 +1086,8 @@ int api_complete_set(lua_State* L) {
 				(void)lesh_complete_setting_set(reg, name, name_len, value, value_len);
 			lua_pop(L, 1);
 		}
+		if (j != nullptr)
+			remember_completion(*j, reg, was);
 	}
 
 	// Phase 3: answer.
@@ -1092,8 +1173,8 @@ int api_terminal_set(lua_State* L) {
 
 	// Phase 2: apply. Nothing below raises.
 	if (terminal_settings* const settings = terminal_of(L); settings != nullptr) {
-		if (journal* const j = journal_of(L); j != nullptr)
-			j->undo([settings, was = *settings] { *settings = was; });
+		journal* const j = journal_of(L);
+		const terminal_settings was = *settings;
 		lua_pushnil(L);
 		while (lua_next(L, 1) != 0) {
 			size_t name_len = 0;
@@ -1108,6 +1189,13 @@ int api_terminal_set(lua_State* L) {
 				settings->notify_ms = lua_toboolean(L, -1) != 0 ? kNotifyDefaultMs : 0;
 			lua_pop(L, 1);
 		}
+		if (j != nullptr)
+			j->add([settings, was, wrote = *settings](bool guarded) {
+				if (guarded && *settings != wrote)
+					return false;
+				*settings = was;
+				return true;
+			});
 	}
 
 	// Phase 3: answer.
@@ -1160,7 +1248,7 @@ struct kinds_snapshot {
 	size_t lengths[kKindEntries] = {};
 };
 
-void remember_kinds(journal& j, lesh_registry* reg) {
+kinds_snapshot kinds_now(lesh_registry* reg) {
 	kinds_snapshot was;
 	for (size_t i = 0; i < kKindEntries; ++i) {
 		const char* const name = kKindNames[i];
@@ -1169,12 +1257,24 @@ void remember_kinds(journal& j, lesh_registry* reg) {
 		    != LESH_OK)
 			was.lengths[i] = 0;
 	}
-	j.undo([reg, was] {
+	return was;
+}
+
+// Recorded once they are written, as `remember_completion`.
+void remember_kinds(journal& j, lesh_registry* reg, const kinds_snapshot& was) {
+	j.add([reg, was, wrote = kinds_now(reg)](bool guarded) {
+		const kinds_snapshot now = guarded ? kinds_now(reg) : wrote;
+		bool all = true;
 		for (size_t i = 0; i < kKindEntries; ++i) {
 			const char* const name = kKindNames[i];
+			if (guarded && std::strncmp(now.values[i], wrote.values[i], kinds_snapshot::kLongest) != 0) {
+				all = false;
+				continue;
+			}
 			if (was.lengths[i] <= kinds_snapshot::kLongest)
 				(void)lesh_theme_kind_set(reg, name, std::strlen(name), was.values[i], was.lengths[i]);
 		}
+		return all;
 	});
 }
 
@@ -1211,8 +1311,10 @@ int api_theme_kinds(lua_State* L) {
 	}
 	lesh_registry* const reg = registry_of(L);
 	if (reg != nullptr) {
-		if (journal* const j = journal_of(L); j != nullptr)
-			remember_kinds(*j, reg);
+		journal* const j = journal_of(L);
+		kinds_snapshot was;
+		if (j != nullptr)
+			was = kinds_now(reg);
 		// The preset first, so an override in the same table lands over it.
 		lua_getfield(L, 1, "preset");
 		if (lua_type(L, -1) == LUA_TSTRING) {
@@ -1231,6 +1333,8 @@ int api_theme_kinds(lua_State* L) {
 				(void)lesh_theme_kind_set(reg, name, name_len, value, value_len);
 			lua_pop(L, 1);
 		}
+		if (j != nullptr)
+			remember_kinds(*j, reg, was);
 	}
 	lua_pushnil(L);
 	return 1;
@@ -1342,12 +1446,21 @@ int api_panel_set(lua_State* L) {
 	if (reg != nullptr) {
 		uint64_t token = 0;
 		if (lesh_panel_save(reg, panel, &token) == LESH_OK) {
-			if (journal* const j = journal_of(L); j != nullptr) {
-				j->undo([reg, token] { (void)lesh_panel_restore(reg, token); });
-				j->done([reg, token] { (void)lesh_panel_discard(reg, token); });
-			} else {
+			key_bindings& kb = bindings_of(L);
+			key_bindings::touch mine;
+			if (kb.attached_journal() != nullptr)
+				mine = kb.touched(key_bindings::touch::panel, tl::decimal{panel}.view());
+			if (journal* const j = journal_of(L); j != nullptr)
+				j->add(
+					[reg, token, &kb, mine](bool guarded) {
+						if (guarded && !kb.untouched_since(mine))
+							return false;
+						(void)lesh_panel_restore(reg, token);
+						return true;
+					},
+					[reg, token] { (void)lesh_panel_discard(reg, token); });
+			else
 				(void)lesh_panel_discard(reg, token);
-			}
 		}
 		for (lua_Integer i = 1; i <= count; ++i) {
 			lua_rawgeti(L, 2, static_cast<int>(i));
@@ -1423,14 +1536,19 @@ struct word_chars_snapshot {
 	std::uint64_t settled = 0;
 };
 
-void remember_word_chars(journal& j, lesh_registry* reg, ::lesh::runtime::shell_state& state) {
-	word_chars_snapshot was;
-	if (lesh_word_chars_get(reg, was.text, sizeof was.text, &was.length) != LESH_OK)
-		return;
-	was.settled = state.word_chars_settled();
-	j.undo([reg, &state, was] {
+void remember_word_chars(journal& j, lesh_registry* reg, ::lesh::runtime::shell_state& state,
+                         const word_chars_snapshot& was) {
+	word_chars_snapshot wrote;
+	(void)lesh_word_chars_get(reg, wrote.text, sizeof wrote.text, &wrote.length);
+	j.add([reg, &state, was, wrote](bool guarded) {
+		word_chars_snapshot now;
+		if (guarded
+		    && (lesh_word_chars_get(reg, now.text, sizeof now.text, &now.length) != LESH_OK
+		        || std::strncmp(now.text, wrote.text, sizeof now.text) != 0))
+			return false;
 		(void)lesh_word_chars_set(reg, was.text, was.length);
 		state.settle_word_chars(was.settled);
+		return true;
 	});
 }
 
@@ -1452,10 +1570,15 @@ int api_wordchars_set(lua_State* L) {
 		++counts->options;
 	if (lesh_registry* const reg = registry_of(L); reg != nullptr) {
 		::lesh::runtime::shell_state& state = bindings_of(L).shell();
-		if (journal* const j = journal_of(L); j != nullptr)
-			remember_word_chars(*j, reg, state);
+		word_chars_snapshot was;
+		journal* const j = journal_of(L);
+		const bool known =
+			j != nullptr && lesh_word_chars_get(reg, was.text, sizeof was.text, &was.length) == LESH_OK;
+		was.settled = state.word_chars_settled();
 		(void)lesh_word_chars_set(reg, chars, length);
 		state.settle_word_chars(state.editor_settings_generation());
+		if (known)
+			remember_word_chars(*j, reg, state, was);
 	}
 
 	// Phase 3: answer.
@@ -1821,12 +1944,54 @@ int api_chrome_get(lua_State* L) {
 	return 1;
 }
 
-// `action_register(name, fn, file, line, label)` -> id. A bad name raises: it
-// is the caller's mistake.
+// `remember(t, k, v)` (#277): `t[k]`, a field of one of the prelude's own tables that
+// mirror a native one, is about to be `v`. In a reload or a plugin's load what it was
+// comes back if that fails.
+int api_remember(lua_State* L) {
+	journal* const j = journal_of(L);
+	if (j == nullptr)
+		return 0;
+	luaL_checktype(L, 1, LUA_TTABLE);
+	lua_settop(L, 3);
+	lua_createtable(L, 4, 0);
+	lua_insert(L, 1);           // the note, t, k, v
+	lua_rawseti(L, 1, 3);       // v
+	lua_pushvalue(L, 3);
+	lua_rawget(L, 2);
+	lua_rawseti(L, 1, 4);       // what it was
+	lua_rawseti(L, 1, 2);       // k
+	lua_rawseti(L, 1, 1);       // t
+	const int note = luaL_ref(L, LUA_REGISTRYINDEX);
+	lua_State* const main = bindings_of(L).main_state();
+	j->add(
+		[main, note](bool guarded) {
+			lua_rawgeti(main, LUA_REGISTRYINDEX, note);
+			const int at = lua_gettop(main);
+			lua_rawgeti(main, at, 1);
+			lua_rawgeti(main, at, 2);
+			lua_pushvalue(main, -1);
+			lua_rawget(main, -3);
+			lua_rawgeti(main, at, 3);
+			const bool ours = !guarded || lua_rawequal(main, -1, -2) != 0;
+			lua_pop(main, 2);
+			if (ours) {
+				lua_rawgeti(main, at, 4);
+				lua_rawset(main, -3);
+				luaL_unref(main, LUA_REGISTRYINDEX, note);
+			}
+			lua_settop(main, at - 1);
+			return ours;
+		},
+		[main, note] { luaL_unref(main, LUA_REGISTRYINDEX, note); });
+	return 0;
+}
+
 // `action_reuse(file, line, label) -> name` or nil (#277): during a reload,
 // the `lua_key_<n>` the same statement's function had, which this reload has
 // not registered again.
 int api_action_reuse(lua_State* L) {
+	if (journal* const j = journal_of(L); j == nullptr || j->reload() == nullptr)
+		return 0;
 	size_t file_len = 0;
 	const char* const file = luaL_checklstring(L, 1, &file_len);
 	const auto line = static_cast<uint32_t>(luaL_checkinteger(L, 2));
@@ -1840,6 +2005,8 @@ int api_action_reuse(lua_State* L) {
 	return 1;
 }
 
+// `action_register(name, fn, file, line, label)` -> id. A bad name raises: it
+// is the caller's mistake.
 int api_action_register(lua_State* L) {
 	size_t n = 0;
 	const char* const name = check_name(L, "action_register", n);
@@ -2586,25 +2753,35 @@ void lay_out(lua_State* L, int base, lesh_prompt_segment* out, size_t n, layout_
 }
 
 // A reload's undo for the surfaces a set is about to replace (#277).
-void remember_surfaces(journal& j, callbacks& cb, const lesh_prompt_surface_spec* specs,
+void remember_surfaces(journal* j, key_bindings& kb, callbacks& cb, const lesh_prompt_surface_spec* specs,
                        size_t count) {
 	const prompt_abi& verbs = *cb.prompt();
 	if (verbs.save_surface == nullptr)
 		return;
 	for (size_t i = 0; i < count; ++i) {
+		const key_bindings::touch mine =
+			kb.touched(key_bindings::touch::surface, tl::decimal{specs[i].surface}.view());
+		if (j == nullptr)
+			continue;
 		lesh_prompt_saved* saved = nullptr;
 		if (verbs.save_surface(cb.registry(), specs[i].surface, &saved) != LESH_OK)
 			continue;
-		j.undo([&verbs, registry = cb.registry(), saved] { (void)verbs.restore(registry, saved); });
-		j.done([&verbs, saved] { verbs.discard(saved); });
+		j->add(
+			[&verbs, registry = cb.registry(), saved, &kb, mine](bool guarded) {
+				if (guarded && !kb.untouched_since(mine))
+					return false;
+				(void)verbs.restore(registry, saved);
+				return true;
+			},
+			[&verbs, saved] { verbs.discard(saved); });
 	}
 }
 
 // Applies `specs`, or none of them. Pushes nothing when they applied, else the
 // refused surface's number and the sentence; answers how many it pushed.
 int set_surfaces(lua_State* L, callbacks& cb, const lesh_prompt_surface_spec* specs, size_t count) {
-	if (journal* const j = journal_of(L); j != nullptr)
-		remember_surfaces(*j, cb, specs, count);
+	if (key_bindings& kb = bindings_of(L); kb.attached_journal() != nullptr)
+		remember_surfaces(kb.reload_journal(), kb, cb, specs, count);
 	size_t capacity = 0;
 	char* out = out_buffer(L, 0, capacity);
 	size_t failed = 0;
@@ -2772,9 +2949,10 @@ int api_config_time(lua_State* L) {
 	return 1;
 }
 
-// `lazy_register(module, keys, commands, events, file, line)`: nothing, or the
-// command name that is a core builtin's, with nothing registered. Upvalue 7.
+// `lazy_register(module, keys, commands, events, file, line, opts)`: nothing, or
+// the command name that is a core builtin's, with nothing registered. Upvalue 7.
 int api_lazy_register(lua_State* L) {
+	lua_settop(L, 7);
 	luaL_checktype(L, 2, LUA_TTABLE);
 	luaL_checktype(L, 3, LUA_TTABLE);
 	luaL_checktype(L, 4, LUA_TTABLE);
@@ -2784,12 +2962,51 @@ int api_lazy_register(lua_State* L) {
 		luaL_error(L, "lesh.api.lazy_register: keys: a malformed key list");
 	if (check_counts* const counts = check_of(L); counts != nullptr)
 		++counts->lazy;
-	const int refused =
-		static_cast<lazy*>(lua_touserdata(L, lua_upvalueindex(7)))->add(L, std::string_view{module, n});
+	size_t file_len = 0;
+	const char* const file = lua_type(L, 5) == LUA_TSTRING ? lua_tolstring(L, 5, &file_len) : "";
+	const lazy::parts in{.keys = 2, .commands = 3, .events = 4, .opts = 7, .file = {file, file_len},
+	                     .line = static_cast<uint32_t>(lua_tointeger(L, 6))};
+	const int refused = static_cast<lazy*>(lua_touserdata(L, lua_upvalueindex(7)))
+	                        ->add(L, std::string_view{module, n}, in);
 	if (refused == 0)
 		return 0;
 	lua_rawgeti(L, 3, refused);   // the name that is a core builtin's
 	return 1;
+}
+
+// `plugins_register(list, file, line)` (#540): the user's own plugins of one
+// `lesh.plugins`, laid out by the prelude; nothing, or what is wrong with one, and then
+// none is there.
+int api_plugins_register(lua_State* L) {
+	luaL_checktype(L, 1, LUA_TTABLE);
+	lua_settop(L, 3);
+	luaL_checkstack(L, 16, "lesh.plugins");
+	const auto count = static_cast<int>(lua_objlen(L, 1));
+	for (int at = 1; at <= count; ++at) {
+		lua_rawgeti(L, 1, at);
+		luaL_checktype(L, 4, LUA_TTABLE);
+		for (const int field : {2, 3, 4, 8}) {
+			lua_rawgeti(L, 4, field);
+			luaL_checktype(L, 5, LUA_TTABLE);
+			if (field == 2 && !lazy::keys_well_formed(L, 5))
+				luaL_error(L, "lesh.api.plugins_register: keys: a malformed key list");
+			lua_settop(L, 4);
+		}
+		lua_settop(L, 3);
+	}
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		counts->packs += static_cast<size_t>(count);
+	bool ok = false;
+	{
+		tl::small_string why;
+		size_t file_len = 0;
+		const char* const file = lua_type(L, 2) == LUA_TSTRING ? lua_tolstring(L, 2, &file_len) : "";
+		ok = static_cast<lazy*>(lua_touserdata(L, lua_upvalueindex(7)))
+		         ->add_plugins(L, 1, {file, file_len}, static_cast<uint32_t>(lua_tointeger(L, 3)), why);
+		if (!ok)
+			lua_pushlstring(L, why.data(), why.size());
+	}
+	return ok ? 0 : 1;
 }
 
 // THE HANDLES' TWO VERBS (#316, ADR-0024): `handle_close(kind, key,
@@ -2855,6 +3072,8 @@ int api_handle_alive(lua_State* L) {
 constexpr luaL_Reg kVerbs[] = {
 	{"config_time", api_config_time},
 	{"lazy_register", api_lazy_register},
+	{"plugins_register", api_plugins_register},
+	{"remember", api_remember},
 	{"hook_event_id", api_hook_event_id},
 	{"hook_event_name", api_hook_event_name},
 	{"hook_add", api_hook_add},

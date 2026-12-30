@@ -440,8 +440,9 @@ std::int32_t reactors::add(lua_State* L, std::string_view name, std::uint32_t ma
 	// A RELOAD (#277): the name replaces, as always, and the undo puts back
 	// what the registry had under it and the function this record called.
 	journal* const j = _tasks.reload_journal();
+	journal::step row;
 	if (j != nullptr)
-		remember_reactor(*j, _tasks.registry(), name);
+		row = reactor_row(_tasks.registry(), name);
 	if (found == nullptr) {
 		found = _records.emplace_back(tl::make_unique<record>()).get();
 		found->owner = this;
@@ -482,16 +483,20 @@ std::int32_t reactors::add(lua_State* L, std::string_view name, std::uint32_t ma
 	}
 	if (j != nullptr) {
 		lua_State* const main = _tasks.main_state();
-		j->undo([main, at = found, old_ref = found->fn_ref, file = found->file, line = found->line,
-		         was = found->generation, was_live = found->live] {
+		j->add([main, at = found, old_ref = found->fn_ref, file = found->file, line = found->line,
+		        was = found->generation, was_live = found->live, row = std::move(row)](bool guarded) mutable {
+			if (guarded && at->generation != was + 1)
+				return false;
+			(void)row(guarded);
 			luaL_unref(main, LUA_REGISTRYINDEX, at->fn_ref);
 			at->fn_ref = old_ref;
 			at->file = file;
 			at->line = line;
 			at->generation = was;
 			at->live = was_live;
-		});
-		j->done([main, old_ref = found->fn_ref] { luaL_unref(main, LUA_REGISTRYINDEX, old_ref); });
+			return true;
+		},
+		[main, old_ref = found->fn_ref] { luaL_unref(main, LUA_REGISTRYINDEX, old_ref); });
 	}
 	lua_pushvalue(L, 3);
 	found->fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
@@ -535,14 +540,27 @@ std::int32_t reactors::remove(std::string_view name, std::uint32_t generation) n
 			return LESH_ERR_NOTFOUND;
 		journal* const j = _tasks.reload_journal();
 		if (j != nullptr) {
-			remember_reactor(*j, _tasks.registry(), name);
-			j->undo([at = &r] { at->live = true; });
+			j->add([at = &r, generation, row = reactor_row(_tasks.registry(), name)](bool guarded) mutable {
+				if (guarded && at->generation != generation)
+					return false;
+				(void)row(guarded);
+				at->live = true;
+				return true;
+			});
 		}
 		(void)lesh_reactor_unregister(_tasks.registry(), r.name.c_str());
 		r.live = false;
 		return LESH_OK;
 	}
 	return LESH_ERR_NOTFOUND;
+}
+
+void reactors::remove_from(std::string_view file, std::string_view folder) {
+	for (std::size_t at = 0; at < _records.size(); ++at) {
+		record& r = *_records[at];
+		if (r.live && (r.file == file || std::string_view{r.file}.starts_with(folder)))
+			(void)remove(r.name, r.generation);
+	}
 }
 
 bool reactors::live(std::string_view name, std::uint32_t generation) const noexcept {

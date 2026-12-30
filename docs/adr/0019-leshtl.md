@@ -848,7 +848,7 @@ raised before they built anything. The defects were raises nobody wrote:
 | key bindings (`key_bindings::run_action`) | the invocation's `key` and `count`, from the editor's dispatch | written raw |
 | timers (`timers::fire`) | the event's `missed` | written raw |
 | lazy loads (`lazy::load`) | `require` via `lua_getglobal` and `package.loaded[module]`, both outside the pcall and inside a command or a hook: the executor's guards, `alias_hold` among them | `require` looked up inside the pcall (a strict-globals error is reported as the load's); `package.loaded` read and written raw |
-| `lesh.reload` and `leshper lua reload` (`prelude_undo_begin`, `prelude_undo_end`) | `lesh.api.reload_undo` written with `runtime::reload`'s `journal` on the stack; the journal stayed attached to the key bindings after its frame was gone | read and written raw |
+| `lesh.reload` and `leshper lua reload` (`prelude_undo_begin`, `prelude_undo_end`) | `lesh.api.reload_undo` written with `runtime::reload`'s `journal` on the stack; the journal stayed attached to the key bindings after its frame was gone | read and written raw; the field is gone since #540 |
 | job results (`jobs::dispatch`, `push_wait_answer`, `job:wait`) | the handle's environment table, reachable through `debug.getfenv` | read and written raw |
 | `push_result`, `register_action` | a `tl::small_string` across a store that can raise | scoped to end before it |
 | `lesh.reload` (`reload`), `require`'s searcher (`search_module`) | a `tl::small_string` scoped inside the binding, pushed from inside its scope | phase 2 in `runtime::reload_for_lua` and `runtime::find_module`, which keep the text; phase 3 pushes it from there |

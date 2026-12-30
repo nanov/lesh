@@ -240,6 +240,11 @@ marks one as on; no alias is made, and a word that is no alias of the user's is
 looked for in the packs that are on.
 _Avoid_: "plugin" for it; that is Lua code.
 
+**Own plugin** _[curated]_:
+A Lua file of the user's, `lua/plugins/<name>.lua`, that `lesh.plugins` loads on a key, a
+command, an event or at startup (#540). One loader with `lesh.lazy`. A load that raises
+is undone.
+
 **Lazy alias** _[curated]_:
 An alias whose chain is resolved at use rather than pre-flattened at definition.
 

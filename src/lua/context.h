@@ -86,6 +86,8 @@ enum class needs : std::uint8_t {
 // config's line whether the verb was called directly or through `lesh.*`.
 // Nothing with a destructor may be live in the caller's frame.
 [[noreturn]] void raise_at_user(lua_State* L, const char* message);
+// Pushes the message as `raise_at_user` would raise it.
+const char* push_at_user(lua_State* L, const char* message);
 // The same, formatted as `lua_pushfstring` formats: a verb a user calls
 // directly - `job:write`, `lesh.sleep` - names the user's line, not none.
 [[noreturn]] void raise_at_userf(lua_State* L, const char* format, ...);

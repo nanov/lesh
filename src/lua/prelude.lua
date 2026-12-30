@@ -23,25 +23,11 @@ local find, byte, sort, min = string.find, string.byte, table.sort, math.min
 
 -- --- lesh.* helpers ------------------------------------------------------------
 
--- A RELOAD'S UNDO FOR THIS FILE'S OWN TABLES (#277). While `lesh.reload` runs,
--- the runtime sets `api.reload_undo` to a list, and each write below to a
--- table that mirrors a native one (an action's description, a function's
--- action id, a keymap's id) records the value it replaces there first; a
--- rollback writes them back, newest first. `nil` is recorded as the list
--- itself.
+-- A RELOAD'S UNDO FOR THIS FILE'S OWN TABLES (#277), and a plugin's load's (#540):
+-- `remember(t, k, v)` before each write to a table that mirrors a native one (an
+-- action's description, a function's action id, a keymap's id).
 local rawget = rawget
-local function remember(t, k)
-	local undo = rawget(api, "reload_undo")
-	if undo then
-		local n = undo.n or 0
-		local v = rawget(t, k)
-		if v == nil then
-			v = undo
-		end
-		undo[n + 1], undo[n + 2], undo[n + 3] = t, k, v
-		undo.n = n + 3
-	end
-end
+local remember = api.remember
 
 -- The file and line of the function `level` frames above the one calling this.
 local function caller(level)
@@ -806,13 +792,13 @@ local function codes_of(k, out)
 	return n
 end
 
-local function check_key(k, who)
+local function check_key(k, who, level)
 	local t = type(k)
 	if t ~= "number" and t ~= "string" then
-		error(who .. ": a key must be a key code or a string, not " .. t, 3)
+		error(who .. ": a key must be a key code or a string, not " .. t, level or 3)
 	end
 	if t == "number" and band(k, GUARDS) ~= 0 then
-		error(who .. ": modifier given twice (use K(...), which ORs, rather than +)", 3)
+		error(who .. ": modifier given twice (use K(...), which ORs, rather than +)", level or 3)
 	end
 end
 
@@ -823,10 +809,10 @@ local function check_action(a, who)
 	end
 end
 
-local function check_map(m, who)
+local function check_map(m, who, level)
 	local t = type(m)
 	if t ~= "number" and t ~= "string" then
-		error(who .. ": a keymap must be an id or a name, not " .. t, 3)
+		error(who .. ": a keymap must be an id or a name, not " .. t, level or 3)
 	end
 end
 
@@ -905,7 +891,7 @@ local function resolve_action(a, label, file, line)
 		-- A RELOAD REUSES THE NAME (#277) the same statement's function got from
 		-- the load before, so the key keeps one action rather than a new
 		-- `lua_key_<n>` per reload.
-		local name = rawget(api, "reload_undo") and file and api.action_reuse(file, line, label) or nil
+		local name = file and api.action_reuse(file, line, label) or nil
 		if name == nil then
 			next_function = next_function + 1
 			name = "lua_key_" .. next_function
@@ -916,7 +902,7 @@ local function resolve_action(a, label, file, line)
 			warn(file, line, "cannot bind a function: " .. tostring(why) .. " (no line editor)")
 			return nil
 		end
-		remember(function_actions, a)
+		remember(function_actions, a, id)
 		function_actions[a] = id
 	end
 	return id
@@ -1041,7 +1027,7 @@ local keymap = setmetatable({
 		if id == nil then
 			error("lesh.keymap.new: " .. name .. ": " .. tostring(why), 2)
 		end
-		remember(keymaps, name)
+		remember(keymaps, name, id)
 		rawset(keymaps, name, id)
 		return id
 	end,
@@ -1132,9 +1118,9 @@ local action = setmetatable({
 			warn(file, line, "lesh.action: " .. name .. ": " .. tostring(why) .. " (no line editor)")
 			return nil
 		end
-		remember(action_descriptions, name)
+		remember(action_descriptions, name, desc)
 		action_descriptions[name] = desc
-		remember(actions, name)
+		remember(actions, name, id)
 		rawset(actions, name, id)
 		return id
 	end,
@@ -1570,7 +1556,7 @@ local handle_meta = {
 			local k = rawget(self, key)
 			if k ~= nil then
 				handle_close(kind, k, rawget(self, "generation"))
-				remember(self, key)
+				remember(self, key, nil)
 				self[key] = nil
 			end
 		end,
@@ -1807,9 +1793,9 @@ local BUILTIN_NO_HELP, BUILTIN_LAZY = 1, 2
 
 -- The spec fields of `t` as a spec table, its usage and flags; nil for none.
 -- `who` names the caller in an error.
-local function spec_of(who, name, t)
+local function spec_of(who, name, t, level)
 	local function fail(what)
-		error(who .. ": " .. name .. ": " .. what, 4)
+		error(who .. ": " .. name .. ": " .. what, level or 4)
 	end
 	for _, field in ipairs({ "options", "commands", "positional" }) do
 		local v = t[field]
@@ -2062,10 +2048,113 @@ rawset(complete, "row", row)
 -- A module `require`d on its first key, command or event (lazy.cpp). Config-only:
 -- the placeholders it leaves are part of the config being loaded.
 
-local lazy_fields = { module = true, keys = true, commands = true, events = true }
+local lazy, own_plugins
+do
+local lazy_fields = { module = true, keys = true, commands = true, events = true, opts = true }
 local lazy_field_names = sorted_keys(lazy_fields)
 
-local function lazy(spec)
+-- What `spec`, a `lesh.lazy` or an entry of `lesh.plugins`, waits for, as the runtime
+-- takes it: the flat key list, the command names, the event numbers, the commands'
+-- specs or nil, and for a message what the user wrote. EVERY TYPE FIRST, so that a
+-- mistake raises with nothing registered: `who` begins its message, and `level` is the
+-- user's line counted from this function's caller.
+local function triggers_of(who, spec, level, file, line)
+	level = level + 1
+	local key_list, commands, events = spec.keys or {}, spec.commands or {}, spec.events or {}
+	for field, list in next, { keys = key_list, commands = commands, events = events } do
+		if type(list) ~= "table" then
+			error(who .. ": " .. field .. " must be a list, not " .. type(list), level)
+		end
+	end
+	for i = 1, #key_list do
+		local k = key_list[i]
+		if type(k) == "table" then
+			check_map(k[1], who, level + 1)
+			check_key(k[2], who, level + 1)
+		else
+			check_key(k, who, level + 1)
+		end
+	end
+	-- A command may carry its spec (#422): `{ "music", desc = ..., options =
+	-- ..., commands = ... }`, lesh.builtin's fields. It completes, answers
+	-- `--help` and is checked with the module still unloaded.
+	local names, specs = {}, nil
+	for i = 1, #commands do
+		local name = commands[i]
+		if type(name) == "table" then
+			local entry = name
+			name = entry[1]
+			if type(name) == "string" then
+				for k in next, entry do
+					if k ~= 1 and (not builtin_fields[k] or k == "name" or k == "run") then
+						error(who .. ": " .. name .. ": unknown field '" .. tostring(k) .. "'", level)
+					end
+				end
+				local spec, usage, flags = spec_of(who, name, entry, level + 2)
+				if spec ~= nil then
+					specs = specs or {}
+					specs[#specs + 1] = { name, spec, usage, flags }
+				end
+			end
+		end
+		if type(name) ~= "string" or not is_alias_name(name) or find(name, "/", 1, true) then
+			error(who .. ": " .. tostring(name) .. ": not a command name", level)
+		end
+		names[i] = name
+	end
+	local event_ids = {}
+	for i = 1, #events do
+		local e = events[i]
+		local id = type(e) == "string" and api.hook_event_id(e) or nil
+		if id == nil then
+			hook_names = hook_names or names_from(api.hook_event_name)
+			error(who .. ": unknown event '" .. tostring(e) .. "'"
+				.. hint(closest(tostring(e), hook_names)), level)
+		end
+		event_ids[i] = id
+	end
+	-- A bare key waits in `emacs`; `{ map, key }` names the keymap.
+	local flat, labels, seen = {}, {}, {}
+	for i = 1, #key_list do
+		local k = key_list[i]
+		local map, key = "emacs", k
+		if type(k) == "table" then
+			map, key = k[1], k[2]
+		end
+		local map_id = resolve_map(map, file, line)
+		local codes = {}
+		local n, why = codes_of(key, codes)
+		local id = tostring(map_id) .. ":" .. table.concat(codes, ",")
+		if n == nil then
+			warn(file, line, who .. ": " .. tostring(key) .. ": " .. why)
+		elseif map_id ~= nil and not seen[id] then
+			seen[id] = true
+			labels[#labels + 1] = map == "emacs" and tostring(key) or tostring(map) .. " " .. tostring(key)
+			flat[#flat + 1] = map_id
+			flat[#flat + 1] = #codes
+			for j = 1, #codes do
+				flat[#flat + 1] = codes[j]
+			end
+		end
+	end
+	return flat, names, event_ids, specs, labels, #key_list + #commands + #events
+end
+
+local function check_opts(who, opts, level)
+	if opts ~= nil and type(opts) ~= "table" then
+		error(who .. ": opts must be a table, not " .. type(opts), level + 1)
+	end
+end
+
+-- The specs that a lazy line gave its commands.
+local function declare(specs, file, line)
+	for i = 1, #specs do
+		local one = specs[i]
+		api.builtin_spec(one[1], one[2], one[3], one[4] + BUILTIN_LAZY, file, line)
+	end
+end
+
+function lazy(spec)
 	if not api.config_time() then
 		error("lesh.lazy: only while a config loads (init.lua or a module it requires)", 2)
 	end
@@ -2076,110 +2165,96 @@ local function lazy(spec)
 	if type(module) ~= "string" or module == "" then
 		error("lesh.lazy: module must be a non-empty string, not " .. tostring(module), 2)
 	end
-	local key_list, commands, events = spec.keys or {}, spec.commands or {}, spec.events or {}
-	for field, list in next, { keys = key_list, commands = commands, events = events } do
-		if type(list) ~= "table" then
-			error("lesh.lazy: " .. module .. ": " .. field .. " must be a list, not " .. type(list), 2)
-		end
-	end
-	if #key_list + #commands + #events == 0 then
-		error("lesh.lazy: " .. module .. ": needs at least one key, command or event", 2)
-	end
-	-- Every type first, so a mistake raises with nothing registered.
-	for i = 1, #key_list do
-		local k = key_list[i]
-		if type(k) == "table" then
-			check_map(k[1], "lesh.lazy")
-			check_key(k[2], "lesh.lazy")
-		else
-			check_key(k, "lesh.lazy")
-		end
-	end
-	-- A command may carry its spec (#422): `{ "music", desc = ..., options =
-	-- ..., commands = ... }`, lesh.builtin's fields. It completes, answers
-	-- `--help` and is checked with the module still unloaded.
-	local names, specs = commands, nil
-	for i = 1, #commands do
-		local name = commands[i]
-		if type(name) == "table" then
-			local entry = name
-			name = entry[1]
-			if names == commands then
-				names = {}
-				for j = 1, i - 1 do
-					names[j] = commands[j]
-				end
-			end
-			if type(name) == "string" then
-				for k in next, entry do
-					if k ~= 1 and (not builtin_fields[k] or k == "name" or k == "run") then
-						error("lesh.lazy: " .. module .. ": " .. name .. ": unknown field '" .. tostring(k) .. "'", 2)
-					end
-				end
-				local spec, usage, flags = spec_of("lesh.lazy", name, entry)
-				if spec ~= nil then
-					specs = specs or {}
-					specs[#specs + 1] = { name, spec, usage, flags }
-				end
-			end
-		end
-		if names ~= commands then
-			names[i] = name
-		end
-		if type(name) ~= "string" or not is_alias_name(name) or find(name, "/", 1, true) then
-			error("lesh.lazy: " .. module .. ": " .. tostring(name) .. ": not a command name", 2)
-		end
-	end
-	commands = names
-	local event_ids = {}
-	for i = 1, #events do
-		local e = events[i]
-		local id = type(e) == "string" and api.hook_event_id(e) or nil
-		if id == nil then
-			hook_names = hook_names or names_from(api.hook_event_name)
-			error("lesh.lazy: " .. module .. ": unknown event '" .. tostring(e) .. "'"
-				.. hint(closest(tostring(e), hook_names)), 2)
-		end
-		event_ids[i] = id
-	end
 	local file, line = caller(1)
+	local who = "lesh.lazy: " .. module
+	check_opts(who, spec.opts, 2)
+	local flat, commands, events, specs, _, count = triggers_of(who, spec, 2, file, line)
+	if count == 0 then
+		error(who .. ": needs at least one key, command or event", 2)
+	end
 	for k in next, spec do
 		if not lazy_fields[k] then
 			unknown(file, line, "lesh.lazy field", tostring(k), lazy_field_names)
 		end
 	end
-	-- A bare key waits in `emacs`; `{ map, key }` names the keymap.
-	local flat = {}
-	for i = 1, #key_list do
-		local k = key_list[i]
-		local map, key = "emacs", k
-		if type(k) == "table" then
-			map, key = k[1], k[2]
-		end
-		local map_id = resolve_map(map, file, line)
-		local codes = {}
-		local n, why = codes_of(key, codes)
-		if n == nil then
-			warn(file, line, "lesh.lazy: " .. module .. ": " .. tostring(key) .. ": " .. why)
-		elseif map_id ~= nil then
-			flat[#flat + 1] = map_id
-			flat[#flat + 1] = #codes
-			for j = 1, #codes do
-				flat[#flat + 1] = codes[j]
-			end
-		end
-	end
-	local refused = api.lazy_register(module, flat, commands, event_ids, file, line)
+	local refused = api.lazy_register(module, flat, commands, events, file, line, spec.opts)
 	if refused ~= nil then
-		error("lesh.lazy: " .. module .. ": " .. refused .. ": is a shell builtin and cannot be replaced", 2)
+		error(who .. ": " .. refused .. ": is a shell builtin and cannot be replaced", 2)
 	end
 	if specs ~= nil then
-		for i = 1, #specs do
-			local one = specs[i]
-			api.builtin_spec(one[1], one[2], one[3], one[4] + BUILTIN_LAZY, file, line)
+		declare(specs, file, line)
+	end
+end
+
+-- --- the user's own plugins (#540) -------------------------------------------------------
+--
+-- What `lesh.plugins` (plugins.cpp) hands over: name -> what the user wrote beside it,
+-- without lesh's packs. Every entry is read and checked before the first is armed. The
+-- plugin `x` is the module `plugins.x`, and from there on it is a `lesh.lazy`.
+
+local plugin_fields = { keys = true, commands = true, events = true, start = true, opts = true }
+local plugin_field_names = sorted_keys(plugin_fields)
+
+function own_plugins(own)
+	if not api.config_time() then
+		error("lesh.plugins: a plugin of your own only while a config loads (init.lua or a module it requires)", 3)
+	end
+	local file, line = caller(2)
+	local list, names = {}, {}
+	for name in next, own do
+		names[#names + 1] = name
+	end
+	sort(names)
+	for i = 1, #names do
+		local name = names[i]
+		local spec = own[name]
+		local who = "lesh.plugins: " .. name
+		if #name > 32 or find(name, "^[%w_-]+$") == nil then
+			error(who .. ": a plugin's name is a file name of up to 32 letters, digits, '_' and '-'", 3)
+		end
+		for k in next, spec do
+			if not plugin_fields[k] then
+				error(who .. ": unknown field '" .. tostring(k) .. "'"
+					.. hint(closest(tostring(k), plugin_field_names)), 3)
+			end
+		end
+		if spec.start ~= nil and type(spec.start) ~= "boolean" then
+			error(who .. ": start must be true or false, not " .. type(spec.start), 3)
+		end
+		check_opts(who, spec.opts, 3)
+		local flat, commands, events, specs, labels, count = triggers_of(who, spec, 3, file, line)
+		if spec.start and count ~= 0 then
+			error(who .. ": start = true loads it at startup, so it takes no keys, commands or events", 3)
+		end
+		if not spec.start and count == 0 then
+			error(who .. ": say when to load it: keys, commands, events or start = true", 3)
+		end
+		local waits_for = {}
+		for j = 1, #labels do
+			waits_for[j] = "key " .. labels[j]
+		end
+		for j = 1, #commands do
+			waits_for[#waits_for + 1] = "command " .. commands[j]
+		end
+		for j = 1, #events do
+			waits_for[#waits_for + 1] = "event " .. spec.events[j]
+		end
+		list[i] = {
+			name, flat, commands, events, spec.opts or false, spec.start == true,
+			spec.start and "at startup" or table.concat(waits_for, ", "), labels, specs = specs,
+		}
+	end
+	local refused = api.plugins_register(list, file, line)
+	if refused ~= nil then
+		error("lesh.plugins: " .. refused, 3)
+	end
+	for i = 1, #list do
+		if list[i].specs then
+			declare(list[i].specs, file, line)
 		end
 	end
 end
+end -- lesh.lazy and lesh.plugins
 
 -- --- lesh.styles (#260, #284) -------------------------------------------------------
 --
@@ -3072,7 +3147,7 @@ return {
 	api = api, opt = opt, var = var, env = env, alias = alias,
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
 	theme = theme, color = color, ui = ui, run = run, on = on, hooks = hooks, builtin = builtin, styles = styles, prompt = prompt,
-	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor, lazy = lazy,
+	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor, lazy = lazy, own_plugins = own_plugins,
 	complete = complete, banner = banner, panels = panels, terminal = terminal,
 	jit = api.jit, now = api.now,
 }, unregistered_modules

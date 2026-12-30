@@ -47,7 +47,7 @@ namespace {
 // 10: lesh.source (#486).
 // 11: lesh.plugins (#519).
 // 12: lesh.abbr (#383).
-constexpr int kApiLevel = 12;
+constexpr int kApiLevel = 13;
 
 runtime& owner(lua_State* L) {
 	return *static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
@@ -159,6 +159,8 @@ int reload(lua_State* L) {
 
 // --- lesh.api and the prelude (#276) -----------------------------------------
 
+} // namespace
+
 // Pushes the prelude's module table, loading it on the first call: `lesh.api`
 // (api.cpp, lua_CFunctions over the shell-state verbs) and the `lesh.*` half
 // written in Lua over it. `debug.getinfo` was captured when the state was
@@ -180,10 +182,9 @@ void push_prelude(lua_State* L, runtime& self) {
 	lua_setfield(L, LUA_REGISTRYINDEX, "lesh.unregistered_modules");   // false but in a check
 	lua_pushvalue(L, -1);
 	lua_setfield(L, LUA_REGISTRYINDEX, "lesh.prelude");
-	// Loaded in the middle of a reload: its tables are the reload's too.
-	if (self.bindings()->reload_journal() != nullptr)
-		prelude_undo_begin(L);
 }
+
+namespace {
 
 // --- the lazy root ----------------------------------------------------------
 
@@ -208,7 +209,7 @@ int lesh_index(lua_State* L) {
 		push_abbr(L, self.shell(), *self.bindings());
 	} else if (key == "plugins") {
 		// `lesh.plugins` (#519): built in C, without the prelude.
-		push_plugins(L, self.shell(), *self.bindings());
+		push_plugins(L, self);
 	} else if (std::ranges::find(kPreludeNames, key) != std::end(kPreludeNames)) {
 		push_prelude(L, self);
 		lua_pushvalue(L, 2);
@@ -239,64 +240,6 @@ int lesh_index(lua_State* L) {
 }
 
 } // namespace
-
-namespace {
-
-// Pushes `lesh.api`, or nothing and false when the prelude is not loaded.
-// Raw, as everything that touches it below is (#361): `lesh.api` is a table
-// the user can give a metatable, and `runtime::reload` calls these with its
-// journal on the stack.
-bool push_loaded_api(lua_State* L) {
-	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.prelude");
-	if (!lua_istable(L, -1)) {
-		lua_pop(L, 1);
-		return false;
-	}
-	raw_get_field(L, -1, "api");
-	lua_remove(L, -2);
-	if (!lua_istable(L, -1)) {
-		lua_pop(L, 1);
-		return false;
-	}
-	return true;
-}
-
-} // namespace
-
-void prelude_undo_begin(lua_State* L) {
-	if (!push_loaded_api(L))
-		return;
-	lua_newtable(L);
-	raw_set_field(L, -2, "reload_undo");
-	lua_pop(L, 1);
-}
-
-void prelude_undo_end(lua_State* L, bool rollback) {
-	if (L == nullptr || !push_loaded_api(L))
-		return;
-	const int api = lua_gettop(L);
-	raw_get_field(L, api, "reload_undo");
-	const int undo = lua_gettop(L);
-	if (rollback && lua_istable(L, undo)) {
-		raw_get_field(L, undo, "n");
-		const auto n = static_cast<int>(lua_tointeger(L, -1));
-		lua_pop(L, 1);
-		for (int at = n - 2; at >= 1; at -= 3) {
-			lua_rawgeti(L, undo, at);       // the table
-			lua_rawgeti(L, undo, at + 1);   // the key
-			lua_rawgeti(L, undo, at + 2);   // the value, or the list for nil
-			if (lua_rawequal(L, -1, undo) != 0) {
-				lua_pop(L, 1);
-				lua_pushnil(L);
-			}
-			lua_rawset(L, -3);
-			lua_pop(L, 1);
-		}
-	}
-	lua_pushnil(L);
-	raw_set_field(L, api, "reload_undo");
-	lua_settop(L, api - 1);
-}
 
 void install_lesh_global(lua_State* L, runtime& owner_) {
 	// What the prelude needs from the standard library, taken before user code

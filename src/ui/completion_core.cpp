@@ -216,7 +216,7 @@ tl::unique<spec::command_spec> build_leshper() {
 		const spec::index node = b.subcommand(parent, one.name, one.description);
 		made.push_back(node);
 		if (!one.operand.empty())
-			b.positional(node, b.value(one.operand == "THEME" || one.operand == "PACK" ? 0 : spec::file, one.operand));
+			b.positional(node, b.value(one.operand == "THEME" || one.operand == "PLUGIN" ? 0 : spec::file, one.operand));
 		b.rest(node, nothing);
 	}
 	return b.finish();
@@ -225,7 +225,8 @@ tl::unique<spec::command_spec> build_leshper() {
 const spec_provider kLeshperSpec{&build_leshper};
 
 // `leshper prompt THEME` (#514) names the shipped themes and the user's, which are
-// files, and `leshper plugins PACK` (#519) the alias packs; the rest is the spec's.
+// files, and `leshper plugins PLUGIN` (#519, #540) lesh's and the user's;
+// the rest is the spec's.
 class leshper_provider final : public completion_provider {
 public:
 	bool complete(const provider_request& request, provider_sink& sink) const override {
@@ -233,6 +234,13 @@ public:
 			for (std::size_t p = 0; p < runtime::alias_packs::kPacks; ++p) {
 				const runtime::alias_packs::pack_info one = runtime::alias_packs::pack(p);
 				sink.add(one.name, pager_kind::word, one.about);
+			}
+			if (request.knowledge != nullptr) {
+				tl::vector<tl::small_string> names;
+				tl::vector<tl::small_string> details;
+				request.knowledge->enumerate_described(name_domain::plugin, names, details);
+				for (std::size_t i = 0; i < names.size(); ++i)
+					sink.add(names[i], pager_kind::word, details[i]);
 			}
 			return true;
 		}

@@ -1552,6 +1552,20 @@ public:
 	// prompt of this shell stays as it is. 0, or 1 with the reason in `error`.
 	virtual int show_theme(std::string_view name, tl::small_string& out, tl::small_string& error) = 0;
 
+	// `leshper plugins` (#540): the plugins of the user's own that this session's
+	// init.lua named, a line each; all about one, or false; and their names with what
+	// they wait for, for a Tab. None in a shell without a session config.
+	virtual void own_plugins(tl::small_string& out) { (void)out; }
+	virtual bool own_plugin(std::string_view name, tl::small_string& out) {
+		(void)name;
+		(void)out;
+		return false;
+	}
+	virtual void own_plugin_names(tl::vector<tl::small_string>& names, tl::vector<tl::small_string>& details) {
+		(void)names;
+		(void)details;
+	}
+
 protected:
 	lua_console() = default;
 };

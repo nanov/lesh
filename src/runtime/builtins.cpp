@@ -6804,8 +6804,9 @@ builtin_result leshper_prompt(shell_state& state, char** operands) {
 	return {0};
 }
 
-// `leshper plugins [PACK]` (#519): the alias packs with a `*` for those that are on,
-// or what one holds. It turns none on; `lesh.plugins` in init.lua does.
+// `leshper plugins [NAME]` (#519): the alias packs with a `*` for those that are on and
+// below them the user's own plugins (#540), or what one is. It turns none on;
+// `lesh.plugins` in init.lua does.
 builtin_result leshper_plugins(shell_state& state, char** operands) {
 	if (operands[0] != nullptr && operands[1] != nullptr) {
 		report("leshper: plugins: too many operands");
@@ -6832,11 +6833,23 @@ builtin_result leshper_plugins(shell_state& state, char** operands) {
 			out.put(one.about);
 			out.put('\n');
 		}
+		tl::small_string own;
+		if (lua_console* const lua = state.lua(); lua != nullptr)
+			lua->own_plugins(own);
+		if (!own.empty()) {
+			out.put("\nyours:\n");
+			out.put(own);
+		}
 		return {0};
 	}
 	const size_t pack = alias_packs::pack_named(operands[0]);
 	if (pack == alias_packs::kNone) {
-		report("leshper: plugins: no pack '%s'; `leshper plugins` lists them", operands[0]);
+		tl::small_string own;
+		if (lua_console* const lua = state.lua(); lua != nullptr && lua->own_plugin(operands[0], own)) {
+			out.put(own);
+			return {0};
+		}
+		report("leshper: plugins: no plugin '%s'; `leshper plugins` lists them", operands[0]);
 		return operational_failure();
 	}
 	const bool on = state.pack_is_on(pack);
@@ -6867,7 +6880,7 @@ builtin_result leshper_plugins(shell_state& state, char** operands) {
 // or an option its command reads.
 constexpr leshper_command kLeshperCommands[] = {
 	{"", "accept-line", "run the line when the bound function ends", "", nullptr, "accept_line"},
-	{"", "plugins", "list the alias packs, or what one holds", "PACK", &leshper_plugins},
+	{"", "plugins", "list the plugins, or what one is", "PLUGIN", &leshper_plugins},
 	{"", "prompt", "list the prompt themes, or show one", "THEME", &leshper_prompt},
 	{"", "reset-prompt", "draw the prompt again when the bound function ends"},
 	{"", "convert", "turn a .zshrc into an init.lua", "FILE", &leshper_convert},

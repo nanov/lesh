@@ -4408,6 +4408,13 @@ void event_loop::erase_frame() {
 	_have_previous = false;
 }
 
+void event_loop::make_room() {
+	if (_phase != phase::editing || !_have_previous)
+		return;
+	erase_frame();
+	_needs_render = true;
+}
+
 void event_loop::tell_of_jobs() {
 	_child_changed = false;
 	// It may have been the git that the last line ended (#520).

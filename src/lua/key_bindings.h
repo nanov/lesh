@@ -57,6 +57,7 @@
 #include "leshtl/heap.h"
 #include <optional>
 #include <string_view>
+#include <utility>
 
 struct lua_State;
 typedef struct lesh_editor lesh_editor;
@@ -159,6 +160,9 @@ public:
 		(void)event;
 		(void)seq;
 	}
+	// A line for the user is about to go to stderr (#540). At the prompt the frame makes
+	// room, and is drawn again below it.
+	virtual void before_report() {}
 };
 
 // WHERE A TASK CAME FROM: what a report and the duration warning name, and how
@@ -208,6 +212,10 @@ public:
 	std::int32_t register_action(lua_State* L, std::string_view name, int fn_index,
 	                             std::string_view file, std::uint32_t line, std::string_view label) noexcept;
 
+	// The actions that came from `file` or a file below `folder`, unregistered (#540):
+	// what the name ran before lesh.action took it is lesh's own of that name, or none.
+	void remove_actions_of(journal& j, std::string_view file, std::string_view folder);
+
 	// Where the Lua action registered as `name` most recently came from
 	// (#277). False when no Lua action has that name.
 	bool action_origin(std::string_view name, std::string_view& file, std::uint32_t& line) const;
@@ -233,8 +241,46 @@ public:
 
 	// A RELOAD'S JOURNAL (#277, reload.h): non-null while `lesh.reload` runs a
 	// config, which is when every setter records how to undo its write first.
+	// A plugin's load attaches one of its own for as long as it runs (#540).
 	void set_journal(journal* j) noexcept { _journal = j; }
-	[[nodiscard]] journal* reload_journal() const noexcept { return _journal; }
+	// The one a write made now belongs to, or null. That of a load is only the load's
+	// own: a hook or a builtin that the load's `lesh.cmd` ran writes for itself.
+	[[nodiscard]] journal* reload_journal() const noexcept;
+	[[nodiscard]] journal* attached_journal() const noexcept { return _journal; }
+
+	// WHO WROTE LAST, for the tables whose values cannot be compared (#540): a keymap
+	// as a whole, a prompt surface or module, a panel. While a journal is attached,
+	// each write of one says so with `touched`; the undo of a load asks whether its
+	// write is still the last, and then forgets it.
+	struct touch {
+		enum what : std::uint8_t { keymap, surface, module, panel };
+		std::uint64_t name = 0;
+		std::uint64_t by = 0;
+		std::uint64_t before = 0;
+		const journal* in = nullptr; // what recorded it
+	};
+	touch touched(touch::what what, std::string_view name);
+	// A key bound in the keymap `name` under `j`: a write of the keymap when somebody
+	// else made it since a load began. That load's undo must not take the map away.
+	void keymap_used(std::string_view name, const journal* j) noexcept;
+	[[nodiscard]] bool untouched_since(const touch& mine) noexcept;
+	void forget_touches() noexcept { _touched.clear(); }
+	[[nodiscard]] bool has_touches() const noexcept { return !_touched.empty(); }
+
+	// WHAT EACH KEY RAN before a plugin of the user's own bound it (#540), for the
+	// reload that takes the plugin back. Written where such a load set a list.
+	struct key_before {
+		std::uint32_t map = 0;
+		tl::vector<std::uint32_t> codes;
+		tl::small_string action;
+		std::uint64_t origin = 0;
+	};
+	[[nodiscard]] key_before key_now(std::uint32_t map, const std::uint32_t* codes, std::size_t n) const;
+	// Answers the list that was set.
+	tl::vector<key_before>* set_key_log(tl::vector<key_before>* log) noexcept {
+		return std::exchange(_key_log, log);
+	}
+	void log_key(std::uint32_t map, const std::uint32_t* codes, std::size_t n);
 	// The actions registered before the reload began (#277), and, among them,
 	// the `lua_key_<n>` a function bound at `file:line` for `label` was given
 	// that this reload has not registered again: the name the same statement's
@@ -400,6 +446,9 @@ private:
 	friend class entered;
 	check_counts* _check = nullptr;
 	journal* _journal = nullptr;
+	tl::vector<touch> _touched;
+	std::uint64_t _next_touch = 0;
+	tl::vector<key_before>* _key_log = nullptr;
 	std::uint32_t _reload_serial = 0;
 	std::uint32_t _config_load = 0;
 };

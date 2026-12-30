@@ -58,6 +58,8 @@ public:
 	                    std::string_view file, std::uint32_t line, const char*& why) noexcept;
 	// `handle:close()`. False when it is not live - closing twice is a no-op.
 	bool stop(std::uint32_t id);
+	// Stops those that `file` or a file below `folder` started (#540).
+	void stop_from(std::string_view file, std::string_view folder);
 	// `handle:alive()` (#316): armed, and `id` is still its generation.
 	[[nodiscard]] bool live(std::uint32_t id) const noexcept { return live_record(id) != nullptr; }
 

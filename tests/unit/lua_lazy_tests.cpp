@@ -234,16 +234,21 @@ TEST_F(LuaLazy, OneSpecLoadsOnceAndEveryOtherTriggerIsSettled) {
 	EXPECT_EQ(var("N"), "x");
 }
 
-TEST_F(LuaLazy, AModuleThatRaisesIsReportedOnceAndItsKeyFallsBack) {
+// #540: the key does nothing while the file is broken, says so each time, and the first
+// press after it is corrected loads it. LuaPlugins has the rest of the rule.
+TEST_F(LuaLazy, AModuleThatRaisesIsReportedAtEachPressAndItsKeyWaits) {
 	module("broken", "error('kaput')");
 	ASSERT_TRUE(run("lesh.lazy{ module = 'broken', keys = { 'ctrl+e' } }")) << lua.last_error();
 	type(s, "ab");
 	press(s, ctrl_a);
-	const std::string err = stderr_during([&] { press(s, ctrl_e); });
-	EXPECT_NE(err.find("kaput"), std::string::npos) << err;
+	for (int press_no = 0; press_no < 2; ++press_no) {
+		const std::string err = stderr_during([&] { press(s, ctrl_e); });
+		EXPECT_EQ(err, "lesh: lazy module 'broken': lua/broken.lua:1: kaput\n");
+		EXPECT_EQ(cursor_of(s), 0u);
+	}
+	module("broken", "lesh.keymap.set('emacs', 'ctrl+e', 'end_of_line')");
+	press(s, ctrl_e);
 	EXPECT_EQ(cursor_of(s), 2u);
-	press(s, ctrl_a);
-	EXPECT_EQ(stderr_during([&] { press(s, ctrl_e); }), "");
 }
 
 TEST_F(LuaLazy, IsConfigOnly) {
@@ -390,6 +395,47 @@ TEST_F(UiLuaCheck, ALazyModuleIsLoadedSoItsErrorsShow) {
 	EXPECT_EQ(check(), 1) << out;
 	EXPECT_NE(out.find("1 lazy module"), std::string::npos) << out;
 	EXPECT_NE(out.find("later.lua:1: unknown option 'noclober'"), std::string::npos) << out;
+}
+
+// #540: what is wrong with the user's own plugins, each with init.lua's line. An own
+// plugin with a pack's name does not end the config, but is an error.
+TEST_F(UiLuaCheck, ThePluginsOfTheUsersOwnAreLoadedAndTheirMistakesShow) {
+	std::filesystem::create_directories(dir.file("config/lesh/lua/plugins"));
+	const auto plugin = [&](const char* name, std::string_view code) {
+		std::ofstream{dir.file("config/lesh/lua/plugins/" + std::string{name} + ".lua")} << code;
+	};
+	plugin("good", "lesh.keymap.set('emacs', 'ctrl+g', 'end_of_line') lesh.builtin('good', function() end)");
+	init("lesh.plugins{ 'npm', good = { keys = { 'ctrl+g' }, commands = { 'good' } } }");
+	EXPECT_EQ(check(), 0) << out;
+	EXPECT_NE(out.find("2 plugins"), std::string::npos) << out;
+
+	plugin("idle", "-- does nothing yet");
+	plugin("shell", "lesh.cmd('shell() { :; }')");
+	plugin("bad", "error('kaput')");
+	init("lesh.plugins{ idle = { keys = { 'ctrl+t' }, commands = { 'idle' } }, shell = { commands = { 'shell' } } }\n"
+	     "lesh.plugins{ bad = { start = true }, gone = { events = { 'chpwd' } } }");
+	EXPECT_EQ(check(), 1) << out;
+	EXPECT_NE(out.find("\nplugin 'idle' (init.lua:1): did not bind the key ctrl+t that it waits for\n"
+	                   "plugin 'idle' (init.lua:1): did not make the command idle that it waits for\n"),
+	          std::string::npos)
+		<< out;
+	EXPECT_EQ(out.find("'shell'"), std::string::npos) << out;
+	EXPECT_NE(out.find("\nplugin 'bad' (init.lua:2): lua/plugins/bad.lua:1: kaput\n"), std::string::npos) << out;
+	EXPECT_EQ(out.find("kaput"), out.rfind("kaput")) << "once: " << out;
+	EXPECT_NE(out.find("\nplugin 'gone' (init.lua:2): there is no file "), std::string::npos) << out;
+
+	init("lesh.plugins{ git = { start = true } }\nlesh.alias.after = 'x'");
+	EXPECT_EQ(check(), 2) << out;
+	EXPECT_NE(out.find("1 alias"), std::string::npos) << out;
+	EXPECT_NE(out.find("\ninit.lua:1: lesh.plugins: git is a pack of lesh; give your plugin another name than"
+	                   " lua/plugins/git.lua\n"),
+	          std::string::npos)
+		<< out;
+	init("\nlesh.plugins{ mine = {} }");
+	EXPECT_EQ(check(), 2) << out;
+	EXPECT_NE(out.find("init.lua:2: lesh.plugins: mine: say when to load it: keys, commands, events or start = true"),
+	          std::string::npos)
+		<< out;
 }
 
 // #449: a prompt module nothing registers, named and never shown. One that a

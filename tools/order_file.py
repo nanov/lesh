@@ -108,6 +108,10 @@ lesh.action{ name = "say_hi", desc = "says hi", run = function() lesh.cmd("true"
 lesh.keymap.set("emacs", "ctrl+g", lesh.actions.say_hi)
 lesh.builtin{ name = "hello", run = function() return 0 end }
 lesh.lazy{ module = "later", commands = { "later" }, keys = { "alt+l" } }
+lesh.plugins{
+	"git",
+	mine = { keys = { "alt+o" } }, jump = { commands = { "jump" } }, tidy = { events = { "chpwd" } },
+}
 lesh.reactor{
 	name = "mark", events = { "buffer_changed" }, priority = 10,
 	run = function(req)

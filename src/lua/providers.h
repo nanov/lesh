@@ -102,6 +102,8 @@ public:
 	// A handle's `close`: LESH_ERR_NOTFOUND unless `generation` is still the
 	// name's live registration.
 	std::int32_t remove(std::string_view name, std::uint32_t generation) noexcept;
+	// Takes off what `file` or a file below `folder` made (#540).
+	void remove_from(std::string_view file, std::string_view folder);
 	[[nodiscard]] bool live(std::string_view name, std::uint32_t generation) const noexcept;
 
 	// How many times `name`'s provider raised, for the tests.

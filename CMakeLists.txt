@@ -1197,6 +1197,7 @@ add_executable(lesh_tests
 	tests/unit/lua_term_tests.cpp
 	tests/unit/lua_keys_tests.cpp
 	tests/unit/lua_lazy_tests.cpp
+	tests/unit/lua_plugins_tests.cpp
 	tests/unit/lua_types_tests.cpp
 	tests/unit/lua_safety_tests.cpp
 	tests/unit/lua_reload_tests.cpp

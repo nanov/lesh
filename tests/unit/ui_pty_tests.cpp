@@ -15481,6 +15481,163 @@ TEST(UiPty, AConfigsOwnSudoWidgetWins) {
 	ASSERT_TRUE(shell.wait_for("own word")) << shell.seen();
 }
 
+// --- the user's own plugins (#540) ---------------------------------------------------
+
+// A key, a command and an event whose file is broken, then corrected: the prompt always
+// comes back, and what stood on the line stays. Enter is a plugin's too: while its file
+// is broken the line still runs.
+TEST(UiPtyExecution, APluginsBrokenFileCostsThePromptNothing) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.plugins{ key = { keys = { 'ctrl+t' } }, enter = { keys = { 'enter', 'ctrl+j' } },\n"
+		                  "  cmd = { commands = { 'cmd' } }, event = { events = { 'chpwd' } } }\n");
+		for (const char* name : {"key", "cmd", "event", "enter"})
+			home.write_config("lua/plugins/" + std::string{name} + ".lua",
+			                  "lesh.alias.left = 'behind'\nerror('broken ' .. 'file of " + std::string{name} + "')\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+
+		// Twice: the line `echo a-` is typed round the key. Each report stands above the
+		// line, and the prompt is drawn again below it.
+		shell.type("echo a-\x14");
+		ASSERT_TRUE(shell.wait_for("lua/plugins/key.lua:2: broken file of key")) << shell.seen();
+		shell.type("\x14");
+		ASSERT_TRUE(shell.wait_for("lua/plugins/key.lua:2: broken file of key", 2)) << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+		EXPECT_LT(shell.seen().rfind("broken file of key"), shell.seen().rfind(kPrompt)) << shell.seen();
+		shell.type("$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("lua/plugins/enter.lua:2: broken file of enter")) << shell.seen();
+		ASSERT_TRUE(shell.wait_for("a-2")) << shell.seen();
+		ASSERT_TRUE(shell.wait_for("]133;D;", 1)) << shell.seen();
+
+		shell.type("cmd; echo st$?-$((2 + 2))\r");
+		ASSERT_TRUE(shell.wait_for("lua/plugins/cmd.lua:2: broken file of cmd")) << shell.seen();
+		ASSERT_TRUE(shell.wait_for("st1-4")) << shell.seen();
+		shell.type("cd /; echo went-$((3 + 3)) $+aliases[left]\r");
+		ASSERT_TRUE(shell.wait_for("went-6 0")) << shell.seen();
+		// Once, and at the next prompt; a second `cd` says nothing.
+		ASSERT_TRUE(shell.wait_for("lua/plugins/event.lua:2: broken file of event")) << shell.seen();
+		shell.type("cd /tmp; echo went-$((3 + 4))\r");
+		ASSERT_TRUE(shell.wait_for("went-7")) << shell.seen();
+		ASSERT_TRUE(shell.wait_for("]133;D;", 4)) << shell.seen();
+		EXPECT_EQ(shell.count_of("broken file of event"), 1u) << shell.seen();
+
+		home.write_config("lua/plugins/key.lua",
+		                  "lesh.keymap.set('emacs', 'ctrl+t', function(buf) buf:insert('$((4 + 4))') end)\n");
+		home.write_config("lua/plugins/cmd.lua",
+		                  "lesh.builtin('cmd', function(argv) print('cmd got ' .. argv[2]:upper()) end)\n");
+		home.write_config("lua/plugins/enter.lua", "lesh.var.ENTERED = 'yes'\n"
+		                  "lesh.keymap.set('emacs', 'enter', 'accept_line')\nlesh.keymap.set('emacs', 'ctrl+j', 'accept_line')\n");
+		shell.type("echo b-\x14\r");
+		ASSERT_TRUE(shell.wait_for("b-8")) << shell.seen();
+		shell.type("cmd word; echo $ENTERED | /usr/bin/tr y Y\r");
+		ASSERT_TRUE(shell.wait_for("cmd got WORD")) << shell.seen();
+		ASSERT_TRUE(shell.wait_for("Yes")) << shell.seen();
+	}
+}
+
+// In vi a letter that no keymap binds is typed as well, and one of vi's commands runs.
+TEST(UiPtyExecution, APluginsBrokenFileLeavesViItsLetters) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.opt.vi = true\n"
+		                  "lesh.plugins{ m = { keys = { { 'vi_insert', 'q' }, { 'vi_command', 'x' } } } }\n");
+		home.write_config("lua/plugins/m.lua", "error('broken ' .. 'file')\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		shell.type("echo A$((1 + 1))qZ");
+		ASSERT_TRUE(shell.wait_for("broken file")) << shell.seen();
+		shell.type("\x1b");
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));   // a bare Escape
+		shell.type("x");
+		ASSERT_TRUE(shell.wait_for("broken file", 2)) << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("2004lA2q\r")) << shell.seen();
+	}
+}
+
+// Ctrl-C ends a load that never would, and that is an error like any other.
+TEST(UiPtyExecution, ControlCEndsAPluginsLoad) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{kRc};
+		home.write_config("init.lua", "lesh.plugins{ slow = { commands = { 'slow' } } }\n");
+		home.write_config("lua/plugins/slow.lua",
+		                  "lesh.alias.left = 'behind'\nprint('load' .. 'ing')\nio.stdout:flush()\nwhile true do end\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		shell.type("slow\r");
+		ASSERT_TRUE(shell.wait_for("loading")) << shell.seen();
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+		EXPECT_NE(shell.seen().find("plugin 'slow' (init.lua:1): "), std::string::npos) << shell.seen();
+		shell.type("echo now-$((5 + 5)) $+aliases[left]\r");
+		EXPECT_TRUE(shell.wait_for("now-10 0")) << shell.seen();
+	}
+}
+
+// A plugin that reloads the config at its first use, from below its own trigger.
+TEST(UiPtyExecution, APluginReloadsTheConfigFromItsFirstUse) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.plugins{ c = { commands = { 'recmd' } }, k = { keys = { 'ctrl+t' } },\n"
+		                  "  e = { events = { 'chpwd' } } }\n");
+		const auto write = [&](const std::string& generation) {
+			home.write_config("lua/plugins/c.lua", "lesh.builtin('recmd', function() lesh.cmd('leshper lua reload')\n"
+			                                       "  print('cmd-' .. 'g" + generation + "') return 0 end)\n");
+			home.write_config("lua/plugins/k.lua", "lesh.keymap.set('emacs', 'ctrl+t', function(buf)\n"
+			                                       "  assert(lesh.reload()) buf:insert('key-' .. 'g" + generation + "') end)\n");
+			home.write_config("lua/plugins/e.lua", "lesh.on('chpwd', function() assert(lesh.reload())\n"
+			                                       "  print('event-' .. 'g" + generation + "') end)\n");
+		};
+		write("1");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		int ended = 0;
+		for (const char* const generation : {"1", "2"}) {
+			write(generation);
+			const std::string g = std::string{"g"} + generation;
+			shell.type("recmd\r");
+			ASSERT_TRUE(shell.wait_for("cmd-" + g)) << shell.seen();
+			ASSERT_TRUE(shell.wait_for("]133;D;", ++ended)) << shell.seen();
+			shell.type(std::string{"cd "} + (generation[0] == '1' ? "/" : "/usr") + "\r");
+			ASSERT_TRUE(shell.wait_for("event-" + g)) << shell.seen();
+			ASSERT_TRUE(shell.wait_for("]133;D;", ++ended)) << shell.seen();
+			shell.type("echo \x14 | /usr/bin/tr k K\r");
+			ASSERT_TRUE(shell.wait_for("Key-" + g)) << shell.seen();
+			ASSERT_TRUE(shell.wait_for("]133;D;", ++ended)) << shell.seen();
+		}
+	}
+}
+
+// `leshper plugins` shows them below lesh's, and its Tab knows their names.
+TEST(UiPtyExecution, LeshperPluginsShowsTheUsersOwn) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{kRc};
+		home.write_config("init.lua", "lesh.plugins{ 'git', zjump = { commands = { 'zj' } } }\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+		shell.type("leshper plugins\r");
+		ASSERT_TRUE(shell.wait_for("yours:")) << shell.seen();
+		ASSERT_TRUE(shell.wait_for("zjump  waits   command zj")) << shell.seen();
+		shell.type("leshper plugins zju\t\r");
+		ASSERT_TRUE(shell.wait_for("waits: command zj")) << shell.seen();
+		ASSERT_TRUE(shell.wait_for("lua/plugins/zjump.lua (it is not there)")) << shell.seen();
+	}
+}
+
 // --- abbreviations (#383) -----------------------------------------------------------
 
 // Asks for the line after some keys, and empties it.

@@ -138,16 +138,17 @@ bool timers::stop(std::uint32_t id) {
 	--_live;
 	// A RELOAD THAT STOPS AN OLDER TIMER (#277) keeps its function, so a
 	// rollback can arm it again as it was; a commit lets the function go.
-	if (journal* const j = _tasks.reload_journal(); j != nullptr && r.load != j->generation()) {
-		j->undo([this, at = &r, fn_ref = r.fn_ref, interval = r.interval_ms, load = r.load,
-		         generation = r.generation, file = r.file, line = r.line] {
+	if (journal* const j = _tasks.reload_journal();
+	    j != nullptr && (j->plain() || r.load != j->generation())) {
+		j->add([this, at = &r, fn_ref = r.fn_ref, interval = r.interval_ms, load = r.load,
+		         generation = r.generation, file = r.file, line = r.line](bool) {
 			lesh_registry* const registry = _tasks.registry();
 			// The slot is free: whatever the reload started in it is stopped
 			// by now, its undo being newer than this one.
 			if (at->armed || registry == nullptr
 			    || lesh_timer_start(registry, interval, at->action.c_str(), &at->timer_id) != LESH_OK) {
 				luaL_unref(_L, LUA_REGISTRYINDEX, fn_ref);
-				return;
+				return true;
 			}
 			if (at->fn_ref != LUA_NOREF)
 				luaL_unref(_L, LUA_REGISTRYINDEX, at->fn_ref);
@@ -163,8 +164,9 @@ bool timers::stop(std::uint32_t id) {
 			at->pending_missed = 0;
 			at->last = key_bindings::clock::now();
 			++_live;
-		});
-		j->done([this, fn_ref = r.fn_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, fn_ref); });
+			return true;
+		},
+		[this, fn_ref = r.fn_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, fn_ref); });
 		r.fn_ref = LUA_NOREF;
 		return true;
 	}
@@ -173,6 +175,12 @@ bool timers::stop(std::uint32_t id) {
 	luaL_unref(_L, LUA_REGISTRYINDEX, r.fn_ref);
 	r.fn_ref = LUA_NOREF;
 	return true;
+}
+
+void timers::stop_from(std::string_view file, std::string_view folder) {
+	for (const tl::unique<record>& r : _records)
+		if (r != nullptr && r->armed && (r->file == file || std::string_view{r->file}.starts_with(folder)))
+			(void)stop(id_of(*r));
 }
 
 std::size_t timers::stop_config_timers(std::uint32_t keep, std::string_view chunk) {

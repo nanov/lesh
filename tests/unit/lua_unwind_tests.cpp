@@ -263,7 +263,7 @@ TEST_F(LuaUnwindShell, ALazyLoadUnderAStrictGlobalsTableCrossesNoAliasHold) {
 	});
 	ASSERT_TRUE(ran) << lua.last_error();
 	EXPECT_NE(err.find("lazy module 'strictmod': strict: require"), std::string::npos) << err;
-	EXPECT_TRUE(run("assert(status == 127, status)")) << lua.last_error();
+	EXPECT_TRUE(run("assert(status == 1, status)")) << lua.last_error();
 }
 
 // `lesh.run`'s options were read with `lua_getfield`, so an `__index` on them
@@ -362,11 +362,10 @@ TEST_F(LuaUnwindShell, ATimersEventTableIsRefreshedRaw) {
 	EXPECT_TRUE(run("assert(fired == 2, fired)")) << lua.last_error();
 }
 
-// `lesh.reload` marks `lesh.api.reload_undo` before the file runs. With
-// `lua_setfield`, an `__newindex` on `lesh.api` raised inside `runtime::reload`:
-// the journal on its stack was never destroyed and stayed attached to the key
-// bindings, so the next journalled write went to a dead frame.
-TEST_F(LuaUnwindShell, AReloadMarksTheApiTableRaw) {
+// A metatable on `lesh.api` reaches nothing that `lesh.reload` does. It once wrote a
+// field there, and an `__newindex` that raised left the journal of a dead frame attached
+// to the key bindings, so the next journalled write went to it.
+TEST_F(LuaUnwindShell, AReloadLeavesTheApiTablesMetatableAlone) {
 	file("init.lua", "lesh.var.LOADED = 'yes'");
 	ASSERT_TRUE(lua.run_init());
 	// From a key binding: a config that is loading cannot reload.

@@ -27,6 +27,11 @@ struct abbreviation {
 	// Only as an argument of one of these. An empty one stands for "no command yet".
 	tl::vector<tl::small_string> commands;
 	bool anywhere = false;
+
+	[[nodiscard]] bool operator==(const abbreviation& other) const noexcept {
+		return name == other.name && text == other.text && marker == other.marker
+		       && anywhere == other.anywhere && std::ranges::equal(commands, other.commands);
+	}
 };
 
 // A row by what tells it from the others.

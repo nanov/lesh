@@ -254,7 +254,7 @@ TEST_F(AliasPacksShell, AFunctionIsDefinedUnderTheNameAndGivesItBack) {
 TEST_F(AliasPacksShell, ErrorsNameTheLineAndWhatThereIs) {
 	EXPECT_EQ(error_of("\nlesh.plugins{ 'gti' }"),
 	          "t:2: lesh.plugins: no pack 'gti' (did you mean 'git'?)");
-	EXPECT_EQ(error_of("lesh.plugins{ nothere = {} }"),
+	EXPECT_EQ(error_of("lesh.plugins{ 'nothere' }"),
 	          "t:1: lesh.plugins: no pack 'nothere'; there are: brew, colored-man-pages, copybuffer, "
 	          "dirhistory, docker, docker-compose, git, kubectl, npm, sudo");
 	EXPECT_EQ(error_of("lesh.plugins{ npm = { except = { 'npmgg' } } }"),
@@ -457,7 +457,7 @@ TEST_F(AliasPacksShell, LeshperListsThem) {
 	EXPECT_NE(list.find("\n  sudo                            Esc Esc puts"), std::string::npos) << list;
 	EXPECT_TRUE(sh("leshper plugins sudo").starts_with("Esc Esc puts sudo")) << sh("leshper plugins sudo");
 	EXPECT_EQ(sh("leshper plugins nosuch"),
-	          "lesh:1:1: leshper: plugins: no pack 'nosuch'; `leshper plugins` lists them\n=1");
+	          "lesh:1:1: leshper: plugins: no plugin 'nosuch'; `leshper plugins` lists them\n=1");
 	EXPECT_EQ(sh("leshper plugins git npm"), "lesh:1:1: leshper: plugins: too many operands\n=2");
 }
 

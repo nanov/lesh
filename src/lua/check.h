@@ -42,6 +42,8 @@ struct check_counts {
 	std::size_t programs = 0;   // `lesh.run`, not run
 	// Every warning, as `lesh.api.report` was handed it (no `lesh: ` prefix).
 	tl::vector<tl::small_string> warnings;
+	// What a config is wrong about although it ran to its end (#540).
+	tl::vector<tl::small_string> errors;
 
 	// "4 options, 2 env, 1 lesh.cmd (not run)": the non-zero counts, in this
 	// struct's order, or "nothing" when every count is zero.

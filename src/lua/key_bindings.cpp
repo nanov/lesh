@@ -55,6 +55,8 @@ struct key_bindings::action_record : task_origin {
 	bool retired = false;
 	// The reload that registered it, or 0 (#277's `prior_function_action`).
 	std::uint32_t registered_in = 0;
+	// Of this registration, for the undo of a load (#540).
+	std::uint64_t serial = 0;
 };
 
 struct key_bindings::slot {
@@ -368,11 +370,13 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
 	record.line = line;
 	record.warned_slow = record.reported_error = false;
 	record.registered_in = _reload_serial;
+	record.serial = ++_next_touch;
 	// A RELOAD (#277) puts back what the name ran before, and retires this
 	// record: kept, since a key may be mid-dispatch through it, but nameless,
 	// so `action_origin` finds the one that is registered again.
-	if (_journal != nullptr)
-		remember_action(*_journal, _registry, record.name);
+	journal* const j = reload_journal();
+	if (j != nullptr)
+		remember_action(*j, _registry, record.name, &record);
 	const std::int32_t rc = lesh_action_register(_registry, record.name.c_str(), &run_action, &record);
 	if (rc != LESH_OK) {
 		retire(record);
@@ -382,14 +386,116 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
 	}
 	lua_pushvalue(L, fn_index);
 	record.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-	if (_journal != nullptr) {
-		_journal->undo([this, at = &record] { retire(*at); });
+	if (j != nullptr) {
+		// Not when the name was registered again since: that retired this record.
+		j->add(
+			[this, at = &record, serial = record.serial](bool) {
+				if (at->serial == serial && !at->retired)
+					retire(*at);
+				return true;
+			});
 		if (replaced != nullptr)
-			_journal->done([this, replaced] { retire(*replaced); });
+			j->done([this, replaced] { retire(*replaced); });
 	} else if (replaced != nullptr) {
 		retire(*replaced);
 	}
 	return LESH_OK;
+}
+
+void key_bindings::remove_actions_of(journal& j, std::string_view file, std::string_view folder) {
+	for (const tl::unique<action_record>& each : _actions) {
+		action_record& record = *each;
+		if (record.retired || (record.file != file && !std::string_view{record.file}.starts_with(folder))
+		    || registered_record(record.name) != &record)
+			continue;
+		lesh_action_fn fn = nullptr;
+		void* userdata = nullptr;
+		const tl::small_string original = "." + record.name;
+		const bool shipped = lesh_action_lookup(_registry, original.c_str(), &fn, &userdata) == LESH_OK
+		                     && userdata != &record;
+		remember_action(j, _registry, record.name, shipped ? userdata : nullptr);
+		if (shipped)
+			(void)lesh_action_register(_registry, record.name.c_str(), fn, userdata);
+		else
+			(void)lesh_action_unregister(_registry, record.name.c_str());
+		j.done([this, at = &record] { retire(*at); });
+	}
+}
+
+journal* key_bindings::reload_journal() const noexcept {
+	journal* at = _journal;
+	if (at == nullptr || !at->plain() || current().kind == entry::config)
+		return at;
+	return at->reload();
+}
+
+namespace {
+
+std::uint64_t hash_of(key_bindings::touch::what what, std::string_view name) noexcept {
+	std::uint64_t hash = 14695981039346656037ull + what;
+	for (const char c : name)
+		hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+	return hash;
+}
+
+} // namespace
+
+key_bindings::touch key_bindings::touched(touch::what what, std::string_view name) {
+	const std::uint64_t hash = hash_of(what, name);
+	touch mine{hash, ++_next_touch, 0, reload_journal()};
+	for (touch& one : _touched)
+		if (one.name == hash) {
+			mine.before = one.by;
+			one.by = mine.by;
+			one.in = mine.in;
+			return mine;
+		}
+	_touched.push_back(mine);
+	return mine;
+}
+
+void key_bindings::keymap_used(std::string_view name, const journal* j) noexcept {
+	const std::uint64_t hash = hash_of(touch::keymap, name);
+	for (touch& one : _touched)
+		if (one.name == hash && one.in != j) {
+			one.by = ++_next_touch;
+			one.in = j;
+		}
+}
+
+bool key_bindings::untouched_since(const touch& mine) noexcept {
+	for (touch& one : _touched)
+		if (one.name == mine.name) {
+			if (one.by != mine.by)
+				return false;
+			one.by = mine.before;
+			return true;
+		}
+	return false;
+}
+
+key_bindings::key_before key_bindings::key_now(std::uint32_t map, const std::uint32_t* codes,
+                                               std::size_t n) const {
+	key_before now;
+	now.map = map;
+	now.codes.append(codes, n);
+	char buffer[128];
+	size_t length = 0;
+	const int32_t rc = lesh_keymap_lookup_from(_registry, map, codes, n, buffer, sizeof buffer, &length,
+	                                           &now.origin);
+	if (rc == LESH_OK) {
+		now.action.assign(buffer, length);
+	} else if (rc == LESH_ERR_TOOSMALL) {
+		now.action.resize(length);
+		(void)lesh_keymap_lookup_from(_registry, map, codes, n, now.action.data(), length, &length,
+		                              &now.origin);
+	}
+	return now;
+}
+
+void key_bindings::log_key(std::uint32_t map, const std::uint32_t* codes, std::size_t n) {
+	if (_key_log != nullptr && _registry != nullptr && current().kind == entry::config)
+		_key_log->push_back(key_now(map, codes, n));
 }
 
 void key_bindings::retire(action_record& record) {

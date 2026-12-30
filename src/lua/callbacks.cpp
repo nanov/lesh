@@ -230,11 +230,29 @@ void callbacks::compact_hooks() {
 	// grow the table. Not while a handler runs - `on_event` and `deliver_since`
 	// hold a record or walk by index - and not while a reload's journal may
 	// still put a parked one back. The shell never calls a removed record again.
-	if (_dispatching != 0 || reload_journal() != nullptr)
+	if (_dispatching != 0 || _tasks->attached_journal() != nullptr)
 		return;
 	tl::erase_if(_hooks, [](const tl::unique<hook_record>& r) {
 		return !r->live && r->fn_ref == LUA_NOREF;
 	});
+}
+
+void callbacks::remove_from(std::string_view file, std::string_view folder) {
+	const auto of_it = [&](std::string_view one) {
+		return one == file || one.starts_with(folder);
+	};
+	for (std::size_t at = 0; at < _hooks.size(); ++at)
+		if (_hooks[at]->live && of_it(_hooks[at]->file))
+			(void)remove_hook(_hooks[at]->id);
+	for (std::size_t at = 0; at < _builtins.size(); ++at) {
+		builtin_record& one = *_builtins[at];
+		lesh_builtin_fn fn = nullptr;
+		void* userdata = nullptr;
+		if (one.live && of_it(one.file)
+		    && lesh_builtin_lookup(_shell, one.name.data(), one.name.size(), &fn, &userdata) == LESH_OK
+		    && userdata == this)
+			(void)remove_builtin(one.name, one.generation);
+	}
 }
 
 void callbacks::replace_by_origin() {
@@ -267,13 +285,17 @@ std::int32_t callbacks::remove_hook(std::uint64_t id) {
 		// rollback puts it back as it was, id and all.
 		if (j != nullptr && record.seq < _reload_mark) {
 			hook_record* const parked = &record;
-			j->undo([parked] { parked->live = true; });
-			j->done([this, parked] {
-				(void)lesh_hook_remove(_shell, parked->id);
-				luaL_unref(_L, LUA_REGISTRYINDEX, parked->fn_ref);
-				luaL_unref(_L, LUA_REGISTRYINDEX, parked->event_ref);
-				parked->fn_ref = parked->event_ref = LUA_NOREF;
-			});
+			j->add(
+				[parked](bool) {
+					parked->live = true;
+					return true;
+				},
+				[this, parked] {
+					(void)lesh_hook_remove(_shell, parked->id);
+					luaL_unref(_L, LUA_REGISTRYINDEX, parked->fn_ref);
+					luaL_unref(_L, LUA_REGISTRYINDEX, parked->event_ref);
+					parked->fn_ref = parked->event_ref = LUA_NOREF;
+				});
 			return LESH_OK;
 		}
 		(void)lesh_hook_remove(_shell, id);
@@ -356,7 +378,7 @@ std::int32_t callbacks::remove_builtin(std::string_view name, std::uint32_t gene
 		return LESH_ERR_NOTFOUND;
 	journal* const j = reload_journal();
 	if (j != nullptr)
-		remember_builtin(*j, _shell, name);
+		remember_builtin(*j, _shell, name, nullptr);
 	(void)lesh_builtin_unregister(_shell, name.data(), name.size());
 	// Its spec goes with it, whoever declared it: a removal flagged as a lazy
 	// line's takes a lazy line's spec too.
@@ -366,7 +388,12 @@ std::int32_t callbacks::remove_builtin(std::string_view name, std::uint32_t gene
 	// nothing calls a name the shell no longer has.
 	found->live = false;
 	if (j != nullptr)
-		j->undo([found] { found->live = true; });
+		j->add([found, generation](bool guarded) {
+			if (guarded && found->generation != generation)
+				return false;
+			found->live = true;
+			return true;
+		});
 	return LESH_OK;
 }
 
@@ -416,8 +443,9 @@ std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_
                                     std::string_view usage, std::uint8_t flags) noexcept {
 	const no_raise phase_two;
 	journal* const j = reload_journal();
+	journal::step row;
 	if (j != nullptr)
-		remember_builtin(*j, _shell, name);
+		row = builtin_row(_shell, name, this);
 	const std::int32_t rc = lesh_builtin_register(_shell, name.data(), name.size(), &on_builtin, this);
 	if (rc != LESH_OK)
 		return rc;
@@ -447,8 +475,12 @@ std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_
 		found->name.assign(name);
 	}
 	if (j != nullptr) {
-		j->undo([this, record = found, fresh, old_ref, file = found->file, line = found->line,
-		         was = found->generation, was_live = found->live] {
+		auto put_back = [this, record = found, fresh, old_ref, file = found->file,
+		                 line = found->line, was = found->generation, was_live = found->live,
+		                 row = std::move(row)](bool guarded) mutable {
+			if (guarded && record->generation != was + 1)
+				return false;
+			(void)row(guarded);
 			lua_State* const S = _L;
 			lua_rawgeti(S, LUA_REGISTRYINDEX, _builtins_ref);
 			lua_pushlstring(S, record->name.data(), record->name.size());
@@ -462,14 +494,15 @@ std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_
 						_builtins.erase(it);
 						break;
 					}
-				return;
+				return true;
 			}
 			record->file = file;
 			record->line = line;
 			record->generation = was;
 			record->live = was_live;
-		});
-		j->done([this, old_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, old_ref); });
+			return true;
+		};
+		j->add(std::move(put_back), [this, old_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, old_ref); });
 	}
 	found->file.assign(file);
 	found->line = line;
@@ -808,17 +841,23 @@ std::int32_t callbacks::add_module(lua_State* L, std::string_view name, int fn_i
 			_modules.pop_back();
 		return rc;
 	}
+	key_bindings::touch mine;
+	if (_tasks->attached_journal() != nullptr)
+		mine = _tasks->touched(key_bindings::touch::module, name);
 	if (j != nullptr) {
-		j->undo([this, record, saved, old_ref = record->fn_ref, file = record->file,
-		         line = record->line] {
+		const auto put_back = [this, record, saved, old_ref = record->fn_ref, file = record->file,
+		                       line = record->line, mine](bool guarded) {
+			if (guarded && !_tasks->untouched_since(mine))
+				return false;
 			if (saved != nullptr)
 				(void)_prompt->restore(_registry, saved);
 			luaL_unref(_L, LUA_REGISTRYINDEX, record->fn_ref);
 			record->fn_ref = old_ref;
 			record->file = file;
 			record->line = line;
-		});
-		j->done([this, saved, old_ref = record->fn_ref] {
+			return true;
+		};
+		j->add(put_back, [this, saved, old_ref = record->fn_ref] {
 			if (saved != nullptr)
 				_prompt->discard(saved);
 			luaL_unref(_L, LUA_REGISTRYINDEX, old_ref);

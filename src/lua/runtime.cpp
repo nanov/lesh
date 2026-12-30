@@ -648,10 +648,11 @@ int runtime::reload(tl::small_string& error, bool report) {
 	_bindings->begin_reload();
 	_bindings->set_journal(&j);
 	_bindings->set_config_load(j.generation());
-	prelude_undo_begin(_L);
 	// A PACK THE NEW CONFIG DOES NOT NAME IS GONE (#519), unlike an alias it does not
 	// set: `lesh.plugins` says which are on.
 	j.undo([this, was = _state.forget_packs()]() mutable { _state.restore_packs(std::move(was)); });
+	// Its own plugins start afresh too (#540).
+	_lazy->take_back(j);
 	const bool reporting = _report;
 	_report = report;
 	const bool ok = run_file(file, "init.lua");
@@ -660,7 +661,7 @@ int runtime::reload(tl::small_string& error, bool report) {
 	// Detached BEFORE either half runs, so what a commit removes and what a
 	// rollback restores is not journalled again.
 	_bindings->set_journal(nullptr);
-	prelude_undo_end(_L, !ok);
+	_bindings->forget_touches();
 	if (!ok) {
 		j.rollback();
 		_callbacks->replace_by_origin_cancel();

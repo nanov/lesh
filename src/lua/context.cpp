@@ -58,7 +58,7 @@ const char* refusal(const context& at, needs what) noexcept {
 	return nullptr;
 }
 
-void raise_at_user(lua_State* L, const char* message) {
+const char* push_at_user(lua_State* L, const char* message) {
 	// Level 0 is the C function raising; the prelude's frames (`=lesh`) are
 	// skipped, so the position is the config's line, as an `error(msg, 2)`
 	// from the prelude would give.
@@ -68,10 +68,14 @@ void raise_at_user(lua_State* L, const char* message) {
 			break;
 		if (ar.currentline <= 0 || std::strcmp(ar.source, "=lesh") == 0)
 			continue;
-		lua_pushfstring(L, "%s:%d: %s", ar.short_src, ar.currentline, message);
-		lua_error(L);
+		return lua_pushfstring(L, "%s:%d: %s", ar.short_src, ar.currentline, message);
 	}
 	lua_pushstring(L, message);
+	return lua_tostring(L, -1);
+}
+
+void raise_at_user(lua_State* L, const char* message) {
+	(void)push_at_user(L, message);
 	lua_error(L);
 	__builtin_unreachable();
 }

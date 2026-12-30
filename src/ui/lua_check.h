@@ -73,6 +73,9 @@ public:
 	            tl::small_string& out, tl::small_string& report, tl::small_string& error) override;
 	void themes(tl::small_string& out) override;
 	int show_theme(std::string_view name, tl::small_string& out, tl::small_string& error) override;
+	void own_plugins(tl::small_string& out) override;
+	bool own_plugin(std::string_view name, tl::small_string& out) override;
+	void own_plugin_names(tl::vector<tl::small_string>& names, tl::vector<tl::small_string>& details) override;
 
 private:
 	runtime::shell_state& _state;

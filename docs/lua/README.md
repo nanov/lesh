@@ -582,6 +582,49 @@ Your own alias or function of a name always wins, wherever it stands in the file
 Turning packs on makes no alias, so it costs next to nothing at startup. The
 [reference](reference.md#leshplugins-alias-packs) has the rules and all the names.
 
+## Your own plugins
+
+A plugin of your own is a Lua file in `~/.config/lesh/lua/plugins/`. Its line in
+init.lua says when to load it:
+
+```lua
+lesh.plugins{
+  "git",                                   -- a pack of lesh
+  dash  = { keys = { "ctrl+t" } },         -- lua/plugins/dash.lua
+  jump  = { commands = { "j" } },
+  tidy  = { events = { "chpwd" } },
+  clock = { start = true },                -- at startup, such as a prompt part
+}
+```
+
+Until you press Ctrl-T, lesh does not look at `dash.lua`. The first press loads it and
+runs what it bound. This is the whole file, for a key that types today's date:
+
+```lua
+-- ~/.config/lesh/lua/plugins/dash.lua
+local dash = {}
+
+function dash.setup(opts)
+  lesh.keymap.set("emacs", "ctrl+t", function(buf)
+    buf:insert(os.date(opts.format or "%Y-%m-%d"))
+  end)
+end
+
+return dash
+```
+
+`dash = { keys = { "ctrl+t" }, opts = { format = "%d.%m." } }` gives it another format.
+lesh calls `setup` whenever the file returns a table that has one, with `opts` or, without
+any, with an empty table. A file without `setup` can call `lesh.keymap.set` and the rest
+directly.
+
+If the file has a mistake, lesh prints it in one line and takes back what the file had
+set until then. Correct the file and press the key again; there is nothing to restart.
+`leshper plugins` lists your plugins below lesh's and shows which are loaded, and
+`leshper lua check` finds a missing file or a plugin that never binds its key. The
+[reference](reference.md#leshplugins-your-own) has the rules. lesh downloads nothing and
+keeps no versions: the files are yours.
+
 ## Reloading
 
 `leshper lua reload`, or `lesh.reload()` from Lua, runs init.lua again and
@@ -592,7 +635,9 @@ start there is nothing to keep, so whatever ran before an error stays applied.
 A reload runs in the same Lua state and adds to what is there: a setting the
 new file no longer makes stays until you restart (an alias pack does not: the
 packs on are those the new file names), and a module you `require`d
-is not run again unless you clear `package.loaded` for it first. `lesh.cmd` is
+is not run again unless you clear `package.loaded` for it first. Your own plugins start
+afresh: what a plugin's file bound and registered goes, and the file is read again when it
+is next needed. `lesh.cmd` is
 the exception to the rollback: it runs as the file runs, and what it did stays.
 The reference lists what a reload matches across loads, so that hooks and
 timers are not doubled.

@@ -39,6 +39,8 @@ struct completion_providers::record {
 	// Moved on by every registration of the name, so a handle from an earlier
 	// one names nothing; false once a handle closed it.
 	std::uint32_t generation = 0;
+	// The same for a builtin's spec, which has no handle (#540).
+	std::uint32_t written = 0;
 	bool live = false;
 	bool reported = false;
 	// Its last call took longer than a pause may (#453).
@@ -204,8 +206,12 @@ void completion_providers::set_builtin_spec(lua_State* L, std::string_view name,
 	if (journal* const j = _tasks->reload_journal(); j != nullptr) {
 		lua_rawgeti(L, LUA_REGISTRYINDEX, found->fn_ref);   // nil for LUA_NOREF
 		const int old_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-		j->undo([this, one = found, old_ref, file = found->file, line = found->line,
-		         was_live = found->live, was_flags = found->spec_flags, was_usage = found->usage] {
+		j->add([this, one = found, old_ref, file = found->file, line = found->line,
+		        was_live = found->live, was_flags = found->spec_flags, was_usage = found->usage,
+		        was = found->written](bool guarded) {
+			if (guarded && one->written != was + 1)
+				return false;
+			one->written = was;
 			luaL_unref(_L, LUA_REGISTRYINDEX, one->fn_ref);
 			forget_compiled(*one);
 			if (one->live != was_live)
@@ -218,13 +224,15 @@ void completion_providers::set_builtin_spec(lua_State* L, std::string_view name,
 			one->usage = was_usage;
 			one->reported = false;
 			publish(*one);
-		});
-		j->done([this, old_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, old_ref); });
+			return true;
+		},
+		[this, old_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, old_ref); });
 		found->fn_ref = LUA_NOREF;
 	} else if (found->fn_ref != LUA_NOREF) {
 		luaL_unref(L, LUA_REGISTRYINDEX, found->fn_ref);
 		found->fn_ref = LUA_NOREF;
 	}
+	++found->written;
 	forget_compiled(*found);
 	const bool was_live = found->live;
 	found->live = table_index != 0;
@@ -267,8 +275,10 @@ std::int32_t completion_providers::add(lua_State* L, std::string_view name, int 
 	if (journal* const j = _tasks->reload_journal(); j != nullptr) {
 		lua_rawgeti(L, LUA_REGISTRYINDEX, found->fn_ref);   // nil for LUA_NOREF
 		const int old_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-		j->undo([this, one = found, fresh, old_ref, file = found->file, line = found->line,
-		         was = found->generation, was_live = found->live, was_spec = found->is_spec] {
+		j->add([this, one = found, fresh, old_ref, file = found->file, line = found->line,
+		        was = found->generation, was_live = found->live, was_spec = found->is_spec](bool guarded) {
+			if (guarded && one->generation != was + 1)
+				return false;
 			luaL_unref(_L, LUA_REGISTRYINDEX, one->fn_ref);
 			// What was compiled was the new table's: the old one compiles again
 			// on its next Tab.
@@ -282,7 +292,7 @@ std::int32_t completion_providers::add(lua_State* L, std::string_view name, int 
 						_records.erase(it);
 						break;
 					}
-				return;
+				return true;
 			}
 			one->fn_ref = old_ref;
 			one->file = file;
@@ -296,8 +306,9 @@ std::int32_t completion_providers::add(lua_State* L, std::string_view name, int 
 				else
 					_abi->set(_abi->registry, one->name, nullptr, nullptr);
 			}
-		});
-		j->done([this, old_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, old_ref); });
+			return true;
+		},
+		[this, old_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, old_ref); });
 		// The old reference now belongs to the journal.
 		found->fn_ref = LUA_NOREF;
 	} else if (found->fn_ref != LUA_NOREF) {
@@ -322,14 +333,25 @@ std::int32_t completion_providers::remove(std::string_view name, std::uint32_t g
 	if (found == nullptr || !found->live || found->generation != generation)
 		return LESH_ERR_NOTFOUND;
 	if (journal* const j = _tasks->reload_journal(); j != nullptr)
-		j->undo([this, found] {
+		j->add([this, found, generation](bool guarded) {
+			if (guarded && found->generation != generation)
+				return false;
 			found->live = true;
 			publish(*found);
+			return true;
 		});
 	found->live = false;
 	if (_abi != nullptr)
 		_abi->set(_abi->registry, found->name, nullptr, nullptr);
 	return LESH_OK;
+}
+
+void completion_providers::remove_from(std::string_view file, std::string_view folder) {
+	for (std::size_t at = 0; at < _records.size(); ++at) {
+		record& one = *_records[at];
+		if (one.live && (one.file == file || std::string_view{one.file}.starts_with(folder)))
+			(void)remove(one.name, one.generation);
+	}
 }
 
 bool completion_providers::live(std::string_view name, std::uint32_t generation) const noexcept {

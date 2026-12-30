@@ -105,6 +105,8 @@ enum class name_domain : std::uint8_t {
 	directory_stack = 7,
 	// Abbreviations (#383), as a command's name, with what they stand for.
 	abbreviation = 8,
+	// The user's own plugins (#540), with what they wait for.
+	plugin = 9,
 };
 
 // ADR-0009's rule, made checkable (#151) - AND IT IS ABOUT EXECUTION, NOT ABOUT

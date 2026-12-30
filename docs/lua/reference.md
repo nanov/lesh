@@ -39,11 +39,11 @@ digits and underscores.
 |---|---|---|---|---|
 | `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`, and inside a prompt module. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
 | `lesh.source` | `lesh.source(path) -> true` or `false, reason` | command | raises on a non-string `path`, and inside a prompt module or a reactor. A file that is missing or cannot be read prints one line and answers `false` with the reason. So does a file an error stopped, such as a syntax error. The code after the call still runs. | available (since `api = 10`) |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277, `9` since #316, `10` since #486, `11` since #519, `12` since #383) |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277, `9` since #316, `10` since #486, `11` since #519, `12` since #383, `13` since #540) |
 | `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
-| `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config; each trigger costs what one binding, builtin or hook of its kind costs until it fires | raises on a bad spec (no trigger, a bad key, an unknown event with did-you-mean, a core builtin's name as a command), or when called after config time; an unknown field warns | available |
+| `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...}, opts = {...} }` | config; each trigger costs what one binding, builtin or hook of its kind costs until it fires | raises on a bad spec (no trigger, a bad key, an unknown event with did-you-mean, a core builtin's name as a command), or when called after config time; an unknown field warns | available |
 | `lesh.abbr` | `lesh.abbr{ gco = "git checkout" }` | config; the table is read twice, and nothing stays in Lua | raises on a bad name, field or value before anything applies | available. See [`lesh.abbr`](#leshabbr-abbreviations) |
-| `lesh.plugins` | `lesh.plugins{ "git", docker = { except = { "dr" } } }` | config, one crossing; no alias is made | raises on an unknown pack, an unknown alias in `except` (both with did-you-mean, else with what there is) and a value of the wrong type, before anything applies | available (since `api = 11`). See [alias packs](#leshplugins-alias-packs). |
+| `lesh.plugins` | `lesh.plugins{ "git", docker = { except = { "dr" } }, mine = { keys = { "ctrl+t" } } }` | config, one crossing; no alias is made. A plugin of your own costs what `lesh.lazy` does | raises on an unknown pack, an unknown alias in `except` (both with did-you-mean, else with what there is) and a value of the wrong type, before anything applies | available (since `api = 11`; your own since `13`). See [alias packs](#leshplugins-alias-packs) and [your own](#leshplugins-your-own). |
 | `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` (`"init.lua:12: msg"`) when the file raised or is missing; every table is then as it was before the reload. Raises while a config is loading, in a prompt module and in a reactor. | available |
 | `lesh.banner` | `lesh.banner()` prints the banner; `lesh.banner.text() -> string` returns the same bytes | one write to stdout; `text()` builds one Lua string | none | available. The function `lesh --banner` calls: truecolor where `COLORTERM` says so, the nearest 256 colours otherwise, plain under `NO_COLOR`, a dumb or unset `TERM`, or when stdout is not a terminal. Call `lesh.banner()` in init.lua to show it at startup. |
 
@@ -65,8 +65,26 @@ the module is not lost:
   function, or a program on `$PATH`.
 - An event is delivered to the handlers the module subscribed while it loaded.
 
-One load settles every trigger of the spec, whichever fired. A module that
-raises is reported once, and its keys and commands fall back the same way.
+One load settles every trigger of the spec, whichever fired.
+
+When the module returns a table with a function `setup`, lesh calls it after the
+`require`, with the `opts` of the `lesh.lazy` line or with an empty table. It is the very
+table you wrote and no copy.
+
+**A module that raises while it loads leaves nothing behind.** What it wrote through
+`lesh.*` is undone, `package.loaded` forgets it and what it was the first to require, and
+its triggers wait again, so the next use after you corrected the file loads it. lesh
+prints the error in one line. Meanwhile:
+
+- A key does nothing, and what you typed stays. Enter, Ctrl-J, Ctrl-C, Ctrl-D, Backspace, Ctrl-H
+  and keys that type a character run what they ran before, so that you keep your prompt.
+- A command ends with status 1. A program of the same name does not run instead.
+- An event stops waiting until the next reload. Otherwise every `cd` or prompt would
+  print the error again.
+
+Not undone are `lesh.cmd`, `lesh.source` and `lesh.run`, jobs, `lesh.async` tasks and Lua's
+own globals. If something the load started wrote over one of its values, such as another
+plugin whose command it ran, the newer value stays.
 
 A module with nothing to wait for, such as one that only registers a reactor,
 can load behind the first prompt instead:
@@ -110,7 +128,7 @@ reactors, timers and `lesh.lazy` specs.
   task are stopped, since the new file starts the ones it wants. A failed
   reload leaves those timers running. A `lesh.lazy` spec for a module an
   earlier load already declared is skipped: the first spec stands until a
-  restart.
+  restart. [Your own plugins](#leshplugins-your-own) start afresh.
 - **What is not rolled back.** `lesh.cmd` runs live, as at startup, and its
   effects stay when a later line raises: a variable it set, an alias it
   defined, a directory it changed to. `lesh.run` and `lesh.job` reach outside
@@ -604,7 +622,7 @@ opened as the popup, whatever `menu` says. Tab keeps the menu below, and the
 popup is on another key:
 
 ```lua
-lesh.keymap.set("viins", "ctrl+k", "complete_popup")
+lesh.keymap.set("vi_insert", "ctrl+k", "complete_popup")
 ```
 
 With `menu = "popup"`, Tab opens the same popup.
@@ -1606,6 +1624,65 @@ functions are there while the pack is on, and are made at their first call:
 | `git_develop_branch` | the first of `dev`, `devel`, `develop` and `development` that exists here; `develop` and status 1 when none does |
 
 A function of yours with one of these names is used instead, by the aliases too.
+
+### `lesh.plugins`: your own
+
+```lua
+lesh.plugins{
+  "git",
+  mything = { keys = { "ctrl+t", { "vi_command", "g t" } }, opts = { width = 40 } },
+  jump    = { commands = { { "j", desc = "go to a folder", args = "dirs" } } },
+  tidy    = { events = { "chpwd" } },
+  clock   = { start = true },
+}
+```
+
+`mything` is the file `lua/plugins/mything.lua` beside your init.lua, or
+`lua/plugins/mything/init.lua`. `require("plugins.mything")` finds the same one. A name
+has up to 32 letters, digits, `_` and `-`.
+
+| Field | What it says |
+|---|---|
+| `keys` | load at the first press of one of these. A key alone is one in `emacs`; `{ keymap, key }` names the keymap |
+| `commands` | load at the first use of one of these. A command can carry its spec, as on a [`lesh.lazy` line](#leshbuiltin) |
+| `events` | load at the first of these `lesh.on` events |
+| `start` | `true` loads it where `lesh.plugins` stands, several in the order of their names |
+| `opts` | the table that the file's `setup` gets |
+
+Each needs a key, a command, an event or `start = true`, and `start` goes with none of the
+others. From there on a plugin is a [`lesh.lazy`](#lesh-root) module: the first use loads
+it and then runs, `setup` is called the same way, and a file that raises leaves nothing
+behind. An error names the plugin and its line in init.lua:
+
+```
+lesh: plugin 'mything' (init.lua:3): lua/plugins/mything.lua:7: attempt to index a nil value
+```
+
+**Wrong entries** raise, with the line, before anything of the call applies: no trigger, an
+unknown field or event, a command that is a shell builtin, one key or command for two
+plugins (a Lua table has no order that would say which is later). Two plugins may wait
+for one event.
+
+**Names.** A bare string is always one of lesh's. Under the name of one of lesh's, only
+`except` is allowed. An entry such as `git = { keys = ... }` is reported, and neither lesh's
+`git` nor yours is turned on by it; the rest of init.lua runs. It does not raise because a
+new version of lesh may bring a pack whose name your file already has.
+
+**Reload.** A plugin starts afresh, with the new `opts`. The hooks, timers, builtins,
+reactors, completions and actions that came from its file go, and so do the keys it bound
+while it loaded, unless you bound them again since. Then it waits as the new init.lua says,
+and its file is read again, together with modules below `plugins.mything`. A plugin that
+init.lua no longer names is gone. Its aliases, options and variables stay, as init.lua's
+own do. A reload that fails changes nothing.
+
+**`leshper plugins`** lists your own below lesh's, with `waits`, `loaded` or `failed` and
+what each waits for. `leshper plugins mything` adds the line that named it and its file,
+and says whether that is there. `leshper lua check` loads every one, so a missing file and
+an error show, and it warns when a plugin did not set up a key or a command that it waits
+for.
+
+**Cost.** A plugin that you do not use costs its placeholders. lesh does not look for its
+file.
 
 ### The brew pack
 
@@ -3142,7 +3219,9 @@ into C or a `__gc` function.
 | `reactor_wake`, `now` | `lesh.api.reactor_wake(name, generation) -> true` or `nil, "notfound"`, what a reactor handle's `:wake` calls; `lesh.api.now`, which is `lesh.now` | config | `reactor_wake` raises for a wrong argument type | available (#424) |
 | `handle_close`, `handle_alive` | `lesh.api.handle_close(kind, key, generation) -> true` or `nil, "notfound"`; `lesh.api.handle_alive(kind, key, generation) -> boolean`. `kind` is 1 a hook, 2 a timer (`key` the id, no generation), 3 a builtin, 4 a reactor, 5 a completion provider (`key` the name). What every handle's `:close` and `:alive` call. | config | `handle_close` raises for an unknown kind or a wrong key type; `handle_alive` never raises | available |
 | `builtin_spec` | `lesh.api.builtin_spec(name, spec, usage, flags, file, line)`: the spec of a command a `lesh.lazy` line declared (#422); `flags` 1 for `help = false`, 2 for a lazy line's | config | raises for a bad name or a non-table spec | available |
-| `lazy_register` | `lesh.api.lazy_register(module, flat_keys, commands, event_ids, file, line) -> nil` or the refused command name, what `lesh.lazy` calls after checking | config | raises for a non-table list | available |
+| `lazy_register` | `lesh.api.lazy_register(module, flat_keys, commands, event_ids, file, line, opts) -> nil` or the refused command name, what `lesh.lazy` calls after checking | config | raises for a non-table list | available |
+| `plugins_register` | `lesh.api.plugins_register(list, file, line) -> nil` or what is wrong, with none registered; each entry `{ name, flat_keys, commands, event_ids, opts, start, when, labels }`, what `lesh.plugins` calls after checking (#540) | config | raises for a non-table list | available |
+| `remember` | `lesh.api.remember(t, k, v)`: `t[k]` is about to be `v`, and a reload or a plugin's load that fails puts it back (#277, #540) | config | raises for a non-table `t` | available |
 | `config_time` | `lesh.api.config_time() -> boolean`, whether a config is loading | config | none | available |
 | `hook_event_id`, `hook_event_name` | `lesh.api.hook_event_id(name) -> id`; `lesh.api.hook_event_name(index) -> string`, 0-based | config | raises for a wrong type; `nil, "notfound"` for an unknown name or past the end | available |
 | `hook_add`, `hook_remove` | `lesh.api.hook_add(event_id, fn, file, line) -> id` or `nil, err`; `lesh.api.hook_remove(id) -> true` or `nil, "notfound"` | config | raises for a wrong type | available |

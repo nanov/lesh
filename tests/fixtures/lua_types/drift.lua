@@ -210,7 +210,7 @@ end
 -- Where a count cannot be read: an index that is a variable or a name in the C
 -- source, and a stack slot above the arguments.
 local ARITY = {
-	["lesh.api.color_op"] = 4, ["lesh.api.lazy_register"] = 6, ["lesh.api.prompt_set"] = 9,
+	["lesh.api.color_op"] = 4, ["lesh.api.lazy_register"] = 7, ["lesh.api.prompt_set"] = 9,
 	["lesh.api.prompt_preset"] = 2,
 }
 
@@ -269,7 +269,8 @@ for name in ROOT_NAMES:gmatch("%S+") do
 	end
 end
 for name in pairs(prelude) do
-	if not (" " .. ROOT_NAMES .. " "):find(" " .. name .. " ", 1, true) then
+	-- `own_plugins` is what plugins.cpp calls (#540), and no name of the user's.
+	if name ~= "own_plugins" and not (" " .. ROOT_NAMES .. " "):find(" " .. name .. " ", 1, true) then
 		problem("the prelude's '%s' is not in bindings.h", name)
 	end
 end

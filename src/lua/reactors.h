@@ -60,6 +60,8 @@ public:
 	// A reactor handle's `close` (#316): unregisters `name` if `generation` is
 	// still its registration. LESH_ERR_NOTFOUND otherwise, changing nothing.
 	std::int32_t remove(std::string_view name, std::uint32_t generation) noexcept;
+	// Takes off what `file` or a file below `folder` made (#540).
+	void remove_from(std::string_view file, std::string_view folder);
 	// A reactor handle's `alive`.
 	[[nodiscard]] bool live(std::string_view name, std::uint32_t generation) const noexcept;
 

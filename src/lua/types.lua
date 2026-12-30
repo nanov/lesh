@@ -324,11 +324,22 @@ lesh.abbr = {}
 ---@class lesh.PackOptions
 ---@field except? string[] Aliases of this pack to leave out.
 
+---A plugin of your own: `lua/plugins/<name>.lua` beside init.lua. Say when to load
+---it, with `keys`, `commands`, `events` or `start = true`.
+---@class lesh.PluginSpec
+---@field keys? (lesh.KeySpec|lesh.LazyKey)[] At the first press. A bare key is bound in `emacs`.
+---@field commands? (string|lesh.LazyCommand)[] At the first use.
+---@field events? lesh.EventName[] At the first of these.
+---@field start? boolean At startup.
+---@field opts? table What the file's `setup` function gets.
+
 ---@class lesh.Packs
 ---@field [integer] lesh.PackName
 --@each packs ---@field $f? lesh.PackOptions
+---@field [string] lesh.PluginSpec
 
----Turns plugins on: `lesh.plugins{ "git", docker = { except = { "dr" } } }`.
+---Turns plugins on: `lesh.plugins{ "git", docker = { except = { "dr" } } }`, and your
+---own: `mine = { keys = { "ctrl+t" } }`.
 ---Your own alias or function of a name wins, and so does your `unalias`.
 ---@param packs lesh.Packs
 function lesh.plugins(packs) end
@@ -538,6 +549,7 @@ function lesh.builtin(name, run) end
 ---@field keys? (lesh.KeySpec|lesh.LazyKey)[] A bare key is bound in `emacs`.
 ---@field commands? (string|lesh.LazyCommand)[]
 ---@field events? lesh.EventName[]
+---@field opts? table What the module's `setup` function gets.
 
 ---Loads a module on its first key, command or event. Only while a config loads.
 ---@param spec lesh.LazySpec
@@ -1530,8 +1542,21 @@ function lesh.api.config_time() end
 ---@param events integer[]
 ---@param file? string
 ---@param line? integer
+---@param opts? table
 ---@return string? refused
-function lesh.api.lazy_register(module, keys, commands, events, file, line) end
+function lesh.api.lazy_register(module, keys, commands, events, file, line, opts) end
+
+---@param list table[]
+---@param file? string
+---@param line? integer
+---@return string? refused
+function lesh.api.plugins_register(list, file, line) end
+
+---`t[k]` is about to be `v`. A reload or a plugin's load that fails puts it back.
+---@param t table
+---@param k any
+---@param v any
+function lesh.api.remember(t, k, v) end
 
 ---@param name string
 ---@param render fun(ctx: lesh.PromptContext): string?

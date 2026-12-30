@@ -125,23 +125,17 @@ void check_entry(lua_State* L) {
 		raise_at_userf(L, "lesh.abbr: %s: position = 'command' and a command cannot go together", name);
 }
 
+tl::vector<abbreviation> rows_of(const abbreviation_table& table, std::string_view name) {
+	tl::vector<abbreviation> rows;
+	for (const abbreviation& one : table.rows())
+		if (one.name == name)
+			rows.push_back(one);
+	return rows;
+}
+
 // The same entry, known to be right. Raises nothing.
-void write_entry(lua_State* L, shell_state& shell, journal* undo) {
+void change_entry(lua_State* L, abbreviation_table& table) {
 	const std::string_view name = text_at(L, -2);
-	abbreviation_table& table = shell.change_abbreviations();
-	if (undo != nullptr) {
-		tl::vector<abbreviation> were;
-		for (const abbreviation& one : table.rows())
-			if (one.name == name)
-				were.push_back(one);
-		undo->undo([&shell, name = tl::small_string{name}, were = std::move(were)] {
-			abbreviation_table& now = shell.change_abbreviations();
-			(void)now.erase_all(name);
-			for (const abbreviation& one : were)
-				now.add(one);
-			shell.abbreviations_changed();
-		});
-	}
 	const int entry = lua_gettop(L);
 	if (lua_type(L, entry) != LUA_TSTRING && lua_type(L, entry) != LUA_TTABLE) {
 		(void)table.erase_all(name);
@@ -177,6 +171,26 @@ void write_entry(lua_State* L, shell_state& shell, journal* undo) {
 		row.anywhere = row.anywhere || !row.commands.empty();
 	}
 	table.add(std::move(row));
+}
+
+void write_entry(lua_State* L, shell_state& shell, journal* undo) {
+	abbreviation_table& table = shell.change_abbreviations();
+	if (undo == nullptr)
+		return change_entry(L, table);
+	tl::small_string name{text_at(L, -2)};
+	tl::vector<abbreviation> were = rows_of(table, name);
+	change_entry(L, table);
+	undo->add([&shell, wrote = rows_of(table, name), were = std::move(were),
+	           name = std::move(name)](bool guarded) {
+		abbreviation_table& now = shell.change_abbreviations();
+		if (guarded && !std::ranges::equal(rows_of(now, name), wrote))
+			return false;
+		(void)now.erase_all(name);
+		for (const abbreviation& one : were)
+			now.add(one);
+		shell.abbreviations_changed();
+		return true;
+	});
 }
 
 key_bindings& bindings_of(lua_State* L) {

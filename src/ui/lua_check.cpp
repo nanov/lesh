@@ -93,20 +93,24 @@ int lua_check_console::check(std::string_view file, tl::small_string& out) {
 	lua.attach_editor(&actions, nullptr);
 	lua.attach_prompt(&kLuaPromptVerbs);
 	const bool ok = lua.run_file(path, name);
-	if (ok && lua.lazy_modules() != nullptr)
+	if (ok && lua.lazy_modules() != nullptr) {
 		lua.lazy_modules()->load_all();
+		lua.lazy_modules()->warn_unused();
+	}
 	if (ok)
 		lua.check_prompt_modules();
 
 	out += name + ": " + counts.summary() + "\n";
 	for (const auto& warning : counts.warnings)
 		out += warning + "\n";
+	for (const auto& error : counts.errors)
+		out += error + "\n";
 	if (!ok) {
 		out += lua.last_error();
 		out += '\n';
 		return 2;
 	}
-	return counts.warnings.empty() ? 0 : 1;
+	return !counts.errors.empty() ? 2 : counts.warnings.empty() ? 0 : 1;
 }
 
 int lua_check_console::types(bool luarc, tl::small_string& out, tl::small_string& error) {
@@ -178,6 +182,21 @@ int lua_reload_console::show_theme(std::string_view name, tl::small_string& out,
 		return 1;
 	}
 	return _inner->show_theme(name, out, error);
+}
+
+void lua_reload_console::own_plugins(tl::small_string& out) {
+	if (_live.lazy_modules() != nullptr)
+		_live.lazy_modules()->list_plugins(out);
+}
+
+bool lua_reload_console::own_plugin(std::string_view name, tl::small_string& out) {
+	return _live.lazy_modules() != nullptr && _live.lazy_modules()->describe_plugin(name, out);
+}
+
+void lua_reload_console::own_plugin_names(tl::vector<tl::small_string>& names,
+                                          tl::vector<tl::small_string>& details) {
+	if (_live.lazy_modules() != nullptr)
+		_live.lazy_modules()->plugin_names(names, details);
 }
 
 int lua_reload_console::reload() {
