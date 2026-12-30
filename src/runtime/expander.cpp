@@ -3287,6 +3287,11 @@ bool expander::expand_equals(std::string_view rest,
 		return true;
 	if (name.empty())
 		return false;
+	out.push(command_field(name));
+	return true;
+}
+
+[[clang::minsize]] std::string_view expander::command_field(std::string_view name) noexcept {
 	tl::string path;
 	if (!_runner->command_path(name, path)) {
 		if (_options.on(zsh_opt::opt::zshdiagnostics))
@@ -3295,10 +3300,123 @@ bool expander::expand_equals(std::string_view rest,
 			report("%.*s not found", static_cast<int>(name.size()), name.data());
 		_zsh_error = true;
 		_fatal_error = true;
-		return true;
+		return {};
 	}
-	out.push(own_field(path));
-	return true;
+	return own_field(path);
+}
+
+// An unquoted `~` or `=` that comes first in a field with something quoted or expanded
+// beside it: `~$user`, `""~/x`, `$empty~`, `=$words`. zsh reads both in the finished
+// field, so the field it is first in is looked at once the word is done (#471).
+[[gnu::cold, gnu::noinline, clang::minsize]] void expander::note_late_prefix(char first, expand_context ctx,
+                                                             size_t field) noexcept {
+	const bool assigned = ctx.mode == lex_mode::assignment_interior;
+	if (ctx.aside || ctx.double_quoted || ctx.pattern || ctx.arithmetic ||
+	    ctx.quoted != expand_context::quoted_form::plain || _runner == nullptr ||
+	    !zsh_expansion() || (first == '=' && !_options.on(zsh_opt::opt::equals)))
+		return;
+	const size_t at = _current->size();
+	// And after a `:` in an assignment: `x=a:~$user`.
+	if (at != 0 && (!assigned || _current->data()[at - 1] != ':'))
+		return;
+	_late = new late_prefix{_current, assigned ? at : field, _late, assigned ? '\0' : first};
+	_value_notes |= value_late_prefix;
+}
+
+// An assignment's. Only the bytes that were written in the
+// source are there: a `~` out of a value stays one.
+[[gnu::cold, gnu::noinline, clang::minsize]] void
+expander::settle_late_values(tl::arena_array<char>& value) noexcept {
+	tl::string whole{std::string_view{value.data(), value.size()}};
+	while (_late != nullptr && _late->into == &value) {  // from behind, so that offsets hold
+		late_prefix* const last = std::exchange(_late, _late->before);
+		const size_t at = last->at;
+		const bool assigned = last->word == '\0';
+		delete last;
+		if (!assigned || _fatal_error)
+			continue;
+		const std::string_view rest = whole.view().substr(at);
+		const std::string_view name =
+			rest.substr(1, rest.find_first_of(rest[0] == '=' ? ":" : "/:", 1) - 1);
+		std::string_view found = _params.home_directory();
+		if (rest[0] == '=') {
+			if (name.empty())
+				continue;
+			found = command_field(name);
+		} else if (!name.empty() && !_params.home_directory_of(name, found)) {
+			_fatal_error = refuses_tilde(name) || _fatal_error;
+			continue;
+		}
+		tl::string next = tl::concat(whole.view().substr(0, at), found);
+		next.append(rest.substr(1 + name.size()));
+		whole = static_cast<tl::string&&>(next);
+	}
+	value.truncate(0);
+	copy_bytes(value.extend(whole.size()), whole.data(), whole.size());
+}
+
+[[gnu::cold, gnu::noinline, clang::minsize]] expansion_status
+expander::settle_word(std::string_view text, tl::arena_array<char>& accumulator, bool one_value,
+                      tl::arena_array<std::string_view>& out,
+                      tl::arena_array<std::string_view>& patterns, size_t first) noexcept {
+	settle_pattern(accumulator);
+	_value_notes = 0;
+	finish_field(out, /*even_if_empty=*/one_value);
+	// The first of the word's; the others are in the middle of the field or the next.
+	char prefix = '\0';
+	size_t in = 0;
+	while (_late != nullptr && _late->into == &accumulator) {
+		late_prefix* const last = std::exchange(_late, _late->before);
+		if (last->word != '\0') {
+			prefix = last->word;
+			in = last->at;
+		}
+		delete last;
+	}
+	if (prefix == '\0')
+		return expansion_status::ok;
+	const bool each = text.find("$^") != std::string_view::npos ||
+	                  text.find("${^") != std::string_view::npos;  // `=$^words`
+	for (size_t i = in; i < (each ? out.size() : std::min(in + 1, out.size())); ++i) {
+		const std::string_view field = out[i];
+		if (field.empty() || field[0] != prefix)
+			continue;
+		if (prefix == '=') {
+			if (field.size() > 1)
+				out[i] = command_field(field.substr(1));
+			if (_fatal_error)
+				return expansion_status::expansion_error;
+			continue;
+		}
+		const size_t end = std::min(field.find('/'), field.size());
+		std::string_view home = _params.home_directory();
+		if (end > 1 && !_params.home_directory_of(field.substr(1, end - 1), home)) {
+			if (refuses_tilde(field.substr(1, end - 1)))
+				return expansion_status::expansion_error;
+			continue;
+		}
+		const tl::string whole = tl::concat(home, field.substr(end));
+		const size_t at = i - first;
+		bool special = false;
+		for (const char c : home)
+			special = special || is_pattern_syntax(c);
+		if (at < patterns.size() || special) {
+			// The directory is data beside a `*` that is not.
+			while (patterns.size() <= at)
+				patterns.push(out[first + patterns.size()]);
+			const std::string_view behind = patterns[at].substr(std::min(patterns[at].find('/'), patterns[at].size()));
+			tl::string escaped;
+			for (const char c : home) {
+				if (is_pattern_syntax(c))
+					escaped.push_back('\\');
+				escaped.push_back(c);
+			}
+			escaped.append(behind);
+			patterns[at] = own_field(escaped);
+		}
+		out[i] = own_field(whole);
+	}
+	return expansion_status::ok;
 }
 
 // An assignment's value under equals (#342): `=cmd` first in it and after each
@@ -5139,6 +5257,7 @@ expansion_status expander::expand_to_list(std::string_view text, expand_context 
 	_keep_elements = true;
 	_list_is_array = false;
 
+	ctx.aside = true;
 	ctx.fields = true;
 	ctx.split = !ctx.double_quoted;
 	ctx.pattern = false;
@@ -8650,6 +8769,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						break;
 					}
 				}
+				if (body[0] == '~' || body[0] == '=') [[unlikely]]
+					note_late_prefix(body[0], ctx, out.size());
 				// Quoting suppresses pathname expansion: `echo "*.txt"` must print
 				// *.txt, not a filename. So a field is only glob-eligible when a
 				// metacharacter arrived from unquoted text.
@@ -9743,6 +9864,8 @@ expansion_status expander::expand_magic_equal(std::string_view text, expand_cont
 		ctx.split = false;
 		ctx.fields = false;
 	}
+	// The word's fields, not a value: nothing would settle a late `~`.
+	ctx.aside = true;
 	return expand_text(text.substr(equals + 1), ctx, out);
 }
 
@@ -9812,6 +9935,7 @@ void expander::expand_isolated(std::string_view text, expand_context ctx,
 	_run = split_run::none;
 	_run_closed_a_field = false;
 
+	ctx.aside = true;
 	const expansion_status s = expand_text(text, ctx, out);
 	if (s != expansion_status::ok)
 		status = s;
@@ -10065,8 +10189,11 @@ std::string_view expander::expand_to_value(std::string_view text,
 
 	const uint8_t outer_notes = std::exchange(_value_notes, uint8_t{0});
 	std::ignore = expand_text(text, ctx, discard);
-	if (_value_notes != 0) [[unlikely]]
+	if (_value_notes != 0) [[unlikely]] {
+		if ((_value_notes & value_late_prefix) != 0)
+			settle_late_values(accumulator);
 		settle_pattern(accumulator);
+	}
 	_value_notes = outer_notes;
 
 	const size_t n = accumulator.size();
@@ -10258,8 +10385,9 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	// something after it. A word with a brace group gets it per word, in
 	// expand_braces, unless ignorebraces leaves the braces as text.
 	// Not `=(cmd)`, a process substitution (#400).
-	if (text.size() > 1 && text[0] == '=' && (tok.flags & syntax::flag_process_sub) == 0)
-		[[unlikely]] {
+	// With an expansion in it the word is split first: see note_late_prefix.
+	if (text.size() > 1 && text[0] == '=' && (tok.flags & syntax::flag_process_sub) == 0 &&
+	    text.find_first_of("$`") == std::string_view::npos) [[unlikely]] {
 		const auto role = n.kind == syntax::node_kind::word ? static_cast<syntax::word_role>(n.aux)
 		                                                     : syntax::word_role::ordinary;
 		if (_options.on(zsh_opt::opt::equals) && _runner != nullptr &&
@@ -10562,10 +10690,13 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 		             ? expand_text(text, ctx, out)
 		             : expand_magic_equal(text, ctx, out);
 	if (_value_notes != 0) [[unlikely]] {
-		settle_pattern(accumulator);
-		_value_notes = 0;
+		if (const expansion_status late =
+		        settle_word(text, accumulator, one_value, out, pattern_fields, before_fields);
+		    late != expansion_status::ok)
+			return late;
+	} else {
+		finish_field(out, /*even_if_empty=*/one_value);
 	}
-	finish_field(out, /*even_if_empty=*/one_value);
 
 	// `build_pattern` rather than `_glob_enabled` alone, which is the same test:
 	// every site that sets _field_globbable is guarded by ctx.split, and a
@@ -11247,6 +11378,7 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 	// No group: the word is itself, and an `=cmd` once the braces are gone
 	// (#342): `{=ls,b}` is `/bin/ls b`.
 	if (text.size() > 1 && text[0] == '=' && _runner != nullptr &&
+	    text.find_first_of("$`") == std::string_view::npos &&
 	    _options.on(zsh_opt::opt::equals) && expand_equals(text.substr(1), out)) [[unlikely]]
 		return _fatal_error ? expansion_status::expansion_error : expansion_status::ok;
 	return expand_one(text, ctx, false, out);

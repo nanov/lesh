@@ -42,3 +42,7 @@ eval 'echo x > =nosuchcmd'; echo "st=$?"
 --- with the option off, the word stays itself
 setopt noequals; echo =ls; x==ls; echo $x; unsetopt noequals
 emulate sh -c 'echo =ls'
+
+--- the words an expansion behind the = gives: the first is the command (#471)
+v=(ls cat); echo =$v; echo =$^v; echo ="$v[@]"; echo =${v}z =$v; set -- ls "x y"; print -l =$@; echo =$(echo ls -l) =`echo ls`
+setopt shwordsplit; IFS=x; set -- "" "" ""; print -l - =$*= =$@=; v=xx; print -l - =$v=; v=; echo =$v ""=ls $v=ls ""{=ls,b}

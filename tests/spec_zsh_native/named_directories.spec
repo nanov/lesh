@@ -61,3 +61,18 @@ echo ~= ~@x a=~nosuch444; setopt nonomatch; echo ~nosuch444
 
 --- ~+, ~- and the entries of the directory stack
 cd /tmp; cd /usr; echo ~- ~+ ~-/x ~+/y; pushd /; echo ~1 ~+1 ~-0 ~0/x ~-1; x=~-:~+; echo $x; a='~-/x'; echo $~a ${~a}; cd ~-; echo $PWD; setopt pushdminus; echo ~1 ~+1 ~-1 ~0; echo "~-" a~-
+
+--- a ~ with an expansion or a quote behind it, or with nothing before it (#471)
+v=root; e=; echo ~$v ~$v/x ~${v}/"a b" ~"root" ~ro\ot ~""/x; echo ""~root/x $e~/x "$e"~ $(true)~root "a"~ a$e~ ""\~
+echo ""{~,~root}/x; v=(root daemon); echo ~$v; v=("" x); echo ~$v; for i in ""~; do echo $i; done; a=(""~root x); echo $a
+v=root; x=~$v; echo $x; x=~$v/y:~/z; echo $x; x=~"root"; echo $x; typeset y=~$v; echo $y; [[ ~$v = ~root ]]; echo $?
+v='x y'; echo ~$v; v=nosuchx; (echo ~$v) 2>/dev/null; echo $?; HOME=$PWD/'a*'; mkdir -p a\* ab; touch a\*/f ab/f; x=(""~/*); echo ${x#$PWD/}
+echo $(( ~"1" )) ${${:-x}:-~$v} "~$v"
+
+--- a ~ or = that comes out of a value stays what it is (#471)
+x='~/a' y='=ls' e= r='~root'; echo $x "$x" ${x} $y "$y" $e$r ""$r ""$y $r/b; set -- "$r" $y; echo "$@" $@ $* "$1"$2; for i; do echo $i; done
+mkdir q; cd q; touch '~root' '=ls'; echo *; for i in *; do echo $i; done; echo ?root [=]ls; echo hi >$r; cat ./$r; cd ..
+printf '~root\n=ls\n' | { read -r a; read -r b; echo $a $b; }; echo $(echo '~root') `echo '=ls'`; echo '~root' \~root \=ls
+v='a:~root:~/b'; w=$v; echo $w; w=q:$v; echo $w; export Z=$v; echo $Z; w=a:$r; echo $w; w=a:$y; echo $w; w=$e$r; echo $w; typeset t=$r; echo $t
+v='root:~root'; w=~$v; echo $w; w=a:~$v; echo $w; v=root; w=a:~$v:$r:~"root"/x:""~root; echo $w; typeset t=a:~$v; echo $t
+setopt shwordsplit; v='root ~root'; echo ~$v; v='a ~root =ls'; for i in $v; do echo $i; done; setopt globsubst; echo $r "$r" a$r

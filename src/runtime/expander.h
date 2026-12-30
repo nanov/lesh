@@ -766,6 +766,9 @@ private:
 		// on its token: only then is `<(...)` a segment rather than bytes, so the
 		// inner text of `$(( a<(b) ))` and every other word read as they did.
 		bool process_subs = false;
+		// The text goes to an accumulator of its own, whose fields nothing looks at
+		// again: see note_late_prefix.
+		bool aside = false;
 		// The text is an arithmetic expression: `$#-1` is a subtraction there.
 		bool arithmetic = false;
 		// How the text is LEXED, which is a third thing again: a single quote is an
@@ -841,7 +844,7 @@ private:
 	[[nodiscard]] bool has_alternatives(std::string_view pattern) const noexcept;
 	void group_alternatives(tl::arena_array<char>& pattern) noexcept;
 	// What an unquoted value brought into a pattern, for settle_pattern.
-	static constexpr uint8_t value_alternatives = 1, value_brackets = 2;
+	static constexpr uint8_t value_alternatives = 1, value_brackets = 2, value_late_prefix = 4;
 	void note_pattern_value(std::string_view value) noexcept;
 	void settle_pattern(tl::arena_array<char>& pattern) noexcept;
 	void note_pattern_text(std::string_view text) noexcept;
@@ -946,6 +949,13 @@ private:
 	[[gnu::cold]] bool expand_equals(std::string_view rest,
 	                                 tl::arena_array<std::string_view>& out) noexcept;
 	[[gnu::cold]] std::string_view equals_value(std::string_view text) noexcept;
+	// The command's pathname as a field; without one, _fatal_error.
+	[[gnu::cold, gnu::noinline]] std::string_view command_field(std::string_view name) noexcept;
+	void note_late_prefix(char first, expand_context ctx, size_t field) noexcept;
+	void settle_late_values(tl::arena_array<char>& value) noexcept;
+	expansion_status settle_word(std::string_view text, tl::arena_array<char>& accumulator,
+	                             bool one_value, tl::arena_array<std::string_view>& out,
+	                             tl::arena_array<std::string_view>& patterns, size_t first) noexcept;
 	// zsh's nomatch: see expander.cpp.
 	[[gnu::cold]] void report_no_match(std::string_view pattern) noexcept;
 	// Reports arithmetic that would not evaluate and records the fatal error.
@@ -1601,6 +1611,15 @@ private:
 	bool _field_escaped = false;
 	// What the values of the pattern being built brought: the two bits above.
 	uint8_t _value_notes = 0;
+	// A `~` or `=` that note_late_prefix found, the last one first.
+	struct late_prefix {
+		LESH_TL_CLASS_HEAP
+		const tl::arena_array<char>* into;
+		size_t at;  // in the assignment's value, or the field it is first in
+		late_prefix* before;
+		char word;  // which it is, for a word's; NUL for an assignment's
+	};
+	late_prefix* _late = nullptr;
 	// How many fields a `${^a}` in the first field of the text just expanded made:
 	// each belongs to every element of a `${^b}` before it. kNoRc without one.
 	static constexpr size_t kNoRc = ~size_t{0};
