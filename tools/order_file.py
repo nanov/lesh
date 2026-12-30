@@ -17,7 +17,10 @@ is put in after inlining, so the functions are the release binary's own.
 
 The list is mended, not written anew: a function that is missing goes behind the one
 that was reached before it, a name that is gone goes away, and the others stay, those
-that no run reaches any more among them. For some functions report nothing: assembly
+that no run reaches any more among them. Then each function goes to the first start that
+needs it, in the order it had (#540): the scripts, a prompt at rest without a
+configuration, with one, with plugins, then what the keys reach, and last what nothing
+does. Mended alone, what a prompt needs came apart with every function added. For some functions report nothing: assembly
 (the stubs of src/lazy_libsystem.c, LuaJIT's interpreter) and what the compiler adds
 by itself. Of the latter, a file's initializers all run, so a new one goes to the
 front, and a thunk is known again when its class's layout has changed its name. A new
@@ -108,10 +111,7 @@ lesh.action{ name = "say_hi", desc = "says hi", run = function() lesh.cmd("true"
 lesh.keymap.set("emacs", "ctrl+g", lesh.actions.say_hi)
 lesh.builtin{ name = "hello", run = function() return 0 end }
 lesh.lazy{ module = "later", commands = { "later" }, keys = { "alt+l" } }
-lesh.plugins{
-	"git",
-	mine = { keys = { "alt+o" } }, jump = { commands = { "jump" } }, tidy = { events = { "chpwd" } },
-}
+lesh.plugins{ "git" }
 lesh.reactor{
 	name = "mark", events = { "buffer_changed" }, priority = 10,
 	run = function(req)
@@ -122,6 +122,12 @@ return {}
 """
 # And the configuration that tools/vitals.py starts with.
 VITALS_LUA = ROOT / "tools" / "vitals_init.lua"
+# The user's own plugins (#540).
+PLUGINS_LUA = r"""
+lesh.plugins{
+	mine = { keys = { "alt+o" } }, jump = { commands = { "jump" } }, tidy = { events = { "chpwd" } },
+}
+"""
 KEYS = [b"true\r", b"echo hi\x7f\x7fx\r", b"exit\r"]
 
 # Tables of pointers that scripts read (#347), after the ones the trace finds. A
@@ -349,7 +355,7 @@ def run_script(script, tmp, trace):
 		stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, timeout=30)
 
 
-def run_prompt(init, tmp, trace):
+def run_prompt(init, keys, tmp, trace):
 	if init is not None:
 		(tmp / "lesh" / "lua").mkdir(parents=True, exist_ok=True)
 		(tmp / "lesh" / "init.lua").write_text(init)
@@ -362,7 +368,7 @@ def run_prompt(init, tmp, trace):
 	os.close(theirs)
 	try:
 		# Each line is typed once the shell has said nothing for a while.
-		keys, end = list(KEYS), time.monotonic() + 30
+		keys, end = list(keys), time.monotonic() + 30
 		while shell.poll() is None:
 			if time.monotonic() > end:
 				raise RuntimeError("the prompt did not end")
@@ -386,21 +392,23 @@ def run_prompt(init, tmp, trace):
 
 
 def reached():
-	"""The functions the runs reach, in the order they first do."""
+	"""The functions the runs reach, in the order they first do, each with its run's number."""
 	symbols = code(TRACED)
 	addresses = [address for address, _ in symbols]
 	order = {}
+	configured = VITALS_LUA.read_text()
+	at_rest = [None, configured, configured + PLUGINS_LUA]
+	prompts = [(init, KEYS[-1:]) for init in at_rest] + [(init, KEYS) for init in (None, INIT_LUA, configured)]
 	with tempfile.TemporaryDirectory() as name:
 		tmp, trace = Path(name), Path(name) / "trace"
 		runs = [lambda script=script: run_script(script, tmp, trace) for script in SCRIPTS]
-		for run in [*runs, lambda: run_prompt(None, tmp, trace),
-				lambda: run_prompt(INIT_LUA, tmp, trace),
-				lambda: run_prompt(VITALS_LUA.read_text(), tmp, trace)]:
+		runs += [lambda prompt=prompt: run_prompt(*prompt, tmp, trace) for prompt in prompts]
+		for number, run in enumerate(runs):
 			run()
 			for offset, in struct.iter_unpack("=I", trace.read_bytes()):
-				order[symbols[bisect.bisect_right(addresses, IMAGE + offset) - 1][1]] = None
+				order.setdefault(symbols[bisect.bisect_right(addresses, IMAGE + offset) - 1][1], number)
 			trace.unlink()
-	return list(order)
+	return order
 
 
 def lasting(name):
@@ -441,6 +449,7 @@ def main():
 		return 1
 	missing = [name for name in seen if name not in functions]
 	order = merged(old, [name for name in seen if name in functions], functions)
+	order.sort(key=lambda name: (not name.startswith("__GLOBAL__sub_I_"), seen.get(name, len(seen))))
 	if options.constants:
 		with tempfile.TemporaryDirectory() as tmp:
 			tables, strings = constants(Path(tmp))
