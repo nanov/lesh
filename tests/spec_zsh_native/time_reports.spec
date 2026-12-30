@@ -41,4 +41,9 @@ print a >f; { TIMEFMT='T %J'; c=cat; time true | $c f; time true | command cat f
 { TIMEFMT='T %J'; time () { /usr/bin/true } a; time true | () { cat /dev/null } } 2>&1
 
 --- a bad pattern in the last stage ends the report too
-{ TIMEFMT='T %J'; time true | [[ a == [a ]] } 2>&1 | grep T; echo on
+{ TIMEFMT='T %J'; time /bin/sleep .3 | [[ a == [a ]] } 2>&1 | grep T; echo on
+
+--- also of a stage that was over before it [divergence: zsh prints the line of a stage that had ended when the last one failed, lesh none (#551)]
+{ TIMEFMT='T %J'; time true | { /bin/sleep .3; [[ a == [a ]] } } 2>&1 | grep T; echo on
+=== expect
+on
