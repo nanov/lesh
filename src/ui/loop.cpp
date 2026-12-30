@@ -2069,13 +2069,17 @@ void event_loop::interrupt_among_keys(leshper::input_instant now) {
 		interrupt_the_pick();
 		return;
 	}
-	// A SEQUENCE THAT HAD BEGUN ENDS HERE (#544): the flush took what was missing,
-	// and it would take that from the keys behind. An Esc was the key.
-	if (!_decoder.pasting()) {
-		_decoder.expire(now + std::chrono::hours{1}, _events);
-		_decoder.reset();
-	}
+	end_begun_sequence(now);
 	_events.push_back(leshper::signal_event{SIGINT});
+}
+
+void event_loop::end_begun_sequence(leshper::input_instant now) {
+	// A SEQUENCE THAT HAD BEGUN ENDS AT A CTRL-C (#544): the flush took what was
+	// missing, and it would take that from the keys behind. An Esc was the key.
+	if (_decoder.pasting())
+		return;
+	_decoder.expire(now + std::chrono::hours{1}, _events);
+	_decoder.reset();
 }
 
 void event_loop::interrupt_the_pick() noexcept {
@@ -2257,6 +2261,9 @@ void event_loop::drain_signal_topic(turn_result& result) {
 		_child_changed = _child_changed || signo == SIGCHLD;
 		if (signo == SIGHUP)
 			_exiting = _hung_up = true;
+		// Before a read it would have been taken there: all that is read is older.
+		if (signo == SIGINT)
+			end_begun_sequence(clock::now());
 		_events.push_back(leshper::signal_event{signo});
 	}
 }
@@ -3866,6 +3873,10 @@ void event_loop::quiesce(bool runs, bool typed_line) {
 			if (runs && typed_line && !_terminal.line_editing_withheld())
 				runtime::look_for_stop_key();
 		}
+		// An Esc typed right behind the Ctrl-C is the next line's (#546), be it read
+		// with the keys or while the terminal's answer was waited for.
+		if (!runs && !_decoder.pasting())
+			_decoder.expire(clock::now() + std::chrono::hours{1}, _typeahead);
 		_decoder.reset();
 	}
 	// IDEMPOTENT: a second call finds the bit up and does nothing. Nothing nests -

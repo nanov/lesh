@@ -15323,7 +15323,6 @@ TEST(UiPtyExecution, ACtrlCBetweenTwoEscsLeavesThePluginSudoNothing) {
 				const std::string round = std::to_string(pause + 1);
 				const std::size_t before = shell.seen().size();
 				esc_then_interrupt();
-				// Behind the new prompt: an Esc in the queue with the Ctrl-C may be lost.
 				for (int i = 0; i < 250 && shell.seen().find(kPrompt, before) == std::string::npos; ++i)
 					shell.drain_for(std::chrono::milliseconds{20});
 				shell.type("\x1b");
@@ -15336,6 +15335,25 @@ TEST(UiPtyExecution, ACtrlCBetweenTwoEscsLeavesThePluginSudoNothing) {
 				ASSERT_TRUE(shell.wait_for("then-" + round)) << where << shell.seen();
 			}
 			EXPECT_EQ(shell.seen().find("root:"), std::string::npos) << where << shell.seen();
+		}
+	}
+}
+
+// #546: Ctrl-C and Esc at once, in vi mode. The `i` behind them is a command and no text.
+TEST(UiPtyExecution, AnEscTypedRightBehindACtrlCIsTheNextLines) {
+	for (const char* execution : kExecutionModes) {
+		const std::string where = mode_name(execution);
+		const scratch_home home{std::string{kRc} + "set -o vi\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << where << shell.seen();
+		for (int round = 1; round <= 8; ++round) {
+			shell.type("echo lost");
+			ASSERT_TRUE(shell.wait_for("lost")) << where << shell.seen();
+			shell.type("\x03\x1b");
+			// Longer than an Esc waits for what may be behind it.
+			shell.drain_for(std::chrono::milliseconds{600});
+			shell.type("iecho kept-$((0 + " + std::to_string(round) + "))\r");
+			ASSERT_TRUE(shell.wait_for("kept-" + std::to_string(round))) << where << shell.seen();
 		}
 	}
 }

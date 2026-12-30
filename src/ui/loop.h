@@ -1396,6 +1396,7 @@ private:
 	[[nodiscard]] bool interrupt_owed() const;
 	// Puts a SIGINT among `_events`, behind the keys read before it.
 	void interrupt_among_keys(leshper::input_instant now);
+	void end_begun_sequence(leshper::input_instant now);
 	// A SIGINT behind the keys in hand: the pick is over, and they are nobody's.
 	void interrupt_the_pick() noexcept;
 	// Takes the Ctrl-Z or Ctrl-\\ out of keys nobody can put back, for the job (#483).

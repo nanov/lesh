@@ -1178,6 +1178,52 @@ TEST(UiLoopSignals, AnInterruptEndsASequenceThatHadBegun) {
 	}
 }
 
+TEST(UiLoopSignals, AnEscBehindAnInterruptIsTheNextLines) {
+	// #546. The Esc still waits for more when the cancelled line goes to the shell,
+	// and went with the terminal. One typed before the Ctrl-C goes with its line.
+	for (const bool before : {false, true}) {
+		fake_tty tty;
+		fake_shell shell;
+		loop_options options = pipe_options();
+		options.interrupt_action = "ask_cancel";
+		event_loop loop{tty.fds(), options};
+		loop.attach_shell(shell);
+		ASSERT_EQ(lesh_action_register(&context_of(loop.editor()).actions(), "count_escs",
+		                               &counting_action, nullptr),
+		          LESH_OK);
+		ASSERT_EQ(lesh_action_register(&context_of(loop.editor()).actions(), "ask_cancel",
+		                               &cancelling_action, nullptr),
+		          LESH_OK);
+		std::string esc;
+		ASSERT_TRUE(parse_key_notation("<Esc>", esc));
+		context_of(loop.editor()).keymaps().find(keymap_registry::emacs)->bind(esc, "count_escs");
+		loop.enter_read();
+		tty.type("ab");
+		loop.turn(50);
+		const int escs = g_action_runs.load();
+		int cancels = 0;
+		shell.on_execute = [&] { ++cancels; };
+		if (before) {
+			tty.type("\x1b");
+			loop.turn(50);
+			ASSERT_EQ(g_action_runs.load(), escs) << "the Esc did not wait";
+			loop.signals().deliver(SIGINT);
+			loop.turn(50);
+			ASSERT_EQ(cancels, 1);
+		} else {
+			loop.signals().deliver(SIGINT);
+			tty.type("\x1b");
+		}
+		ASSERT_TRUE(turn_until(loop, [&] { return cancels == 1; }));
+		const int at_cancel = g_action_runs.load();
+		(void)turn_until(loop, [&] { return g_action_runs.load() != at_cancel; }, 60);
+		EXPECT_EQ(g_action_runs.load() - at_cancel, before ? 0 : 1) << "before=" << before;
+		tty.type("cd");
+		EXPECT_TRUE(turn_until(loop, [&] { return buffer_of(loop) == "cd"; })) << buffer_of(loop);
+		loop.leave_read();
+	}
+}
+
 TEST(UiLoopQuiesce, ASignalArrivingDuringExecutionIsNotLost) {
 	// #201 moved the mechanism and kept the fact. The loop used to be blocked in a
 	// second poll over the `shell` and `signal` topics for the whole execution and
