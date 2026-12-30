@@ -3851,6 +3851,7 @@ private:
 	// (#467). A write to one but the first two is an ordinary variable.
 	struct computed_parameters {
 		uint32_t random = 0;       // the generator, 0 until it is first asked
+		int64_t random_level = 0;  // the open_subshells() it belongs to, in bash
 		int8_t seconds_digits = -1;  // the decimals after `typeset -F SECONDS`
 		int64_t started = 0;       // $SECONDS is 0 here, in nanoseconds
 		uint64_t unset = 0;        // the ones `unset` made ordinary names

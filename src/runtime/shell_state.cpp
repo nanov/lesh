@@ -1582,9 +1582,14 @@ bool shell_state::lookup_computed(std::string_view name, std::string_view& value
 		case computed::random: {
 			// xorshift, never 0. Seeded by the shell's start and `$$` when nobody
 			// assigned a seed, and not by the asking process: every `$( )` of a
-			// shell that has not asked starts from the same number, as in zsh.
+			// shell that has not asked starts from the same number, as in zsh. In
+			// bash a subshell has numbers of its own, whatever the seed (#471).
 			uint32_t x = _computed.random;
-			if (x == 0)
+			if (_computed.random_level != open_subshells() && !like_zsh() &&
+			    ::getentropy(&x, sizeof x) == 0) {
+				_computed.random_level = open_subshells();
+				x |= 1u;
+			} else if (x == 0)
 				x = (static_cast<uint32_t>(_computed.started) ^
 				     (static_cast<uint32_t>(_pid) * 2654435761u)) | 1u;
 			x ^= x << 13;
@@ -1922,9 +1927,10 @@ bool shell_state::assign_computed(std::string_view name, std::string_view value)
 	const double number = std::strtod(text.c_str(), nullptr);
 	if (what == computed::subshell)
 		_computed.subshells = static_cast<int64_t>(number) - open_subshells();
-	else if (what == computed::random)
+	else if (what == computed::random) {
 		_computed.random = (static_cast<uint32_t>(static_cast<int64_t>(number)) * 2654435761u) | 1u;
-	else
+		_computed.random_level = open_subshells();
+	} else
 		_computed.started = monotonic_nanoseconds() - static_cast<int64_t>(number * 1e9);
 	return true;
 }

@@ -73,3 +73,10 @@ cd /; pushd /tmp >/dev/null; echo ${#DIRSTACK[@]} "${DIRSTACK[@]}"
 --- conditional: ;;& goes on testing
 f() { case $1 in a*) echo a ;;& *b) echo b ;;& z) echo z;; *c*) echo c ;& q) echo q ;;& *) echo d; esac; }
 f ab; f acb; f z; f x; case x in x) false ;;& y) ;; esac; echo $?; eval "$(declare -f f)"; f acb
+
+--- scopes: a subshell has $RANDOM numbers of its own, and its seed stays there (#471)
+RANDOM=5; a=$RANDOM; b=$RANDOM; RANDOM=5
+x=$(echo $RANDOM$RANDOM$RANDOM); y=$(echo $RANDOM$RANDOM$RANDOM); [[ $x == $y ]]; echo $?
+x=$( (echo $RANDOM$RANDOM$RANDOM) ); y=$({ echo $RANDOM$RANDOM$RANDOM; } | cat); [[ $x == $y ]]; echo $?
+x=$(RANDOM=5; echo $RANDOM $RANDOM); [[ $x == "$a $b" ]]; echo $?
+(RANDOM=9; : $RANDOM); [[ "$RANDOM $RANDOM" == "$a $b" ]]; echo $?
